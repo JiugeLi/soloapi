@@ -1,0 +1,458 @@
+package account
+
+import (
+	"encoding/json"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/JiugeLi/soloapi/internal/auth"
+	"github.com/JiugeLi/soloapi/internal/db"
+	"github.com/JiugeLi/soloapi/internal/httpx"
+)
+
+// Handler exposes Workspace, App, unified User, RBAC, and operational analytics APIs.
+type Handler struct {
+	pool *pgxpool.Pool
+}
+
+// NewHandler constructs an account Handler.
+func NewHandler(pool *pgxpool.Pool) *Handler {
+	return &Handler{pool: pool}
+}
+
+// RegisterRoutes mounts account & operations endpoints onto router.
+func (h *Handler) RegisterRoutes(r chi.Router, authSvc *auth.Service) {
+	r.Group(func(pr chi.Router) {
+		pr.Use(authSvc.RequireAuth)
+
+		// Workspaces (each workspace owns a built-in default SoloMux portal App)
+		pr.With(auth.RequireSystemPermission("workspaces:manage")).Get("/api/v1/workspaces", h.handleListWorkspaces)
+		pr.With(auth.RequireSystemPermission("workspaces:manage")).Post("/api/v1/workspaces", h.handleCreateWorkspace)
+		pr.With(auth.RequireSystemPermission("workspaces:manage")).Patch("/api/v1/workspaces/{workspaceId}", h.handleUpdateWorkspace)
+
+		// Apps inside a workspace (built-in SoloMux + custom Apps)
+		pr.With(auth.RequireSystemPermission("workspaces:manage")).Get("/api/v1/workspaces/{workspaceId}/apps", h.handleListApps)
+		pr.With(auth.RequireSystemPermission("workspaces:manage")).Post("/api/v1/workspaces/{workspaceId}/apps", h.handleCreateApp)
+
+		// Unified Users & Granular RBAC
+		pr.With(auth.RequireSystemPermission("users:manage")).Get("/api/v1/users", h.handleListUsers)
+		pr.With(auth.RequireOwner).Patch("/api/v1/users/{userId}/permissions", h.handleUpdateUserPermissions)
+
+		// Operations Analytics Overview (sliceable by workspace_id & app_id)
+		pr.With(auth.RequireSystemPermission("analytics:read")).Get("/api/v1/analytics/overview", h.handleAnalyticsOverview)
+	})
+}
+
+type workspaceItem struct {
+	ID            uuid.UUID       `json:"id"`
+	Slug          string          `json:"slug"`
+	Name          string          `json:"name"`
+	IsDefault     bool            `json:"is_default"`
+	CustomDomain  *string         `json:"custom_domain,omitempty"`
+	SoloMuxConfig json.RawMessage `json:"solomux_config"`
+	SoloMuxAppID  uuid.UUID       `json:"solomux_app_id"`
+	CreatedAt     time.Time       `json:"created_at"`
+}
+
+func (h *Handler) handleListWorkspaces(w http.ResponseWriter, r *http.Request) {
+	rows, err := h.pool.Query(r.Context(), `
+		SELECT w.id, w.slug, w.name, w.is_default, w.custom_domain, w.solomux_config, a.id, w.created_at
+		FROM workspaces w
+		JOIN apps a ON a.workspace_id = w.id AND a.is_default = true
+		ORDER BY w.is_default DESC, w.created_at ASC
+	`)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	defer rows.Close()
+
+	items := []workspaceItem{}
+	for rows.Next() {
+		var item workspaceItem
+		if err := rows.Scan(&item.ID, &item.Slug, &item.Name, &item.IsDefault, &item.CustomDomain, &item.SoloMuxConfig, &item.SoloMuxAppID, &item.CreatedAt); err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		items = append(items, item)
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"workspaces": items})
+}
+
+func (h *Handler) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	var body struct {
+		Slug          string         `json:"slug"`
+		Name          string         `json:"name"`
+		CustomDomain  string         `json:"custom_domain"`
+		SoloMuxConfig map[string]any `json:"solomux_config"`
+	}
+	if err := httpx.DecodeJSON(w, r, &body); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	slug := strings.ToLower(strings.TrimSpace(body.Slug))
+	name := strings.TrimSpace(body.Name)
+	if slug == "" || name == "" {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "slug and name are required")
+		return
+	}
+	var customDomain *string
+	if d := strings.ToLower(strings.TrimSpace(body.CustomDomain)); d != "" {
+		customDomain = &d
+	}
+	cfgBytes := []byte(`{"brand_name":"SoloMux"}`)
+	if len(body.SoloMuxConfig) > 0 {
+		if b, err := json.Marshal(body.SoloMuxConfig); err == nil {
+			cfgBytes = b
+		}
+	}
+
+	wsID := uuid.New()
+	appID := uuid.New()
+	err := db.WithTx(r.Context(), h.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(r.Context(), `
+			INSERT INTO workspaces (id, slug, name, is_default, custom_domain, solomux_config)
+			VALUES ($1, $2, $3, false, $4, $5)
+		`, wsID, slug, name, customDomain, cfgBytes); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(r.Context(), `
+			INSERT INTO apps (id, workspace_id, slug, name, kind, is_default, status)
+			VALUES ($1, $2, 'solomux', $3, 'solomux', true, 'active')
+		`, appID, wsID, name+" SoloMux"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(r.Context(), `
+			INSERT INTO workspace_members (workspace_id, user_id, role, permissions)
+			VALUES ($1, $2, 'owner', $3)
+		`, wsID, p.UserID, auth.ValidSystemPermissions); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "create_workspace_failed", err.Error())
+		return
+	}
+
+	httpx.WriteJSON(w, http.StatusCreated, map[string]any{
+		"id":             wsID,
+		"slug":           slug,
+		"name":           name,
+		"is_default":     false,
+		"custom_domain":  customDomain,
+		"solomux_app_id": appID,
+	})
+}
+
+func (h *Handler) handleUpdateWorkspace(w http.ResponseWriter, r *http.Request) {
+	wsID, err := uuid.Parse(chi.URLParam(r, "workspaceId"))
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspaceId")
+		return
+	}
+	var body struct {
+		Name          *string        `json:"name"`
+		CustomDomain  *string        `json:"custom_domain"`
+		SoloMuxConfig map[string]any `json:"solomux_config"`
+	}
+	if err := httpx.DecodeJSON(w, r, &body); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+
+	var cfgBytes []byte
+	if body.SoloMuxConfig != nil {
+		cfgBytes, err = json.Marshal(body.SoloMuxConfig)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid solomux_config")
+			return
+		}
+	}
+
+	tag, err := h.pool.Exec(r.Context(), `
+		UPDATE workspaces
+		SET
+			name = COALESCE($2, name),
+			custom_domain = COALESCE(NULLIF(LOWER(TRIM($3)), ''), custom_domain),
+			solomux_config = COALESCE($4, solomux_config),
+			updated_at = NOW()
+		WHERE id = $1
+	`, wsID, body.Name, body.CustomDomain, cfgBytes)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "update_failed", err.Error())
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		httpx.WriteError(w, http.StatusNotFound, "not_found", "workspace not found")
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+type appItem struct {
+	ID          uuid.UUID       `json:"id"`
+	WorkspaceID uuid.UUID       `json:"workspace_id"`
+	Slug        string          `json:"slug"`
+	Name        string          `json:"name"`
+	Kind        string          `json:"kind"`
+	IsDefault   bool            `json:"is_default"`
+	Settings    json.RawMessage `json:"settings"`
+	Status      string          `json:"status"`
+	CreatedAt   time.Time       `json:"created_at"`
+}
+
+func (h *Handler) handleListApps(w http.ResponseWriter, r *http.Request) {
+	wsID, err := uuid.Parse(chi.URLParam(r, "workspaceId"))
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspaceId")
+		return
+	}
+	rows, err := h.pool.Query(r.Context(), `
+		SELECT id, workspace_id, slug, name, kind, is_default, settings, status, created_at
+		FROM apps WHERE workspace_id = $1
+		ORDER BY is_default DESC, created_at ASC
+	`, wsID)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	defer rows.Close()
+
+	apps := []appItem{}
+	for rows.Next() {
+		var a appItem
+		if err := rows.Scan(&a.ID, &a.WorkspaceID, &a.Slug, &a.Name, &a.Kind, &a.IsDefault, &a.Settings, &a.Status, &a.CreatedAt); err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		apps = append(apps, a)
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"apps": apps})
+}
+
+func (h *Handler) handleCreateApp(w http.ResponseWriter, r *http.Request) {
+	wsID, err := uuid.Parse(chi.URLParam(r, "workspaceId"))
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspaceId")
+		return
+	}
+	var body struct {
+		Slug     string         `json:"slug"`
+		Name     string         `json:"name"`
+		Settings map[string]any `json:"settings"`
+	}
+	if err := httpx.DecodeJSON(w, r, &body); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	slug := strings.ToLower(strings.TrimSpace(body.Slug))
+	name := strings.TrimSpace(body.Name)
+	if slug == "" || name == "" {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "slug and name are required")
+		return
+	}
+	settingsBytes := []byte("{}")
+	if len(body.Settings) > 0 {
+		settingsBytes, _ = json.Marshal(body.Settings)
+	}
+
+	appID := uuid.New()
+	_, err = h.pool.Exec(r.Context(), `
+		INSERT INTO apps (id, workspace_id, slug, name, kind, is_default, settings, status)
+		VALUES ($1, $2, $3, $4, 'app', false, $5, 'active')
+	`, appID, wsID, slug, name, settingsBytes)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "create_app_failed", err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusCreated, map[string]any{
+		"id":           appID,
+		"workspace_id": wsID,
+		"slug":         slug,
+		"name":         name,
+		"kind":         "app",
+		"is_default":   false,
+	})
+}
+
+type userSummary struct {
+	ID                uuid.UUID `json:"id"`
+	WorkspaceID       uuid.UUID `json:"workspace_id"`
+	AppID             uuid.UUID `json:"app_id"`
+	AppName           string    `json:"app_name"`
+	Email             string    `json:"email"`
+	DisplayName       string    `json:"display_name"`
+	Status            string    `json:"status"`
+	SystemRole        string    `json:"system_role"`
+	SystemPermissions []string  `json:"system_permissions"`
+	BalanceNanoUSD    int64     `json:"balance_nano_usd"`
+	CreatedAt         time.Time `json:"created_at"`
+}
+
+func (h *Handler) handleListUsers(w http.ResponseWriter, r *http.Request) {
+	wsParam := strings.TrimSpace(r.URL.Query().Get("workspace_id"))
+	appParam := strings.TrimSpace(r.URL.Query().Get("app_id"))
+
+	var wsFilter, appFilter *uuid.UUID
+	if wsParam != "" {
+		id, err := uuid.Parse(wsParam)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
+			return
+		}
+		wsFilter = &id
+	}
+	if appParam != "" {
+		id, err := uuid.Parse(appParam)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid app_id")
+			return
+		}
+		appFilter = &id
+	}
+
+	rows, err := h.pool.Query(r.Context(), `
+		SELECT u.id, u.workspace_id, u.app_id, a.name, u.email, u.display_name, u.status,
+			u.system_role, u.system_permissions, COALESCE(w.balance_nano_usd, 0), u.created_at
+		FROM users u
+		JOIN apps a ON a.id = u.app_id
+		LEFT JOIN wallets w ON w.workspace_id = u.workspace_id AND w.app_id = u.app_id AND w.user_id = u.id
+		WHERE ($1::uuid IS NULL OR u.workspace_id = $1)
+		  AND ($2::uuid IS NULL OR u.app_id = $2)
+		ORDER BY u.created_at DESC
+		LIMIT 200
+	`, wsFilter, appFilter)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	defer rows.Close()
+
+	users := []userSummary{}
+	for rows.Next() {
+		var u userSummary
+		if err := rows.Scan(&u.ID, &u.WorkspaceID, &u.AppID, &u.AppName, &u.Email, &u.DisplayName, &u.Status, &u.SystemRole, &u.SystemPermissions, &u.BalanceNanoUSD, &u.CreatedAt); err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		users = append(users, u)
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"users": users})
+}
+
+func (h *Handler) handleUpdateUserPermissions(w http.ResponseWriter, r *http.Request) {
+	targetID, err := uuid.Parse(chi.URLParam(r, "userId"))
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid userId")
+		return
+	}
+	var body struct {
+		SystemRole        string   `json:"system_role"`
+		SystemPermissions []string `json:"system_permissions"`
+	}
+	if err := httpx.DecodeJSON(w, r, &body); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if body.SystemRole != "admin" && body.SystemRole != "user" {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "system_role must be 'admin' or 'user'")
+		return
+	}
+	for _, perm := range body.SystemPermissions {
+		if !slices.Contains(auth.ValidSystemPermissions, perm) {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "unknown permission: "+perm)
+			return
+		}
+	}
+	if body.SystemRole == "user" {
+		body.SystemPermissions = []string{}
+	}
+
+	tag, err := h.pool.Exec(r.Context(), `
+		UPDATE users
+		SET system_role = $2, system_permissions = $3, updated_at = NOW()
+		WHERE id = $1 AND system_role <> 'owner'
+	`, targetID, body.SystemRole, body.SystemPermissions)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		httpx.WriteError(w, http.StatusNotFound, "not_found", "user not found or cannot demote owner")
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{
+		"user_id":            targetID,
+		"system_role":        body.SystemRole,
+		"system_permissions": body.SystemPermissions,
+	})
+}
+
+func (h *Handler) handleAnalyticsOverview(w http.ResponseWriter, r *http.Request) {
+	wsParam := strings.TrimSpace(r.URL.Query().Get("workspace_id"))
+	appParam := strings.TrimSpace(r.URL.Query().Get("app_id"))
+
+	var wsFilter, appFilter *uuid.UUID
+	if wsParam != "" {
+		id, err := uuid.Parse(wsParam)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
+			return
+		}
+		wsFilter = &id
+	}
+	if appParam != "" {
+		id, err := uuid.Parse(appParam)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid app_id")
+			return
+		}
+		appFilter = &id
+	}
+
+	var overview struct {
+		TotalUsers        int64 `json:"total_users"`
+		TotalBalanceNano  int64 `json:"total_balance_nano_usd"`
+		PaidOrders        int64 `json:"paid_orders"`
+		RevenueMinor      int64 `json:"revenue_minor"`
+		TotalRequests     int64 `json:"total_requests"`
+		TotalChargeNano   int64 `json:"total_charge_nano_usd"`
+		TotalCostNano     int64 `json:"total_cost_nano_usd"`
+		TotalProfitNano   int64 `json:"total_profit_nano_usd"`
+	}
+
+	err := h.pool.QueryRow(r.Context(), `
+		SELECT
+			(SELECT COUNT(*) FROM users WHERE ($1::uuid IS NULL OR workspace_id = $1) AND ($2::uuid IS NULL OR app_id = $2)),
+			(SELECT COALESCE(SUM(balance_nano_usd), 0) FROM wallets WHERE ($1::uuid IS NULL OR workspace_id = $1) AND ($2::uuid IS NULL OR app_id = $2)),
+			(SELECT COUNT(*) FROM recharge_orders WHERE status = 'paid' AND ($1::uuid IS NULL OR workspace_id = $1) AND ($2::uuid IS NULL OR app_id = $2)),
+			(SELECT COALESCE(SUM(price_minor), 0) FROM recharge_orders WHERE status = 'paid' AND ($1::uuid IS NULL OR workspace_id = $1) AND ($2::uuid IS NULL OR app_id = $2)),
+			(SELECT COUNT(*) FROM request_logs WHERE ($1::uuid IS NULL OR workspace_id = $1) AND ($2::uuid IS NULL OR app_id = $2)),
+			(SELECT COALESCE(SUM(charge_nano_usd), 0) FROM request_logs WHERE ($1::uuid IS NULL OR workspace_id = $1) AND ($2::uuid IS NULL OR app_id = $2)),
+			(SELECT COALESCE(SUM(cost_nano_usd), 0) FROM request_logs WHERE ($1::uuid IS NULL OR workspace_id = $1) AND ($2::uuid IS NULL OR app_id = $2)),
+			(SELECT COALESCE(SUM(profit_nano_usd), 0) FROM request_logs WHERE ($1::uuid IS NULL OR workspace_id = $1) AND ($2::uuid IS NULL OR app_id = $2))
+	`, wsFilter, appFilter).Scan(
+		&overview.TotalUsers,
+		&overview.TotalBalanceNano,
+		&overview.PaidOrders,
+		&overview.RevenueMinor,
+		&overview.TotalRequests,
+		&overview.TotalChargeNano,
+		&overview.TotalCostNano,
+		&overview.TotalProfitNano,
+	)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, overview)
+}
