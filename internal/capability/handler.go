@@ -1,0 +1,218 @@
+package capability
+
+import (
+	"errors"
+	"net/http"
+	"strings"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+
+	"github.com/JiugeLi/soloapi/internal/auth"
+	"github.com/JiugeLi/soloapi/internal/httpx"
+)
+
+// RegisterRoutes mounts provider, capability, route, and app-binding endpoints.
+func (s *Store) RegisterRoutes(r chi.Router, authSvc *auth.Service) {
+	r.Group(func(pr chi.Router) {
+		pr.Use(authSvc.RequireAuth)
+		pr.Use(auth.RequireSystemPermission("providers:manage"))
+
+		pr.Get("/api/v1/providers", s.handleListProviders)
+		pr.Post("/api/v1/providers", s.handleCreateProvider)
+
+		pr.Get("/api/v1/capabilities", s.handleListCapabilities)
+		pr.Post("/api/v1/capabilities", s.handleCreateCapability)
+
+		pr.Post("/api/v1/capabilities/{capabilityId}/routes", s.handleCreateRoute)
+		pr.Put("/api/v1/apps/{appId}/capabilities/{capabilityId}", s.handleSetAppBinding)
+	})
+}
+
+func (s *Store) handleListProviders(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	wsID := p.WorkspaceID
+	if q := strings.TrimSpace(r.URL.Query().Get("workspace_id")); q != "" {
+		parsed, err := uuid.Parse(q)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
+			return
+		}
+		wsID = parsed
+	}
+	items, err := s.ListProviders(r.Context(), wsID)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"providers": items})
+}
+
+func (s *Store) handleCreateProvider(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	var body struct {
+		WorkspaceID string         `json:"workspace_id"`
+		Slug        string         `json:"slug"`
+		Name        string         `json:"name"`
+		Protocol    string         `json:"protocol"`
+		BaseURL     string         `json:"base_url"`
+		APIKey      string         `json:"api_key"`
+		Config      map[string]any `json:"config"`
+	}
+	if err := httpx.DecodeJSON(w, r, &body); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	wsID := p.WorkspaceID
+	if body.WorkspaceID != "" {
+		parsed, err := uuid.Parse(body.WorkspaceID)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
+			return
+		}
+		wsID = parsed
+	}
+	item, err := s.CreateProvider(r.Context(), CreateProviderInput{
+		WorkspaceID: wsID,
+		Slug:        body.Slug,
+		Name:        body.Name,
+		Protocol:    body.Protocol,
+		BaseURL:     body.BaseURL,
+		APIKey:      body.APIKey,
+		Config:      body.Config,
+	})
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "create_provider_failed", err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusCreated, item)
+}
+
+func (s *Store) handleListCapabilities(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	wsID := p.WorkspaceID
+	if q := strings.TrimSpace(r.URL.Query().Get("workspace_id")); q != "" {
+		parsed, err := uuid.Parse(q)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
+			return
+		}
+		wsID = parsed
+	}
+	items, err := s.ListCapabilities(r.Context(), wsID, r.URL.Query().Get("kind"))
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"capabilities": items})
+}
+
+func (s *Store) handleCreateCapability(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	var body struct {
+		WorkspaceID        string         `json:"workspace_id"`
+		Kind               string         `json:"kind"`
+		Slug               string         `json:"slug"`
+		Name               string         `json:"name"`
+		Description        string         `json:"description"`
+		PricingUnit        string         `json:"pricing_unit"`
+		InputPriceNanoUSD  int64          `json:"input_price_nano_usd"`
+		OutputPriceNanoUSD int64          `json:"output_price_nano_usd"`
+		UnitPriceNanoUSD   int64          `json:"unit_price_nano_usd"`
+		ProcurementNanoUSD int64          `json:"procurement_nano_usd"`
+		SoloAutoTier       *int           `json:"solo_auto_tier"`
+		Metadata           map[string]any `json:"metadata"`
+	}
+	if err := httpx.DecodeJSON(w, r, &body); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	wsID := p.WorkspaceID
+	if body.WorkspaceID != "" {
+		parsed, err := uuid.Parse(body.WorkspaceID)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
+			return
+		}
+		wsID = parsed
+	}
+	item, err := s.CreateCapability(r.Context(), CreateCapabilityInput{
+		WorkspaceID:        wsID,
+		Kind:               body.Kind,
+		Slug:               body.Slug,
+		Name:               body.Name,
+		Description:        body.Description,
+		PricingUnit:        body.PricingUnit,
+		InputPriceNanoUSD:  body.InputPriceNanoUSD,
+		OutputPriceNanoUSD: body.OutputPriceNanoUSD,
+		UnitPriceNanoUSD:   body.UnitPriceNanoUSD,
+		ProcurementNanoUSD: body.ProcurementNanoUSD,
+		SoloAutoTier:       body.SoloAutoTier,
+		Metadata:           body.Metadata,
+	})
+	if err != nil {
+		if errors.Is(err, ErrInvalidKind) {
+			httpx.WriteError(w, http.StatusBadRequest, "invalid_kind", err.Error())
+			return
+		}
+		httpx.WriteError(w, http.StatusBadRequest, "create_capability_failed", err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusCreated, item)
+}
+
+func (s *Store) handleCreateRoute(w http.ResponseWriter, r *http.Request) {
+	capID, err := uuid.Parse(chi.URLParam(r, "capabilityId"))
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid capabilityId")
+		return
+	}
+	var body struct {
+		ProviderID    string `json:"provider_id"`
+		UpstreamModel string `json:"upstream_model"`
+		UpstreamPath  string `json:"upstream_path"`
+		Priority      int    `json:"priority"`
+		Weight        int    `json:"weight"`
+	}
+	if err := httpx.DecodeJSON(w, r, &body); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	provID, err := uuid.Parse(body.ProviderID)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid provider_id")
+		return
+	}
+	id, err := s.CreateRoute(r.Context(), capID, provID, body.UpstreamModel, body.UpstreamPath, body.Priority, body.Weight)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "create_route_failed", err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusCreated, map[string]any{"id": id})
+}
+
+func (s *Store) handleSetAppBinding(w http.ResponseWriter, r *http.Request) {
+	appID, err := uuid.Parse(chi.URLParam(r, "appId"))
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid appId")
+		return
+	}
+	capID, err := uuid.Parse(chi.URLParam(r, "capabilityId"))
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid capabilityId")
+		return
+	}
+	var body struct {
+		IsAllowed bool `json:"is_allowed"`
+		RPMLimit  *int `json:"rpm_limit"`
+	}
+	if err := httpx.DecodeJSON(w, r, &body); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if err := s.SetAppBinding(r.Context(), appID, capID, body.IsAllowed, body.RPMLimit); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "binding_failed", err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+}

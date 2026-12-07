@@ -60,6 +60,9 @@ type Principal struct {
 	SystemPermissions []string  `json:"system_permissions"`
 	SessionID         uuid.UUID `json:"session_id,omitempty"`
 	APIKeyID          uuid.UUID `json:"api_key_id,omitempty"`
+	Scopes            []string  `json:"scopes,omitempty"`
+	DailyLimitNanoUSD *int64    `json:"daily_limit_nano_usd,omitempty"`
+	RPMLimit          *int      `json:"rpm_limit,omitempty"`
 }
 
 // HasSystemPermission returns true if the principal is owner or holds perm as admin.
@@ -408,6 +411,63 @@ func (s *Service) AuthenticateSession(ctx context.Context, rawToken string) (Pri
 		return Principal{}, ErrUserDisabled
 	}
 	return p, nil
+}
+
+// AuthenticateAPIKey validates a gateway API key and checks active user/app state.
+func (s *Service) AuthenticateAPIKey(ctx context.Context, rawKey string) (Principal, error) {
+	var (
+		p          Principal
+		userStatus string
+		appStatus  string
+	)
+	err := s.pool.QueryRow(ctx, `
+		SELECT u.id, k.workspace_id, k.app_id, u.email, u.display_name,
+			u.system_role, u.system_permissions, u.status, a.status,
+			k.id, k.scopes, k.daily_limit_nano_usd, k.rpm_limit
+		FROM api_keys k
+		JOIN users u ON u.id = k.user_id
+		JOIN apps a ON a.id = k.app_id
+		WHERE k.key_hash = $1
+		  AND k.is_active = true
+		  AND k.revoked_at IS NULL
+	`, crypto.HashToken(rawKey)).Scan(
+		&p.UserID, &p.WorkspaceID, &p.AppID, &p.Email, &p.DisplayName,
+		&p.SystemRole, &p.SystemPermissions, &userStatus, &appStatus,
+		&p.APIKeyID, &p.Scopes, &p.DailyLimitNanoUSD, &p.RPMLimit,
+	)
+	if err != nil {
+		return Principal{}, err
+	}
+	if userStatus != "active" || appStatus != "active" {
+		return Principal{}, ErrUserDisabled
+	}
+	return p, nil
+}
+
+// RequireAPIKey validates Authorization: Bearer or x-api-key for /v1/* gateway endpoints.
+func (s *Service) RequireAPIKey(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawKey := bearerToken(r)
+		if rawKey == "" {
+			rawKey = strings.TrimSpace(r.Header.Get("x-api-key"))
+		}
+		if rawKey == "" {
+			httpx.WriteError(w, http.StatusUnauthorized, "unauthorized", "missing api key")
+			return
+		}
+		p, err := s.AuthenticateAPIKey(r.Context(), rawKey)
+		if err != nil {
+			httpx.WriteError(w, http.StatusUnauthorized, "unauthorized", "invalid or inactive api key")
+			return
+		}
+		if !slices.Contains(p.Scopes, "gateway:invoke") {
+			httpx.WriteError(w, http.StatusForbidden, "forbidden", "api key lacks gateway:invoke scope")
+			return
+		}
+		_, _ = s.pool.Exec(r.Context(), `UPDATE api_keys SET last_used_at = NOW() WHERE id = $1 AND (last_used_at IS NULL OR last_used_at < NOW() - INTERVAL '1 minute')`, p.APIKeyID)
+		r = r.WithContext(context.WithValue(r.Context(), ctxPrincipalKey, p))
+		next.ServeHTTP(w, r)
+	})
 }
 
 // RevokeSession revokes the active session token.
