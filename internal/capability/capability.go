@@ -757,6 +757,114 @@ func (s *Store) TestProvider(ctx context.Context, workspaceID, providerID uuid.U
 	return res, nil
 }
 
+// UpdateProviderInput defines mutable fields on a provider (APIKey non-nil rotates credential).
+type UpdateProviderInput struct {
+	Name      *string
+	BaseURL   *string
+	IsEnabled *bool
+	APIKey    *string
+}
+
+// UpdateProvider updates provider metadata/status and optionally rotates its encrypted API key.
+func (s *Store) UpdateProvider(ctx context.Context, workspaceID, providerID uuid.UUID, in UpdateProviderInput) (Provider, error) {
+	var p Provider
+	err := db.WithTx(ctx, s.pool, func(tx pgx.Tx) error {
+		var baseURL *string
+		if in.BaseURL != nil {
+			trimmed := strings.TrimRight(strings.TrimSpace(*in.BaseURL), "/")
+			baseURL = &trimmed
+		}
+		err := tx.QueryRow(ctx, `
+			UPDATE providers
+			SET
+				name = COALESCE(NULLIF(TRIM($3), ''), name),
+				base_url = COALESCE(NULLIF($4, ''), base_url),
+				is_enabled = COALESCE($5, is_enabled),
+				updated_at = NOW()
+			WHERE id = $1 AND workspace_id = $2
+			RETURNING id, workspace_id, slug, name, protocol, base_url, is_enabled, health_status, cooldown_until, config, created_at
+		`, providerID, workspaceID, in.Name, baseURL, in.IsEnabled).Scan(
+			&p.ID, &p.WorkspaceID, &p.Slug, &p.Name, &p.Protocol, &p.BaseURL,
+			&p.IsEnabled, &p.HealthStatus, &p.CooldownUntil, &p.Config, &p.CreatedAt,
+		)
+		if err != nil {
+			return err
+		}
+
+		if in.APIKey != nil && strings.TrimSpace(*in.APIKey) != "" {
+			aad := credentialAAD(workspaceID, providerID)
+			ct, nonce, err := crypto.EncryptAESGCM(s.masterKey, []byte(strings.TrimSpace(*in.APIKey)), aad)
+			if err != nil {
+				return fmt.Errorf("encrypt credential: %w", err)
+			}
+			if _, err := tx.Exec(ctx, `UPDATE provider_credentials SET is_active = false WHERE provider_id = $1`, providerID); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO provider_credentials (id, provider_id, workspace_id, encrypted_secret, nonce)
+				VALUES ($1,$2,$3,$4,$5)
+			`, uuid.New(), providerID, workspaceID, ct, nonce); err != nil {
+				return err
+			}
+			p.HasSecret = true
+		} else {
+			_ = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM provider_credentials WHERE provider_id = $1 AND is_active = true)`, providerID).Scan(&p.HasSecret)
+		}
+		return nil
+	})
+	if err == nil {
+		s.invalidateCache()
+	}
+	return p, err
+}
+
+// UpdateCapabilityInput defines mutable capability pricing, routing tier, and status fields.
+type UpdateCapabilityInput struct {
+	Name               *string
+	Description        *string
+	InputPriceNanoUSD  *int64
+	OutputPriceNanoUSD *int64
+	UnitPriceNanoUSD   *int64
+	ProcurementNanoUSD *int64
+	SoloAutoTier       *int
+	ClearSoloAutoTier  bool
+	IsEnabled          *bool
+}
+
+// UpdateCapability updates capability pricing, solo-auto tier, and enable status.
+func (s *Store) UpdateCapability(ctx context.Context, workspaceID, capID uuid.UUID, in UpdateCapabilityInput) (Capability, error) {
+	var c Capability
+	err := s.pool.QueryRow(ctx, `
+		UPDATE capabilities
+		SET
+			name = COALESCE(NULLIF(TRIM($3), ''), name),
+			description = COALESCE($4, description),
+			input_price_nano_usd = COALESCE($5, input_price_nano_usd),
+			output_price_nano_usd = COALESCE($6, output_price_nano_usd),
+			unit_price_nano_usd = COALESCE($7, unit_price_nano_usd),
+			procurement_nano_usd = COALESCE($8, procurement_nano_usd),
+			solo_auto_tier = CASE WHEN $9::boolean THEN NULL ELSE COALESCE($10, solo_auto_tier) END,
+			is_enabled = COALESCE($11, is_enabled),
+			updated_at = NOW()
+		WHERE id = $1 AND workspace_id = $2
+		RETURNING id, workspace_id, kind, slug, name, description, pricing_unit,
+			input_price_nano_usd, output_price_nano_usd, unit_price_nano_usd,
+			procurement_nano_usd, solo_auto_tier, is_enabled, metadata, created_at
+	`, capID, workspaceID, in.Name, in.Description,
+		in.InputPriceNanoUSD, in.OutputPriceNanoUSD, in.UnitPriceNanoUSD,
+		in.ProcurementNanoUSD, in.ClearSoloAutoTier, in.SoloAutoTier, in.IsEnabled,
+	).Scan(
+		&c.ID, &c.WorkspaceID, &c.Kind, &c.Slug, &c.Name, &c.Description,
+		&c.PricingUnit, &c.InputPriceNanoUSD, &c.OutputPriceNanoUSD,
+		&c.UnitPriceNanoUSD, &c.ProcurementNanoUSD, &c.SoloAutoTier,
+		&c.IsEnabled, &c.Metadata, &c.CreatedAt,
+	)
+	if err == nil {
+		s.invalidateCache()
+	}
+	return c, err
+}
+
 func credentialAAD(workspaceID, providerID uuid.UUID) []byte {
 	return []byte(workspaceID.String() + ":" + providerID.String())
 }

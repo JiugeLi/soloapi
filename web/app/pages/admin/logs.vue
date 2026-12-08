@@ -3,57 +3,182 @@ definePageMeta({ layout: 'admin' })
 
 const { api, formatNanoUSD } = useSoloApi()
 const { isZh } = useI18nText()
-const logs = ref<any[]>([])
 
-onMounted(async () => {
-  const res = await api<{ logs: any[] }>('/api/v1/request-logs?limit=100')
-  logs.value = res.logs || []
+const logs = ref<any[]>([])
+const loading = ref(false)
+const searchQuery = ref('')
+const kindFilter = ref<'all' | 'model' | 'tool' | 'mcp' | 'agent'>('all')
+const statusFilter = ref<'all' | 'success' | 'error'>('all')
+const providerFilter = ref('')
+
+const detailsOpen = ref(false)
+const selectedLog = ref<any>(null)
+
+async function load() {
+  loading.value = true
+  try {
+    const res = await api<{ logs: any[] }>('/api/v1/request-logs?limit=200')
+    logs.value = res.logs || []
+  } finally {
+    loading.value = false
+  }
+}
+
+onMounted(load)
+
+const filtered = computed(() => {
+  const q = searchQuery.value.trim().toLowerCase()
+  const prov = providerFilter.value.trim().toLowerCase()
+  return logs.value.filter((l) => {
+    if (kindFilter.value !== 'all' && l.capability_kind !== kindFilter.value) return false
+    if (statusFilter.value === 'success' && (l.status_code < 200 || l.status_code >= 400)) return false
+    if (statusFilter.value === 'error' && l.status_code < 400) return false
+    if (prov && !(l.provider_slug || '').toLowerCase().includes(prov)) return false
+    if (q) {
+      const hay = `${l.request_id} ${l.capability_slug} ${l.task_id || ''} ${l.error_message || ''}`.toLowerCase()
+      if (!hay.includes(q)) return false
+    }
+    return true
+  })
 })
+
+const stats = computed(() => {
+  const list = filtered.value
+  const total = list.length
+  const okCount = list.filter(l => l.status_code >= 200 && l.status_code < 400).length
+  const successRate = total > 0 ? ((okCount / total) * 100).toFixed(1) : '0.0'
+  const chargeNano = list.reduce((s, l) => s + Number(l.charge_nano_usd || 0), 0)
+  const costNano = list.reduce((s, l) => s + Number(l.cost_nano_usd || 0), 0)
+  const profitNano = list.reduce((s, l) => s + Number(l.profit_nano_usd || 0), 0)
+  const avgLatency = total > 0 ? Math.round(list.reduce((s, l) => s + Number(l.latency_ms || 0), 0) / total) : 0
+  return { total, successRate, chargeNano, costNano, profitNano, avgLatency }
+})
+
+function openDetails(l: any) {
+  selectedLog.value = l
+  detailsOpen.value = true
+}
 </script>
 
 <template>
   <div class="space-y-6">
-    <div>
-      <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '网关请求日志' : 'Gateway Request Logs' }}</h1>
-      <p class="text-sm text-slate-500 mt-0.5">
-        {{ isZh ? '异步批量落库，完整记录模型/工具/MCP 消耗、采购成本、净毛利与首字延迟' : 'Async batched request logs with token usage, procurement cost, and net profit.' }}
-      </p>
+    <div class="flex flex-wrap items-center justify-between gap-4">
+      <div>
+        <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '请求记录' : 'Gateway Request Logs' }}</h1>
+        <p class="text-sm text-slate-500 mt-0.5">
+          {{ isZh ? '按能力类型、状态、供应商筛选调用明细；点击任意行查看完整耗时、Task 归因与成本毛利' : 'Inspect gateway requests, latency, token usage, cost, and net profit.' }}
+        </p>
+      </div>
+      <UButton variant="outline" color="neutral" icon="i-lucide-refresh-cw" :loading="loading" @click="load">
+        {{ isZh ? '刷新记录' : 'Refresh' }}
+      </UButton>
     </div>
 
+    <!-- 5 KPI Cards -->
+    <div class="grid grid-cols-2 lg:grid-cols-5 gap-4">
+      <UCard>
+        <div class="text-xs text-slate-500">{{ isZh ? '当前记录数' : 'Total Requests' }}</div>
+        <div class="text-xl font-bold text-slate-900 mt-1">{{ stats.total }}</div>
+      </UCard>
+      <UCard>
+        <div class="text-xs text-slate-500">{{ isZh ? '成功率' : 'Success Rate' }}</div>
+        <div class="text-xl font-bold text-emerald-600 mt-1">{{ stats.successRate }}%</div>
+      </UCard>
+      <UCard>
+        <div class="text-xs text-slate-500">{{ isZh ? '用户扣费总额' : 'Total Charged' }}</div>
+        <div class="text-xl font-bold text-slate-900 mt-1">{{ formatNanoUSD(stats.chargeNano) }}</div>
+      </UCard>
+      <UCard>
+        <div class="text-xs text-slate-500">{{ isZh ? '上游成本 / 净毛利' : 'Cost / Profit' }}</div>
+        <div class="text-sm font-semibold text-slate-800 mt-1.5">
+          {{ formatNanoUSD(stats.costNano) }} / <span class="text-emerald-600">{{ formatNanoUSD(stats.profitNano) }}</span>
+        </div>
+      </UCard>
+      <UCard>
+        <div class="text-xs text-slate-500">{{ isZh ? '平均总耗时' : 'Avg Latency' }}</div>
+        <div class="text-xl font-bold text-blue-600 mt-1">{{ stats.avgLatency }} ms</div>
+      </UCard>
+    </div>
+
+    <!-- Filters -->
+    <UCard>
+      <div class="flex flex-wrap items-center gap-3">
+        <UInput v-model="searchQuery" icon="i-lucide-search" :placeholder="isZh ? '搜索请求ID / 模型 / TaskID...' : 'Search request / model...'" class="w-60" />
+        <UInput v-model="providerFilter" :placeholder="isZh ? '筛选供应商 Slug' : 'Provider slug'" class="w-44" />
+        <select v-model="kindFilter" class="console-select">
+          <option value="all">{{ isZh ? '全部能力类型' : 'All Kinds' }}</option>
+          <option value="model">model</option>
+          <option value="tool">tool</option>
+          <option value="mcp">mcp</option>
+          <option value="agent">agent</option>
+        </select>
+        <select v-model="statusFilter" class="console-select">
+          <option value="all">{{ isZh ? '全部状态' : 'All Statuses' }}</option>
+          <option value="success">{{ isZh ? '成功 (2xx/3xx)' : 'Success' }}</option>
+          <option value="error">{{ isZh ? '失败 (4xx/5xx)' : 'Error' }}</option>
+        </select>
+      </div>
+    </UCard>
+
+    <!-- Table -->
     <UCard>
       <div class="overflow-x-auto">
         <table class="text-sm text-left">
           <thead class="bg-slate-50/80 text-xs text-slate-500 border-b border-slate-200">
             <tr>
-              <th class="px-4 py-2.5">{{ isZh ? '能力' : 'Capability' }}</th>
+              <th class="px-4 py-2.5">{{ isZh ? '时间' : 'Time' }}</th>
+              <th class="px-4 py-2.5">{{ isZh ? '能力 / 模型' : 'Capability' }}</th>
               <th class="px-4 py-2.5">{{ isZh ? '供应商' : 'Provider' }}</th>
               <th class="px-4 py-2.5">{{ isZh ? '状态' : 'Status' }}</th>
-              <th class="px-4 py-2.5">Tokens</th>
+              <th class="px-4 py-2.5">Tokens (In/Out)</th>
               <th class="px-4 py-2.5">{{ isZh ? '收费' : 'Charge' }}</th>
-              <th class="px-4 py-2.5">{{ isZh ? '成本' : 'Cost' }}</th>
               <th class="px-4 py-2.5">{{ isZh ? '毛利' : 'Profit' }}</th>
               <th class="px-4 py-2.5">TTFB / Total</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-slate-100">
-            <tr v-for="l in logs" :key="l.id" class="hover:bg-slate-50/60">
-              <td class="px-4 py-3 font-mono text-xs">{{ l.capability_kind }}:{{ l.capability_slug }}</td>
-              <td class="px-4 py-3">{{ l.provider_slug || '-' }}</td>
+            <tr
+              v-for="l in filtered"
+              :key="l.id"
+              class="hover:bg-blue-50/40 cursor-pointer"
+              @click="openDetails(l)"
+            >
+              <td class="px-4 py-3 text-xs text-slate-500 whitespace-nowrap">{{ new Date(l.created_at).toLocaleString() }}</td>
+              <td class="px-4 py-3 font-mono text-xs font-medium">{{ l.capability_kind }}:{{ l.capability_slug }}</td>
+              <td class="px-4 py-3 text-xs">{{ l.provider_slug || '-' }}</td>
               <td class="px-4 py-3"><UBadge :color="l.status_code < 400 ? 'success' : 'error'" size="xs">{{ l.status_code }}</UBadge></td>
-              <td class="px-4 py-3">{{ l.input_tokens }} / {{ l.output_tokens }}</td>
-              <td class="px-4 py-3 font-medium">{{ formatNanoUSD(l.charge_nano_usd) }}</td>
-              <td class="px-4 py-3 text-slate-500">{{ formatNanoUSD(l.cost_nano_usd) }}</td>
-              <td class="px-4 py-3 text-emerald-600 font-medium">{{ formatNanoUSD(l.profit_nano_usd) }}</td>
-              <td class="px-4 py-3 text-slate-500">{{ l.ttfb_ms }}ms / {{ l.latency_ms }}ms</td>
+              <td class="px-4 py-3 text-xs">{{ l.input_tokens }} / {{ l.output_tokens }}</td>
+              <td class="px-4 py-3 font-medium text-xs">{{ formatNanoUSD(l.charge_nano_usd) }}</td>
+              <td class="px-4 py-3 text-emerald-600 font-medium text-xs">{{ formatNanoUSD(l.profit_nano_usd) }}</td>
+              <td class="px-4 py-3 text-xs text-slate-500">{{ l.ttfb_ms }}ms / {{ l.latency_ms }}ms</td>
             </tr>
-            <tr v-if="!logs.length">
-              <td colspan="8" class="px-4 py-8 text-center text-slate-400">
-                {{ isZh ? '暂无请求记录' : 'No request logs yet.' }}
+            <tr v-if="!filtered.length">
+              <td colspan="8" class="px-4 py-10 text-center text-slate-400">
+                {{ isZh ? '暂无符合条件的请求记录' : 'No matching request logs.' }}
               </td>
             </tr>
           </tbody>
         </table>
       </div>
     </UCard>
+
+    <!-- Request Detail Modal -->
+    <UModal v-model:open="detailsOpen" :title="isZh ? '请求详情' : 'Request Details'">
+      <template #body>
+        <div v-if="selectedLog" class="space-y-3 text-sm">
+          <div class="grid grid-cols-2 gap-3 bg-slate-50 p-3 rounded-lg text-xs">
+            <div><span class="text-slate-400">Request ID:</span> <span class="font-mono break-all">{{ selectedLog.request_id }}</span></div>
+            <div><span class="text-slate-400">Task ID:</span> <span class="font-mono break-all">{{ selectedLog.task_id || '-' }}</span></div>
+            <div><span class="text-slate-400">Capability:</span> <span class="font-mono">{{ selectedLog.capability_kind }}:{{ selectedLog.capability_slug }}</span></div>
+            <div><span class="text-slate-400">Provider:</span> <span>{{ selectedLog.provider_slug || '-' }}</span></div>
+            <div><span class="text-slate-400">Status:</span> <span>HTTP {{ selectedLog.status_code }}</span></div>
+            <div><span class="text-slate-400">Latency:</span> <span>TTFB {{ selectedLog.ttfb_ms }}ms / Total {{ selectedLog.latency_ms }}ms</span></div>
+            <div><span class="text-slate-400">Tokens:</span> <span>In {{ selectedLog.input_tokens }} / Out {{ selectedLog.output_tokens }}</span></div>
+            <div><span class="text-slate-400">Charge / Cost:</span> <span>{{ formatNanoUSD(selectedLog.charge_nano_usd) }} / {{ formatNanoUSD(selectedLog.cost_nano_usd) }}</span></div>
+          </div>
+          <UAlert v-if="selectedLog.error_message" color="error" :title="selectedLog.error_message" />
+        </div>
+      </template>
+    </UModal>
   </div>
 </template>

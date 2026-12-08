@@ -17,14 +17,15 @@ const navGroups = computed(() => {
       label: t('groupOverview'),
       items: [
         { label: t('navOverview'), to: '/admin', icon: 'i-lucide-bar-chart-3', show: hasPermission(user.value, 'analytics:read') },
-        { label: t('navLogs'), to: '/admin/logs', icon: 'i-lucide-receipt-text', show: hasPermission(user.value, 'analytics:read') },
       ],
     },
     {
       key: 'gateway',
       label: t('groupGateway'),
       items: [
-        { label: t('navProviders'), to: '/admin/providers', icon: 'i-lucide-route', show: hasPermission(user.value, 'providers:manage') },
+        { label: t('navProviders'), to: '/admin/providers', icon: 'i-lucide-boxes', show: hasPermission(user.value, 'providers:manage') },
+        { label: t('navModels'), to: '/admin/models', icon: 'i-lucide-sparkles', show: hasPermission(user.value, 'providers:manage') },
+        { label: t('navLogs'), to: '/admin/logs', icon: 'i-lucide-clock', show: hasPermission(user.value, 'analytics:read') },
       ],
     },
     {

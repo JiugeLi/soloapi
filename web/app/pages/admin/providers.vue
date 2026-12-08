@@ -1,7 +1,7 @@
 <script setup lang="ts">
 definePageMeta({ layout: 'admin' })
 
-const { api, formatNanoUSD } = useSoloApi()
+const { api } = useSoloApi()
 const { isZh } = useI18nText()
 
 const presets = [
@@ -21,37 +21,24 @@ const routes = ref<any[]>([])
 const errorMsg = ref('')
 const notice = ref('')
 
-// Provider modal
+// Create Provider Modal
 const provModalOpen = ref(false)
 const provForm = reactive({ slug: '', name: '', protocol: 'openai', base_url: '', api_key: '' })
 const savingProv = ref(false)
 
-// Test probe state
+// Edit Provider Modal
+const editModalOpen = ref(false)
+const editProv = ref<any>(null)
+const editForm = reactive({ name: '', base_url: '', api_key: '', is_enabled: true })
+
+// Probe Result
 const testingId = ref('')
 const testResult = ref<{ provider: any; result: any } | null>(null)
 const importingModel = ref('')
 
-// Capability modal
-const capModalOpen = ref(false)
-const capForm = reactive({
-  kind: 'model',
-  slug: '',
-  name: '',
-  input_price_nano_usd: 1_000_000_000,
-  output_price_nano_usd: 2_000_000_000,
-  unit_price_nano_usd: 0,
-  solo_auto_tier: '' as string | number,
-})
-
-// Route modal
+// Bind Route Modal
 const routeModalOpen = ref(false)
 const routeForm = reactive({ capability_id: '', provider_id: '', upstream_model: '', upstream_path: '', priority: 100 })
-
-// Playground modal
-const playModalOpen = ref(false)
-const playForm = reactive({ api_key: '', model: 'solo-auto', prompt: '你好，请用一句话介绍 SoloAPI。' })
-const playLoading = ref(false)
-const playReply = ref('')
 
 async function load() {
   const [pRes, cRes, rRes] = await Promise.all([
@@ -101,6 +88,44 @@ async function saveProvider() {
   }
 }
 
+function openEditProvider(p: any) {
+  editProv.value = p
+  editForm.name = p.name
+  editForm.base_url = p.base_url
+  editForm.api_key = ''
+  editForm.is_enabled = p.is_enabled
+  editModalOpen.value = true
+}
+
+async function updateProvider() {
+  if (!editProv.value) return
+  errorMsg.value = ''
+  try {
+    await api(`/api/v1/providers/${editProv.value.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        name: editForm.name,
+        base_url: editForm.base_url,
+        is_enabled: editForm.is_enabled,
+        ...(editForm.api_key ? { api_key: editForm.api_key } : {}),
+      }),
+    })
+    editModalOpen.value = false
+    notice.value = isZh.value ? `供应商「${editForm.name}」已更新` : 'Provider updated'
+    await load()
+  } catch (e: any) {
+    errorMsg.value = e.message
+  }
+}
+
+async function toggleProviderEnabled(p: any) {
+  await api(`/api/v1/providers/${p.id}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ is_enabled: !p.is_enabled }),
+  })
+  await load()
+}
+
 async function testProvider(prov: any) {
   testingId.value = prov.id
   errorMsg.value = ''
@@ -145,7 +170,7 @@ async function quickImportModel(prov: any, modelId: string) {
         priority: 100,
       }),
     })
-    notice.value = isZh.value ? `已导入模型 ${modelId} 并绑定到 ${prov.name}` : `Imported ${modelId} -> ${prov.name}`
+    notice.value = isZh.value ? `已导入「${modelId}」到模型广场并绑定路由` : `Imported ${modelId}`
     await load()
   } catch (e: any) {
     errorMsg.value = e.message
@@ -156,36 +181,6 @@ async function quickImportModel(prov: any, modelId: string) {
 
 async function deleteProvider(id: string) {
   await api(`/api/v1/providers/${id}`, { method: 'DELETE' })
-  await load()
-}
-
-async function saveCapability() {
-  errorMsg.value = ''
-  try {
-    const tier = capForm.solo_auto_tier === '' ? null : Number(capForm.solo_auto_tier)
-    await api('/api/v1/capabilities', {
-      method: 'POST',
-      body: JSON.stringify({
-        kind: capForm.kind,
-        slug: capForm.slug,
-        name: capForm.name,
-        input_price_nano_usd: Number(capForm.input_price_nano_usd),
-        output_price_nano_usd: Number(capForm.output_price_nano_usd),
-        unit_price_nano_usd: Number(capForm.unit_price_nano_usd),
-        solo_auto_tier: tier,
-      }),
-    })
-    capModalOpen.value = false
-    capForm.slug = ''
-    capForm.name = ''
-    await load()
-  } catch (e: any) {
-    errorMsg.value = e.message
-  }
-}
-
-async function deleteCapability(id: string) {
-  await api(`/api/v1/capabilities/${id}`, { method: 'DELETE' })
   await load()
 }
 
@@ -208,30 +203,6 @@ async function saveRoute() {
     errorMsg.value = e.message
   }
 }
-
-async function runPlayground() {
-  playLoading.value = true
-  playReply.value = ''
-  try {
-    const res = await fetch('/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${playForm.api_key.trim()}`,
-      },
-      body: JSON.stringify({
-        model: playForm.model,
-        messages: [{ role: 'user', content: playForm.prompt }],
-      }),
-    })
-    const text = await res.text()
-    playReply.value = `HTTP ${res.status}\nRouted Model: ${res.headers.get('X-SoloAPI-Route-Model') || playForm.model}\n\n${text}`
-  } catch (e: any) {
-    playReply.value = e.message
-  } finally {
-    playLoading.value = false
-  }
-}
 </script>
 
 <template>
@@ -239,25 +210,20 @@ async function runPlayground() {
     <!-- Header -->
     <div class="flex flex-wrap items-center justify-between gap-4">
       <div>
-        <h1 class="text-xl font-semibold text-slate-900">
-          {{ isZh ? '供应商、能力目录与 solo-auto 路由' : 'Providers, Capabilities & solo-auto Routes' }}
-        </h1>
+        <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '供应商管理' : 'Provider Management' }}</h1>
         <p class="text-sm text-slate-500 mt-0.5">
-          {{ isZh ? '统一管理大模型、Tool、MCP 与外部 Agent 上游；支持连通性探测与一键导入模型' : 'Unified upstream providers, encrypted secrets, capability catalog, and solo-auto routing.' }}
+          {{ isZh ? '接入并管理上游大模型/Tool/MCP 供应商，AES-256-GCM 加密密钥并实时探测可用模型' : 'Manage upstream providers, encrypted credentials, and route bindings.' }}
         </p>
       </div>
       <div class="flex flex-wrap gap-2">
-        <UButton variant="outline" color="neutral" icon="i-lucide-play" @click="playModalOpen = true">
-          {{ isZh ? '网关在线测试' : 'Gateway Playground' }}
-        </UButton>
-        <UButton variant="soft" icon="i-lucide-layers" @click="capModalOpen = true">
-          {{ isZh ? '新增能力' : 'New Capability' }}
+        <UButton to="/admin/models" variant="outline" color="neutral" icon="i-lucide-sparkles">
+          {{ isZh ? '前往模型广场' : 'Model Marketplace' }}
         </UButton>
         <UButton variant="soft" icon="i-lucide-git-branch" @click="routeModalOpen = true">
           {{ isZh ? '绑定路由' : 'Bind Route' }}
         </UButton>
         <UButton icon="i-lucide-plus" @click="openBlankProvider">
-          {{ isZh ? '自定义供应商' : 'Add Provider' }}
+          {{ isZh ? '添加供应商' : 'Add Provider' }}
         </UButton>
       </div>
     </div>
@@ -270,7 +236,7 @@ async function runPlayground() {
       <template #header>
         <div class="flex items-center justify-between">
           <h2 class="font-semibold text-slate-900">{{ isZh ? '快速接入预设供应商' : 'Quick Provider Presets' }}</h2>
-          <span class="text-xs text-slate-400">{{ isZh ? '点击卡片即可预填配置并填入 API Key' : 'Click any preset to configure' }}</span>
+          <span class="text-xs text-slate-400">{{ isZh ? '点击卡片即可预填协议与接口地址' : 'Click any preset to configure' }}</span>
         </div>
       </template>
       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
@@ -290,13 +256,13 @@ async function runPlayground() {
       </div>
     </UCard>
 
-    <!-- Probe Result Drawer / Card -->
+    <!-- Probe Result -->
     <UCard v-if="testResult">
       <template #header>
         <div class="flex items-center justify-between">
           <div class="flex items-center gap-2">
             <UBadge :color="testResult.result.ok ? 'success' : 'error'">
-              {{ testResult.result.ok ? '连通成功' : '连通失败' }}
+              {{ testResult.result.ok ? (isZh ? '连通成功' : 'Healthy') : (isZh ? '连通失败' : 'Failed') }}
             </UBadge>
             <span class="font-semibold text-sm">{{ testResult.provider.name }}</span>
             <span class="text-xs text-slate-500">HTTP {{ testResult.result.status_code }} · {{ testResult.result.latency_ms }} ms</span>
@@ -307,11 +273,11 @@ async function runPlayground() {
       <div v-if="testResult.result.error" class="text-sm text-red-600 font-mono">{{ testResult.result.error }}</div>
       <div v-if="testResult.result.models?.length" class="space-y-2">
         <div class="text-xs text-slate-500">
-          {{ isZh ? `探测到 ${testResult.result.models.length} 个上游模型（点击一键导入能力并绑定路由）：` : `Discovered ${testResult.result.models.length} upstream models:` }}
+          {{ isZh ? `探测到 ${testResult.result.models.length} 个上游模型（点击即可导入到「模型广场」并绑定路由）：` : `Discovered ${testResult.result.models.length} models:` }}
         </div>
         <div class="flex flex-wrap gap-2 max-h-48 overflow-y-auto">
           <UButton
-            v-for="m in testResult.result.models.slice(0, 40)"
+            v-for="m in testResult.result.models.slice(0, 50)"
             :key="m"
             size="xs"
             variant="outline"
@@ -325,10 +291,10 @@ async function runPlayground() {
       </div>
     </UCard>
 
-    <!-- Providers List -->
+    <!-- Providers Table -->
     <UCard>
       <template #header>
-        <h2 class="font-semibold text-slate-900">{{ isZh ? '已配置供应商' : 'Configured Providers' }} ({{ providers.length }})</h2>
+        <h2 class="font-semibold text-slate-900">{{ isZh ? '已接入供应商' : 'Configured Providers' }} ({{ providers.length }})</h2>
       </template>
       <div class="overflow-x-auto">
         <table class="text-sm text-left">
@@ -337,7 +303,7 @@ async function runPlayground() {
               <th class="px-4 py-2.5">{{ isZh ? '名称 / Slug' : 'Name / Slug' }}</th>
               <th class="px-4 py-2.5">{{ isZh ? '协议' : 'Protocol' }}</th>
               <th class="px-4 py-2.5">Base URL</th>
-              <th class="px-4 py-2.5">{{ isZh ? '密钥 / 状态' : 'Secret / Health' }}</th>
+              <th class="px-4 py-2.5">{{ isZh ? '状态 / 密钥' : 'Status' }}</th>
               <th class="px-4 py-2.5 text-right">{{ isZh ? '操作' : 'Actions' }}</th>
             </tr>
           </thead>
@@ -350,13 +316,16 @@ async function runPlayground() {
               <td class="px-4 py-3"><UBadge size="xs" variant="subtle">{{ p.protocol }}</UBadge></td>
               <td class="px-4 py-3 font-mono text-xs text-slate-600">{{ p.base_url }}</td>
               <td class="px-4 py-3 space-x-1.5">
-                <UBadge :color="p.has_secret ? 'info' : 'neutral'" size="xs">{{ p.has_secret ? 'AES-GCM' : 'No Key' }}</UBadge>
-                <UBadge :color="p.health_status === 'healthy' ? 'success' : 'warning'" size="xs">{{ p.health_status }}</UBadge>
+                <UBadge :color="p.is_enabled ? 'success' : 'neutral'" size="xs">{{ p.is_enabled ? (isZh ? '启用' : 'Enabled') : (isZh ? '停用' : 'Disabled') }}</UBadge>
+                <UBadge :color="p.health_status === 'healthy' ? 'info' : 'warning'" size="xs">{{ p.health_status }}</UBadge>
+                <UBadge v-if="p.has_secret" color="neutral" variant="outline" size="xs">AES-GCM</UBadge>
               </td>
-              <td class="px-4 py-3 text-right space-x-2">
+              <td class="px-4 py-3 text-right space-x-1.5">
                 <UButton size="xs" variant="soft" :loading="testingId === p.id" icon="i-lucide-activity" @click="testProvider(p)">
-                  {{ isZh ? '测试 & 拉取模型' : 'Test & Probe' }}
+                  {{ isZh ? '测活 & 拉取模型' : 'Test & Probe' }}
                 </UButton>
+                <UButton size="xs" variant="ghost" color="neutral" icon="i-lucide-pencil" @click="openEditProvider(p)" />
+                <UButton size="xs" variant="ghost" :color="p.is_enabled ? 'warning' : 'success'" :icon="p.is_enabled ? 'i-lucide-power-off' : 'i-lucide-power'" @click="toggleProviderEnabled(p)" />
                 <UButton size="xs" color="error" variant="ghost" icon="i-lucide-trash-2" @click="deleteProvider(p.id)" />
               </td>
             </tr>
@@ -370,56 +339,39 @@ async function runPlayground() {
       </div>
     </UCard>
 
-    <!-- Capabilities & Routes -->
-    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
-      <UCard>
-        <template #header>
-          <h2 class="font-semibold text-slate-900">{{ isZh ? '能力目录' : 'Capabilities' }} ({{ capabilities.length }})</h2>
-        </template>
-        <div class="divide-y divide-slate-100">
-          <div v-for="c in capabilities" :key="c.id" class="py-3 flex items-center justify-between text-sm">
-            <div>
-              <div class="flex items-center gap-2">
-                <UBadge size="xs" color="neutral">{{ c.kind }}</UBadge>
-                <span class="font-medium font-mono">{{ c.slug }}</span>
-                <UBadge v-if="c.solo_auto_tier !== null && c.solo_auto_tier !== undefined" color="primary" size="xs">
-                  solo-auto T{{ c.solo_auto_tier }}
-                </UBadge>
-              </div>
-              <div class="text-xs text-slate-500 mt-1">
-                In {{ formatNanoUSD(c.input_price_nano_usd) }}/1M · Out {{ formatNanoUSD(c.output_price_nano_usd) }}/1M · Unit {{ formatNanoUSD(c.unit_price_nano_usd) }}
-              </div>
-            </div>
-            <UButton size="xs" color="error" variant="ghost" icon="i-lucide-trash-2" @click="deleteCapability(c.id)" />
-          </div>
-          <p v-if="!capabilities.length" class="text-sm text-slate-400 py-6 text-center">
-            {{ isZh ? '暂无能力条目' : 'No capabilities yet.' }}
-          </p>
-        </div>
-      </UCard>
-
-      <UCard>
-        <template #header>
-          <h2 class="font-semibold text-slate-900">{{ isZh ? '已绑定路由' : 'Active Routes' }} ({{ routes.length }})</h2>
-        </template>
-        <div class="divide-y divide-slate-100">
-          <div v-for="r in routes" :key="r.id" class="py-3 flex items-center justify-between text-sm">
-            <div>
-              <div class="font-mono text-xs font-medium text-slate-900">
-                {{ r.capability_kind }}:{{ r.capability_slug }} → {{ r.provider_name }}
-              </div>
-              <div class="text-xs text-slate-500 mt-0.5">
-                upstream_model: {{ r.upstream_model || '-' }} · path: {{ r.upstream_path || '-' }}
-              </div>
-            </div>
-            <UBadge size="xs" variant="subtle">P{{ r.priority }}</UBadge>
-          </div>
-          <p v-if="!routes.length" class="text-sm text-slate-400 py-6 text-center">
-            {{ isZh ? '暂无路由绑定' : 'No routes bound yet.' }}
-          </p>
-        </div>
-      </UCard>
-    </div>
+    <!-- Active Routes Table -->
+    <UCard>
+      <template #header>
+        <h2 class="font-semibold text-slate-900">{{ isZh ? '路由映射列表' : 'Active Route Bindings' }} ({{ routes.length }})</h2>
+      </template>
+      <div class="overflow-x-auto">
+        <table class="text-sm text-left">
+          <thead class="bg-slate-50/80 text-xs text-slate-500 border-b border-slate-200">
+            <tr>
+              <th class="px-4 py-2.5">{{ isZh ? '能力 / 模型' : 'Capability' }}</th>
+              <th class="px-4 py-2.5">{{ isZh ? '目标供应商' : 'Provider' }}</th>
+              <th class="px-4 py-2.5">{{ isZh ? '上游模型名' : 'Upstream Model' }}</th>
+              <th class="px-4 py-2.5">{{ isZh ? '上游路径' : 'Path' }}</th>
+              <th class="px-4 py-2.5">{{ isZh ? '优先级' : 'Priority' }}</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-100">
+            <tr v-for="r in routes" :key="r.id" class="hover:bg-slate-50/60">
+              <td class="px-4 py-3 font-mono text-xs font-medium">{{ r.capability_kind }}:{{ r.capability_slug }}</td>
+              <td class="px-4 py-3">{{ r.provider_name }}</td>
+              <td class="px-4 py-3 font-mono text-xs">{{ r.upstream_model || '-' }}</td>
+              <td class="px-4 py-3 font-mono text-xs text-slate-500">{{ r.upstream_path || '-' }}</td>
+              <td class="px-4 py-3"><UBadge size="xs" variant="subtle">P{{ r.priority }}</UBadge></td>
+            </tr>
+            <tr v-if="!routes.length">
+              <td colspan="5" class="px-4 py-8 text-center text-slate-400">
+                {{ isZh ? '暂无路由绑定，测活供应商后点击探测到的模型即可自动绑定' : 'No routes bound yet.' }}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </UCard>
 
     <!-- Modal: Add Provider -->
     <UModal v-model:open="provModalOpen" :title="isZh ? '添加供应商' : 'Add Provider'">
@@ -447,53 +399,32 @@ async function runPlayground() {
           </UFormField>
           <div class="flex justify-end gap-2 pt-2">
             <UButton variant="ghost" color="neutral" @click="provModalOpen = false">{{ isZh ? '取消' : 'Cancel' }}</UButton>
-            <UButton type="submit" :loading="savingProv">{{ isZh ? '保存供应商' : 'Save Provider' }}</UButton>
+            <UButton type="submit" :loading="savingProv">{{ isZh ? '保存供应商' : 'Save' }}</UButton>
           </div>
         </form>
       </template>
     </UModal>
 
-    <!-- Modal: Add Capability -->
-    <UModal v-model:open="capModalOpen" :title="isZh ? '新增能力' : 'Create Capability'">
+    <!-- Modal: Edit Provider -->
+    <UModal v-model:open="editModalOpen" :title="isZh ? '编辑供应商' : 'Edit Provider'">
       <template #body>
-        <form class="space-y-3.5" @submit.prevent="saveCapability">
-          <UFormField :label="isZh ? '能力类型' : 'Kind'">
-            <select v-model="capForm.kind" class="console-select w-full">
-              <option value="model">model</option>
-              <option value="tool">tool</option>
-              <option value="mcp">mcp</option>
-              <option value="agent">agent</option>
-            </select>
-          </UFormField>
-          <UFormField :label="isZh ? '能力 Slug' : 'Slug'">
-            <UInput v-model="capForm.slug" placeholder="gpt-4o-mini / web.search" required class="w-full" />
-          </UFormField>
+        <form class="space-y-4" @submit.prevent="updateProvider">
           <UFormField :label="isZh ? '显示名称' : 'Name'">
-            <UInput v-model="capForm.name" required class="w-full" />
+            <UInput v-model="editForm.name" required class="w-full" />
           </UFormField>
-          <div class="grid grid-cols-2 gap-3">
-            <UFormField label="Input nano-USD / 1M">
-              <UInput v-model.number="capForm.input_price_nano_usd" type="number" class="w-full" />
-            </UFormField>
-            <UFormField label="Output nano-USD / 1M">
-              <UInput v-model.number="capForm.output_price_nano_usd" type="number" class="w-full" />
-            </UFormField>
-          </div>
-          <UFormField :label="isZh ? '单次计费 nano-USD（Tool/MCP/Agent）' : 'Unit Price nano-USD'">
-            <UInput v-model.number="capForm.unit_price_nano_usd" type="number" class="w-full" />
+          <UFormField label="Base URL">
+            <UInput v-model="editForm.base_url" required class="w-full" />
           </UFormField>
-          <UFormField :label="isZh ? 'solo-auto 智能路由档位' : 'solo-auto Tier'">
-            <select v-model="capForm.solo_auto_tier" class="console-select w-full">
-              <option value="">{{ isZh ? '不参与 solo-auto' : 'None' }}</option>
-              <option :value="0">T0 (Fast / Cheap)</option>
-              <option :value="1">T1 (Balanced)</option>
-              <option :value="2">T2 (Capable)</option>
-              <option :value="3">T3 (Strong / Complex)</option>
-            </select>
+          <UFormField :label="isZh ? '轮换 API Key（留空则保持原密钥不变）' : 'Rotate API Key (optional)'">
+            <UInput v-model="editForm.api_key" type="password" placeholder="sk-..." class="w-full" />
           </UFormField>
+          <label class="flex items-center gap-2 text-sm cursor-pointer">
+            <input v-model="editForm.is_enabled" type="checkbox">
+            <span>{{ isZh ? '启用该供应商' : 'Provider Enabled' }}</span>
+          </label>
           <div class="flex justify-end gap-2 pt-2">
-            <UButton variant="ghost" color="neutral" @click="capModalOpen = false">{{ isZh ? '取消' : 'Cancel' }}</UButton>
-            <UButton type="submit">{{ isZh ? '创建能力' : 'Create' }}</UButton>
+            <UButton variant="ghost" color="neutral" @click="editModalOpen = false">{{ isZh ? '取消' : 'Cancel' }}</UButton>
+            <UButton type="submit">{{ isZh ? '保存修改' : 'Update' }}</UButton>
           </div>
         </form>
       </template>
@@ -526,25 +457,6 @@ async function runPlayground() {
             <UButton variant="ghost" color="neutral" @click="routeModalOpen = false">{{ isZh ? '取消' : 'Cancel' }}</UButton>
             <UButton type="submit">{{ isZh ? '确认绑定' : 'Bind' }}</UButton>
           </div>
-        </form>
-      </template>
-    </UModal>
-
-    <!-- Modal: Gateway Playground -->
-    <UModal v-model:open="playModalOpen" :title="isZh ? '网关在线测试 (Playground)' : 'Gateway Playground'">
-      <template #body>
-        <form class="space-y-3.5" @submit.prevent="runPlayground">
-          <UFormField :label="isZh ? 'Gateway API Key（在 SoloMux 门户创建）' : 'Gateway API Key'">
-            <UInput v-model="playForm.api_key" placeholder="sk-solo-..." required class="w-full" />
-          </UFormField>
-          <UFormField :label="isZh ? '模型 / solo-auto' : 'Model'">
-            <UInput v-model="playForm.model" placeholder="solo-auto" required class="w-full" />
-          </UFormField>
-          <UFormField :label="isZh ? '测试消息' : 'Prompt'">
-            <UTextarea v-model="playForm.prompt" :rows="3" class="w-full" />
-          </UFormField>
-          <UButton type="submit" block :loading="playLoading">{{ isZh ? '发送测试请求' : 'Send Request' }}</UButton>
-          <pre v-if="playReply" class="bg-slate-900 text-slate-100 text-xs p-3 rounded-lg overflow-x-auto max-h-60 whitespace-pre-wrap">{{ playReply }}</pre>
         </form>
       </template>
     </UModal>
