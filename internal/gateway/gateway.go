@@ -76,8 +76,14 @@ func NewHandler(pool *pgxpool.Pool, store *capability.Store, ledger *billing.Led
 	}
 }
 
-// RegisterRoutes mounts all /v1/* gateway endpoints behind API key authentication.
+// RegisterRoutes mounts all /v1/* gateway endpoints and admin router simulator.
 func (h *Handler) RegisterRoutes(r chi.Router, authSvc *auth.Service) {
+	r.Group(func(ar chi.Router) {
+		ar.Use(authSvc.RequireAuth)
+		ar.Use(auth.RequireSystemPermission("providers:manage"))
+		ar.Post("/api/v1/router/simulate", h.handleRouterSimulate)
+	})
+
 	r.Group(func(gr chi.Router) {
 		gr.Use(authSvc.RequireAPIKey)
 
@@ -92,6 +98,35 @@ func (h *Handler) RegisterRoutes(r chi.Router, authSvc *auth.Service) {
 
 		gr.Post("/v1/tasks", h.handleCreateTask)
 		gr.Post("/v1/tasks/{taskId}/complete", h.handleCompleteTask)
+	})
+}
+
+func (h *Handler) handleRouterSimulate(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	var body struct {
+		Messages []any `json:"messages"`
+		HasTools bool  `json:"has_tools"`
+	}
+	if err := httpx.DecodeJSON(w, r, &body); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	tier, reason := ClassifyComplexity(body.Messages, body.HasTools)
+	models, err := h.store.ListSoloAutoModels(r.Context(), p.WorkspaceID, p.AppID)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	selected, ok := SelectSoloAutoModel(models, tier)
+	var selectedModel any
+	if ok {
+		selectedModel = selected
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{
+		"tier":                    tier,
+		"reason":                  reason,
+		"selected_model":          selectedModel,
+		"available_tiered_models": models,
 	})
 }
 

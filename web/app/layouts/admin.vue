@@ -25,14 +25,16 @@ const navGroups = computed(() => {
       items: [
         { label: t('navProviders'), to: '/admin/providers', icon: 'i-lucide-boxes', show: hasPermission(user.value, 'providers:manage') },
         { label: t('navModels'), to: '/admin/models', icon: 'i-lucide-sparkles', show: hasPermission(user.value, 'providers:manage') },
+        { label: t('navRouter'), to: '/admin/router', icon: 'i-lucide-route', show: hasPermission(user.value, 'providers:manage') },
         { label: t('navLogs'), to: '/admin/logs', icon: 'i-lucide-clock', show: hasPermission(user.value, 'analytics:read') },
+        { label: t('navSettings'), to: '/admin/settings', icon: 'i-lucide-settings-2', show: hasPermission(user.value, 'workspaces:manage') },
       ],
     },
     {
       key: 'workspace',
       label: t('groupWorkspace'),
       items: [
-        { label: t('navWorkspaces'), to: '/admin/workspaces', icon: 'i-lucide-boxes', show: hasPermission(user.value, 'workspaces:manage') },
+        { label: t('navWorkspaces'), to: '/admin/workspaces', icon: 'i-lucide-briefcase-business', show: hasPermission(user.value, 'workspaces:manage') },
         { label: t('navDeploy'), to: '/admin/deploy', icon: 'i-lucide-cloud-cog', show: hasPermission(user.value, 'deploy:manage') },
       ],
     },
@@ -48,6 +50,7 @@ const navGroups = computed(() => {
       label: t('groupSystem'),
       items: [
         { label: t('navUsers'), to: '/admin/users', icon: 'i-lucide-users', show: hasPermission(user.value, 'users:manage') },
+        { label: t('navAccount'), to: '/admin/account', icon: 'i-lucide-user-cog', show: true },
       ],
     },
   ]

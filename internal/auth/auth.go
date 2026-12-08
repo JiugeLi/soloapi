@@ -476,6 +476,36 @@ func (s *Service) RevokeSession(ctx context.Context, sessionID uuid.UUID) error 
 	return err
 }
 
+// UpdateDisplayName updates the current user's display name.
+func (s *Service) UpdateDisplayName(ctx context.Context, userID uuid.UUID, displayName string) error {
+	displayName = strings.TrimSpace(displayName)
+	if displayName == "" {
+		return errors.New("display_name is required")
+	}
+	_, err := s.pool.Exec(ctx, `UPDATE users SET display_name = $2, updated_at = NOW() WHERE id = $1`, userID, displayName)
+	return err
+}
+
+// ChangePassword verifies currentPassword and stores a new scrypt password hash.
+func (s *Service) ChangePassword(ctx context.Context, userID uuid.UUID, currentPassword, newPassword string) error {
+	if len(newPassword) < 8 {
+		return errors.New("new password must be at least 8 characters")
+	}
+	var currentHash string
+	if err := s.pool.QueryRow(ctx, `SELECT password_hash FROM users WHERE id = $1`, userID).Scan(&currentHash); err != nil {
+		return err
+	}
+	if !crypto.VerifyPassword(currentPassword, currentHash) {
+		return ErrInvalidCredentials
+	}
+	newHash, err := crypto.HashPassword(newPassword)
+	if err != nil {
+		return err
+	}
+	_, err = s.pool.Exec(ctx, `UPDATE users SET password_hash = $2, updated_at = NOW() WHERE id = $1`, userID, newHash)
+	return err
+}
+
 // WorkspaceMiddleware resolves the target Workspace from Host or X-SoloAPI-Workspace-Slug
 // before handlers execute, skipping if the database has not been initialized yet.
 func (s *Service) WorkspaceMiddleware(next http.Handler) http.Handler {

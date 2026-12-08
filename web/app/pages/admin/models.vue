@@ -40,6 +40,7 @@ const editForm = reactive({
 // Use / Debug Dialog (mirrors original UseModelDialog)
 const useOpen = ref(false)
 const useCap = ref<any>(null)
+const useTab = ref<'curl' | 'python' | 'js'>('curl')
 const apiKeys = ref<any[]>([])
 const testKey = ref('')
 const testPrompt = ref('你好，请简单介绍你自己。')
@@ -170,17 +171,45 @@ function openUseDialog(c: any) {
 const curlSnippet = computed(() => {
   if (!useCap.value) return ''
   const origin = import.meta.client ? window.location.origin : 'http://127.0.0.1:8080'
+  const key = testKey.value || 'sk-solo-YOUR_API_KEY'
   if (useCap.value.kind === 'model') {
     return `curl ${origin}/v1/chat/completions \\
-  -H "Authorization: Bearer ${testKey.value || 'sk-solo-YOUR_API_KEY'}" \\
+  -H "Authorization: Bearer ${key}" \\
   -H "Content-Type: application/json" \\
   -d '{"model":"${useCap.value.slug}","messages":[{"role":"user","content":"Hello"}]}'`
   }
   return `curl ${origin}/v1/capabilities/${useCap.value.slug}/invoke \\
-  -H "Authorization: Bearer ${testKey.value || 'sk-solo-YOUR_API_KEY'}" \\
+  -H "Authorization: Bearer ${key}" \\
   -H "Content-Type: application/json" \\
   -d '{"query":"hello"}'`
 })
+
+const pythonSnippet = computed(() => {
+  if (!useCap.value) return ''
+  const origin = import.meta.client ? window.location.origin : 'http://127.0.0.1:8080'
+  const key = testKey.value || 'sk-solo-YOUR_API_KEY'
+  return `from openai import OpenAI
+client = OpenAI(base_url="${origin}/v1", api_key="${key}")
+resp = client.chat.completions.create(
+    model="${useCap.value.slug}",
+    messages=[{"role": "user", "content": "Hello"}]
+)
+print(resp.choices[0].message.content)`
+})
+
+const jsSnippet = computed(() => {
+  if (!useCap.value) return ''
+  const origin = import.meta.client ? window.location.origin : 'http://127.0.0.1:8080'
+  const key = testKey.value || 'sk-solo-YOUR_API_KEY'
+  return `const res = await fetch("${origin}/v1/chat/completions", {
+  method: "POST",
+  headers: { "Authorization": "Bearer ${key}", "Content-Type": "application/json" },
+  body: JSON.stringify({ model: "${useCap.value.slug}", messages: [{ role: "user", content: "Hello" }] })
+});
+console.log(await res.json());`
+})
+
+const activeSnippet = computed(() => useTab.value === 'python' ? pythonSnippet.value : useTab.value === 'js' ? jsSnippet.value : curlSnippet.value)
 
 async function runLiveTest() {
   if (!useCap.value || !testKey.value.trim()) {
@@ -436,8 +465,12 @@ async function runLiveTest() {
       <template #body>
         <div class="space-y-4">
           <div>
-            <div class="text-xs font-medium text-slate-500 mb-1">cURL</div>
-            <pre class="bg-slate-900 text-slate-100 text-xs p-3 rounded-lg overflow-x-auto whitespace-pre-wrap">{{ curlSnippet }}</pre>
+            <div class="flex gap-1.5 mb-2">
+              <UButton size="xs" :variant="useTab === 'curl' ? 'solid' : 'outline'" color="neutral" @click="useTab = 'curl'">cURL</UButton>
+              <UButton size="xs" :variant="useTab === 'python' ? 'solid' : 'outline'" color="neutral" @click="useTab = 'python'">Python SDK</UButton>
+              <UButton size="xs" :variant="useTab === 'js' ? 'solid' : 'outline'" color="neutral" @click="useTab = 'js'">Node.js</UButton>
+            </div>
+            <pre class="bg-slate-900 text-slate-100 text-xs p-3 rounded-lg overflow-x-auto whitespace-pre-wrap">{{ activeSnippet }}</pre>
           </div>
           <UFormField :label="isZh ? `输入 Gateway API Key（你当前有 ${apiKeys.length} 个有效 Key）` : 'Gateway API Key'">
             <UInput v-model="testKey" placeholder="sk-solo-..." class="w-full" />

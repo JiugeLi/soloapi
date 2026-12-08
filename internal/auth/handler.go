@@ -25,6 +25,8 @@ func (s *Service) RegisterRoutes(r chi.Router) {
 		pr.Use(s.RequireAuth)
 		pr.Post("/api/v1/auth/logout", s.handleLogout)
 		pr.Get("/api/v1/auth/me", s.handleMe)
+		pr.Patch("/api/v1/auth/me", s.handleUpdateMe)
+		pr.Post("/api/v1/auth/change-password", s.handleChangePassword)
 
 		pr.Get("/api/v1/api-keys", s.handleListAPIKeys)
 		pr.Post("/api/v1/api-keys", s.handleCreateAPIKey)
@@ -174,6 +176,43 @@ func (s *Service) handleMe(w http.ResponseWriter, r *http.Request) {
 		"user":      p,
 		"workspace": ws,
 	})
+}
+
+func (s *Service) handleUpdateMe(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFromContext(r.Context())
+	var body struct {
+		DisplayName string `json:"display_name"`
+	}
+	if err := httpx.DecodeJSON(w, r, &body); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if err := s.UpdateDisplayName(r.Context(), p.UserID, body.DisplayName); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "update_failed", err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "display_name": body.DisplayName})
+}
+
+func (s *Service) handleChangePassword(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFromContext(r.Context())
+	var body struct {
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
+	}
+	if err := httpx.DecodeJSON(w, r, &body); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if err := s.ChangePassword(r.Context(), p.UserID, body.CurrentPassword, body.NewPassword); err != nil {
+		if errors.Is(err, ErrInvalidCredentials) {
+			httpx.WriteError(w, http.StatusUnauthorized, "invalid_password", "current password is incorrect")
+			return
+		}
+		httpx.WriteError(w, http.StatusBadRequest, "change_password_failed", err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 type apiKeyItem struct {

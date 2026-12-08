@@ -5,16 +5,47 @@ const { api, formatNanoUSD } = useSoloApi()
 const { isZh } = useI18nText()
 
 const orders = ref<any[]>([])
+const accounts = ref<any[]>([])
 const creditForm = reactive({ user_id: '', amount_usd: 10, note: 'admin top-up' })
 const pkgForm = reactive({ name: 'Starter $10', credit_usd: 10, price_usd: 10 })
 const codeForm = reactive({ credit_usd: 5, max_uses: 1 })
+const acctForm = reactive({ provider: 'stripe', name: 'ws-stripe', webhook_secret: '' })
 const generatedCode = ref('')
 const notice = ref('')
 const errorMsg = ref('')
 
 async function load() {
-  const res = await api<{ orders: any[] }>('/api/v1/payment/orders')
-  orders.value = res.orders || []
+  const [oRes, aRes] = await Promise.all([
+    api<{ orders: any[] }>('/api/v1/payment/orders'),
+    api<{ accounts: any[] }>('/api/v1/payment/accounts'),
+  ])
+  orders.value = oRes.orders || []
+  accounts.value = aRes.accounts || []
+}
+
+async function createPaymentAccount() {
+  errorMsg.value = ''
+  notice.value = ''
+  try {
+    await api('/api/v1/payment/accounts', {
+      method: 'POST',
+      body: JSON.stringify({
+        provider: acctForm.provider,
+        name: acctForm.name,
+        config: { webhook_secret: acctForm.webhook_secret },
+      }),
+    })
+    acctForm.webhook_secret = ''
+    notice.value = isZh.value ? '支付账号已加密保存' : 'Payment account saved'
+    await load()
+  } catch (e: any) {
+    errorMsg.value = e.message
+  }
+}
+
+function webhookURL(accountId: string) {
+  const origin = import.meta.client ? window.location.origin : ''
+  return `${origin}/api/v1/payment/webhooks/stripe/${accountId}`
 }
 
 onMounted(load)
@@ -127,6 +158,34 @@ async function refund(orderId: string) {
         </form>
       </UCard>
     </div>
+
+    <UCard>
+      <template #header><h2 class="font-semibold">{{ isZh ? '支付渠道配置（Workspace 独立收款与 Webhook）' : 'Workspace Payment Accounts' }}</h2></template>
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+        <form class="space-y-3" @submit.prevent="createPaymentAccount">
+          <select v-model="acctForm.provider" class="console-select w-full">
+            <option value="stripe">Stripe</option>
+            <option value="wechat">WeChat Pay 微信支付</option>
+            <option value="manual">Manual 人工核账</option>
+          </select>
+          <UInput v-model="acctForm.name" :placeholder="isZh ? '账号备注名' : 'Account Name'" required class="w-full" />
+          <UInput v-model="acctForm.webhook_secret" type="password" placeholder="Webhook Secret (whsec_...)" class="w-full" />
+          <UButton type="submit" size="sm">{{ isZh ? '保存收款渠道（AES-GCM 加密）' : 'Save Payment Account' }}</UButton>
+        </form>
+        <div class="divide-y divide-slate-100 text-sm">
+          <div v-for="a in accounts" :key="a.id" class="py-2.5">
+            <div class="flex items-center justify-between">
+              <span class="font-medium">{{ a.name }}</span>
+              <UBadge size="xs">{{ a.provider }}</UBadge>
+            </div>
+            <div v-if="a.provider === 'stripe'" class="text-xs text-slate-500 font-mono mt-1 break-all">
+              Webhook: {{ webhookURL(a.id) }}
+            </div>
+          </div>
+          <p v-if="!accounts.length" class="text-xs text-slate-400 py-4">{{ isZh ? '暂未配置收款账号' : 'No payment accounts yet.' }}</p>
+        </div>
+      </div>
+    </UCard>
 
     <UCard>
       <template #header><h2 class="font-semibold">{{ isZh ? '充值订单列表' : 'Recharge Orders' }}</h2></template>

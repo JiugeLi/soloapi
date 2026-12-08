@@ -15,8 +15,13 @@ import (
 	"github.com/JiugeLi/soloapi/internal/httpx"
 )
 
-// RegisterRoutes mounts provider, capability, route, and app-binding endpoints.
+// RegisterRoutes mounts provider, capability, route, app-binding, and portal catalog endpoints.
 func (s *Store) RegisterRoutes(r chi.Router, authSvc *auth.Service) {
+	r.Group(func(ur chi.Router) {
+		ur.Use(authSvc.RequireAuth)
+		ur.Get("/api/v1/portal/capabilities", s.handlePortalCapabilities)
+	})
+
 	r.Group(func(pr chi.Router) {
 		pr.Use(authSvc.RequireAuth)
 		pr.Use(auth.RequireSystemPermission("providers:manage"))
@@ -382,4 +387,61 @@ func (s *Store) handleUpdateCapability(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, item)
+}
+
+func (s *Store) handlePortalCapabilities(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	rows, err := s.pool.Query(r.Context(), `
+		SELECT c.id, c.kind, c.slug, c.name, c.description, c.pricing_unit,
+			c.input_price_nano_usd, c.output_price_nano_usd, c.unit_price_nano_usd, c.solo_auto_tier
+		FROM capabilities c
+		LEFT JOIN app_capability_bindings b ON b.capability_id = c.id AND b.app_id = $2
+		WHERE c.workspace_id = $1
+		  AND c.is_enabled = true
+		  AND COALESCE(b.is_allowed, true) = true
+		  AND EXISTS (
+			SELECT 1 FROM capability_routes r
+			JOIN providers pv ON pv.id = r.provider_id
+			WHERE r.capability_id = c.id AND r.is_enabled = true AND pv.is_enabled = true
+		  )
+		ORDER BY c.kind ASC, c.solo_auto_tier ASC NULLS LAST, c.slug ASC
+	`, p.WorkspaceID, p.AppID)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	defer rows.Close()
+
+	type portalCap struct {
+		ID                 uuid.UUID `json:"id"`
+		Kind               string    `json:"kind"`
+		Slug               string    `json:"slug"`
+		Name               string    `json:"name"`
+		Description        string    `json:"description"`
+		PricingUnit        string    `json:"pricing_unit"`
+		InputPriceNanoUSD  int64     `json:"input_price_nano_usd"`
+		OutputPriceNanoUSD int64     `json:"output_price_nano_usd"`
+		UnitPriceNanoUSD   int64     `json:"unit_price_nano_usd"`
+		SoloAutoTier       *int      `json:"solo_auto_tier,omitempty"`
+	}
+	items := []portalCap{}
+	hasTiered := false
+	for rows.Next() {
+		var item portalCap
+		if err := rows.Scan(
+			&item.ID, &item.Kind, &item.Slug, &item.Name, &item.Description, &item.PricingUnit,
+			&item.InputPriceNanoUSD, &item.OutputPriceNanoUSD, &item.UnitPriceNanoUSD, &item.SoloAutoTier,
+		); err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		if item.Kind == "model" && item.SoloAutoTier != nil {
+			hasTiered = true
+		}
+		items = append(items, item)
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{
+		"capabilities":  items,
+		"has_solo_auto": hasTiered,
+	})
 }
