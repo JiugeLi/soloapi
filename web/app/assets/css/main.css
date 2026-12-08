@@ -1,2 +1,45 @@
 @import "tailwindcss";
 @import "@nuxt/ui";
+
+@theme inline {
+  --font-sans: "Inter", "SF Pro Text", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+
+:root {
+  --radius: 0.75rem;
+  --background: #f5f7fb;
+  --foreground: #0f172a;
+  --primary: #2563eb;
+  --ui-primary: #2563eb;
+  --ui-bg: #ffffff;
+  --ui-bg-muted: #f7f9fc;
+  --ui-border: #e2e8f0;
+}
+
+body {
+  background-color: #f5f7fb;
+  color: #0f172a;
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+.sa-console table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.sa-console .console-select {
+  border: 1px solid #e2e8f0;
+  background-color: #ffffff;
+  border-radius: 0.5rem;
+  padding: 0.45rem 0.75rem;
+  font-size: 0.875rem;
+  color: #0f172a;
+  outline: none;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.sa-console .console-select:focus {
+  border-color: #2563eb;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.14);
+}

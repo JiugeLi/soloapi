@@ -7,6 +7,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/JiugeLi/soloapi/internal/auth"
 	"github.com/JiugeLi/soloapi/internal/httpx"
@@ -20,10 +21,14 @@ func (s *Store) RegisterRoutes(r chi.Router, authSvc *auth.Service) {
 
 		pr.Get("/api/v1/providers", s.handleListProviders)
 		pr.Post("/api/v1/providers", s.handleCreateProvider)
+		pr.Post("/api/v1/providers/{providerId}/test", s.handleTestProvider)
+		pr.Delete("/api/v1/providers/{providerId}", s.handleDeleteProvider)
 
 		pr.Get("/api/v1/capabilities", s.handleListCapabilities)
 		pr.Post("/api/v1/capabilities", s.handleCreateCapability)
+		pr.Delete("/api/v1/capabilities/{capabilityId}", s.handleDeleteCapability)
 
+		pr.Get("/api/v1/routes", s.handleListRoutes)
 		pr.Post("/api/v1/capabilities/{capabilityId}/routes", s.handleCreateRoute)
 		pr.Put("/api/v1/apps/{appId}/capabilities/{capabilityId}", s.handleSetAppBinding)
 	})
@@ -215,4 +220,69 @@ func (s *Store) handleSetAppBinding(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Store) handleTestProvider(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	provID, err := uuid.Parse(chi.URLParam(r, "providerId"))
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid providerId")
+		return
+	}
+	res, err := s.TestProvider(r.Context(), p.WorkspaceID, provID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			httpx.WriteError(w, http.StatusNotFound, "not_found", "provider not found")
+			return
+		}
+		httpx.WriteError(w, http.StatusInternalServerError, "test_failed", err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, res)
+}
+
+func (s *Store) handleDeleteProvider(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	provID, err := uuid.Parse(chi.URLParam(r, "providerId"))
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid providerId")
+		return
+	}
+	if err := s.DeleteProvider(r.Context(), p.WorkspaceID, provID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			httpx.WriteError(w, http.StatusNotFound, "not_found", "provider not found")
+			return
+		}
+		httpx.WriteError(w, http.StatusInternalServerError, "delete_failed", err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Store) handleDeleteCapability(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	capID, err := uuid.Parse(chi.URLParam(r, "capabilityId"))
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid capabilityId")
+		return
+	}
+	if err := s.DeleteCapability(r.Context(), p.WorkspaceID, capID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			httpx.WriteError(w, http.StatusNotFound, "not_found", "capability not found")
+			return
+		}
+		httpx.WriteError(w, http.StatusInternalServerError, "delete_failed", err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Store) handleListRoutes(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	items, err := s.ListRoutes(r.Context(), p.WorkspaceID)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"routes": items})
 }

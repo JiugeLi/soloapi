@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -571,6 +573,188 @@ func (s *Store) MarkProviderCooldown(ctx context.Context, providerID uuid.UUID, 
 		UPDATE providers SET health_status = 'cooldown', cooldown_until = $2, updated_at = NOW()
 		WHERE id = $1
 	`, providerID, until)
+}
+
+// DeleteProvider removes a provider (cascading its credentials and routes) from a workspace.
+func (s *Store) DeleteProvider(ctx context.Context, workspaceID, providerID uuid.UUID) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM providers WHERE id = $1 AND workspace_id = $2`, providerID, workspaceID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return pgx.ErrNoRows
+	}
+	s.invalidateCache()
+	return nil
+}
+
+// DeleteCapability removes a capability and its routes from a workspace.
+func (s *Store) DeleteCapability(ctx context.Context, workspaceID, capID uuid.UUID) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM capabilities WHERE id = $1 AND workspace_id = $2`, capID, workspaceID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return pgx.ErrNoRows
+	}
+	s.invalidateCache()
+	return nil
+}
+
+// RouteView summarizes a capability-to-provider route binding for the admin console.
+type RouteView struct {
+	ID             uuid.UUID `json:"id"`
+	CapabilityID   uuid.UUID `json:"capability_id"`
+	CapabilityKind string    `json:"capability_kind"`
+	CapabilitySlug string    `json:"capability_slug"`
+	ProviderID     uuid.UUID `json:"provider_id"`
+	ProviderSlug   string    `json:"provider_slug"`
+	ProviderName   string    `json:"provider_name"`
+	UpstreamModel  string    `json:"upstream_model"`
+	UpstreamPath   string    `json:"upstream_path"`
+	Priority       int       `json:"priority"`
+	Weight         int       `json:"weight"`
+	IsEnabled      bool      `json:"is_enabled"`
+}
+
+// ListRoutes returns all capability routes in a workspace.
+func (s *Store) ListRoutes(ctx context.Context, workspaceID uuid.UUID) ([]RouteView, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT r.id, r.capability_id, c.kind, c.slug, r.provider_id, p.slug, p.name,
+			r.upstream_model, r.upstream_path, r.priority, r.weight, r.is_enabled
+		FROM capability_routes r
+		JOIN capabilities c ON c.id = r.capability_id
+		JOIN providers p ON p.id = r.provider_id
+		WHERE c.workspace_id = $1
+		ORDER BY c.kind ASC, c.slug ASC, r.priority ASC
+	`, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []RouteView{}
+	for rows.Next() {
+		var rv RouteView
+		if err := rows.Scan(
+			&rv.ID, &rv.CapabilityID, &rv.CapabilityKind, &rv.CapabilitySlug,
+			&rv.ProviderID, &rv.ProviderSlug, &rv.ProviderName,
+			&rv.UpstreamModel, &rv.UpstreamPath, &rv.Priority, &rv.Weight, &rv.IsEnabled,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, rv)
+	}
+	return out, rows.Err()
+}
+
+// ProviderTestResult holds the outcome of probing an upstream provider.
+type ProviderTestResult struct {
+	OK         bool     `json:"ok"`
+	StatusCode int      `json:"status_code"`
+	LatencyMS  int64    `json:"latency_ms"`
+	Models     []string `json:"models"`
+	Error      string   `json:"error,omitempty"`
+}
+
+// TestProvider decrypts the provider credential, probes upstream models/health, and resets cooldown if healthy.
+func (s *Store) TestProvider(ctx context.Context, workspaceID, providerID uuid.UUID) (ProviderTestResult, error) {
+	var (
+		protocol string
+		baseURL  string
+		enc      []byte
+		nonce    []byte
+	)
+	err := s.pool.QueryRow(ctx, `
+		SELECT p.protocol, p.base_url, pc.encrypted_secret, pc.nonce
+		FROM providers p
+		LEFT JOIN LATERAL (
+			SELECT encrypted_secret, nonce
+			FROM provider_credentials
+			WHERE provider_id = p.id AND is_active = true
+			ORDER BY weight DESC, created_at ASC
+			LIMIT 1
+		) pc ON true
+		WHERE p.id = $1 AND p.workspace_id = $2
+	`, providerID, workspaceID).Scan(&protocol, &baseURL, &enc, &nonce)
+	if err != nil {
+		return ProviderTestResult{}, err
+	}
+
+	var apiKey string
+	if len(enc) > 0 {
+		plain, err := crypto.DecryptAESGCM(s.masterKey, enc, nonce, credentialAAD(workspaceID, providerID))
+		if err != nil {
+			return ProviderTestResult{}, fmt.Errorf("decrypt credential: %w", err)
+		}
+		apiKey = string(plain)
+	}
+
+	probeURL := strings.TrimRight(baseURL, "/")
+	if protocol == "openai" || protocol == "anthropic" {
+		if strings.HasSuffix(probeURL, "/v1") {
+			probeURL += "/models"
+		} else {
+			probeURL += "/v1/models"
+		}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
+	if err != nil {
+		return ProviderTestResult{OK: false, Error: err.Error()}, nil
+	}
+	if apiKey != "" {
+		if protocol == "anthropic" {
+			req.Header.Set("x-api-key", apiKey)
+			req.Header.Set("anthropic-version", "2023-06-01")
+		} else {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+	}
+
+	start := time.Now()
+	client := &http.Client{Timeout: 12 * time.Second}
+	resp, err := client.Do(req)
+	latency := time.Since(start).Milliseconds()
+	if err != nil {
+		return ProviderTestResult{OK: false, LatencyMS: latency, Models: []string{}, Error: err.Error()}, nil
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	res := ProviderTestResult{
+		OK:         resp.StatusCode >= 200 && resp.StatusCode < 300,
+		StatusCode: resp.StatusCode,
+		LatencyMS:  latency,
+		Models:     []string{},
+	}
+
+	var parsed struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(body, &parsed) == nil {
+		for _, item := range parsed.Data {
+			if item.ID != "" {
+				res.Models = append(res.Models, item.ID)
+			}
+		}
+	}
+
+	if !res.OK {
+		res.Error = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		if len(res.Error) > 300 {
+			res.Error = res.Error[:300]
+		}
+		return res, nil
+	}
+
+	s.mu.Lock()
+	delete(s.cooldowns, providerID)
+	s.mu.Unlock()
+	_, _ = s.pool.Exec(ctx, `UPDATE providers SET health_status = 'healthy', cooldown_until = NULL, updated_at = NOW() WHERE id = $1`, providerID)
+	return res, nil
 }
 
 func credentialAAD(workspaceID, providerID uuid.UUID) []byte {
