@@ -1,0 +1,48 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-soloapi}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-soloapi}
+      POSTGRES_DB: ${POSTGRES_DB:-soloapi}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-soloapi} -d ${POSTGRES_DB:-soloapi}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  soloapi-core:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.core
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ENV: prod
+      PORT: 8080
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-http://localhost}
+      DATABASE_URL: postgres://${POSTGRES_USER:-soloapi}:${POSTGRES_PASSWORD:-soloapi}@postgres:5432/${POSTGRES_DB:-soloapi}?sslmode=disable
+      MASTER_ENCRYPTION_KEY: ${MASTER_ENCRYPTION_KEY:?MASTER_ENCRYPTION_KEY (64 hex chars) is required}
+
+  soloapi-web:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.web
+    restart: unless-stopped
+    depends_on:
+      - soloapi-core
+    ports:
+      - "${HTTP_PORT:-80}:80"
+
+  redis:
+    image: redis:7-alpine
+    profiles: ["redis"]
+    restart: unless-stopped
+
+volumes:
+  pg_data:

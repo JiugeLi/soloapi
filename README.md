@@ -14,10 +14,38 @@ Open-source, self-hostable AI infrastructure platform built with **Go**, **Postg
    - The default Workspace (`is_default = true`) serves SoloMux on the main domain; additional Workspaces map via `custom_domain`.
    - Unified `users` table serves both SoloMux users and App end-users, with granular `owner` / `admin` RBAC permissions.
 
-## Local Development
+## Quick Start (Local Development)
+
+### 1. Start Go Core Server
 
 ```bash
 cp .env.example .env
-go test -race ./...
+go test -race -p 1 ./...
 go run ./cmd/server
+```
+
+### 2. Start Nuxt UI Console & SoloMux Portal
+
+```bash
+cd web
+npm install
+npm run dev
+```
+
+Visit `http://127.0.0.1:3000/setup` to create your Owner account and default SoloMux Workspace.
+
+### 3. Use the Go CLI
+
+```bash
+go build -o soloapi ./cmd/cli
+./soloapi doctor
+SOLOAPI_API_KEY=sk-solo-... ./soloapi models
+SOLOAPI_API_KEY=sk-solo-... ./soloapi chat --model solo-auto --stream "Hello SoloAPI"
+```
+
+## Quick Start (Docker Compose)
+
+```bash
+export MASTER_ENCRYPTION_KEY=$(openssl rand -hex 32)
+docker compose -f deploy/docker-compose.yml up -d --build
 ```

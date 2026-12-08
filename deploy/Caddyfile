@@ -1,0 +1,19 @@
+:80 {
+	encode gzip
+
+	handle /v1/* {
+		reverse_proxy soloapi-core:8080
+	}
+	handle /api/* {
+		reverse_proxy soloapi-core:8080
+	}
+	handle /healthz {
+		reverse_proxy soloapi-core:8080
+	}
+
+	handle {
+		root * /srv
+		try_files {path} /index.html
+		file_server
+	}
+}

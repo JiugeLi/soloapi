@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  go-test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: soloapi
+          POSTGRES_PASSWORD: soloapi
+          POSTGRES_DB: soloapi_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - name: Run Go race tests
+        env:
+          CGO_ENABLED: '1'
+          TEST_DATABASE_URL: postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_test?sslmode=disable
+        run: go test -race -p 1 -count=1 ./...
+
+  web-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install & generate static SPA
+        working-directory: web
+        run: |
+          npm install
+          npm run generate

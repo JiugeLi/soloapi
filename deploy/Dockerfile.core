@@ -1,0 +1,14 @@
+FROM golang:1.24-alpine AS builder
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/soloapi-server ./cmd/server
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/soloapi ./cmd/cli
+
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates tzdata
+COPY --from=builder /out/soloapi-server /usr/local/bin/soloapi-server
+COPY --from=builder /out/soloapi /usr/local/bin/soloapi
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/soloapi-server"]
