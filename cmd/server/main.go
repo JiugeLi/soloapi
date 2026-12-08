@@ -20,8 +20,10 @@ import (
 	"github.com/JiugeLi/soloapi/internal/capability"
 	"github.com/JiugeLi/soloapi/internal/config"
 	"github.com/JiugeLi/soloapi/internal/db"
+	"github.com/JiugeLi/soloapi/internal/deploy"
 	"github.com/JiugeLi/soloapi/internal/gateway"
 	"github.com/JiugeLi/soloapi/internal/httpx"
+	"github.com/JiugeLi/soloapi/internal/payment"
 	"github.com/JiugeLi/soloapi/migrations"
 )
 
@@ -50,9 +52,12 @@ func main() {
 	authSvc := auth.NewService(pool)
 	ledger := billing.NewLedger(pool)
 	accountHandler := account.NewHandler(pool)
+	runtimeHandler := account.NewRuntimeHandler(pool, authSvc, ledger)
 	capStore := capability.NewStore(pool, cfg.MasterEncryptionKey)
 	analyticsWriter := analytics.NewWriter(pool)
 	gatewayHandler := gateway.NewHandler(pool, capStore, ledger, analyticsWriter, cfg.MasterEncryptionKey)
+	paymentSvc := payment.NewService(pool, ledger, cfg.MasterEncryptionKey)
+	deploySvc := deploy.NewService(pool, cfg.MasterEncryptionKey, cfg.PublicOrigin, nil)
 
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
@@ -72,9 +77,12 @@ func main() {
 	authSvc.RegisterRoutes(r)
 	ledger.RegisterRoutes(r, authSvc)
 	accountHandler.RegisterRoutes(r, authSvc)
+	runtimeHandler.RegisterRoutes(r)
 	capStore.RegisterRoutes(r, authSvc)
 	analyticsWriter.RegisterRoutes(r, authSvc)
 	gatewayHandler.RegisterRoutes(r, authSvc)
+	paymentSvc.RegisterRoutes(r, authSvc)
+	deploySvc.RegisterRoutes(r, authSvc)
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,
@@ -105,7 +113,7 @@ func corsMiddleware(next http.Handler) http.Handler {
 		if origin != "" {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, x-api-key, Content-Type, X-SoloAPI-Workspace-Slug, X-SoloAPI-Task-Id, Mcp-Session-Id")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, x-api-key, Content-Type, X-SoloAPI-Workspace-Slug, X-SoloAPI-Task-Id, X-SoloAPI-App-Id, Mcp-Session-Id")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, PUT, DELETE, OPTIONS")
 		}
 		if r.Method == http.MethodOptions {

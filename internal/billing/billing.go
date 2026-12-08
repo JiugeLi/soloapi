@@ -177,6 +177,26 @@ func (l *Ledger) Credit(ctx context.Context, in CreditInput) (Wallet, error) {
 	return out, err
 }
 
+// ApplyBalanceTx atomically applies a positive or negative balance delta inside an existing transaction,
+// creating the wallet if needed and writing an idempotent ledger entry. Refunds may result in negative balance.
+func ApplyBalanceTx(ctx context.Context, tx pgx.Tx, in CreditInput) (Wallet, error) {
+	if in.AmountNanoUSD == 0 {
+		return Wallet{}, ErrInvalidAmount
+	}
+	if strings.TrimSpace(in.IdempotencyKey) == "" {
+		return Wallet{}, errors.New("idempotency_key is required")
+	}
+	metaBytes, err := marshalMetadata(in.Metadata)
+	if err != nil {
+		return Wallet{}, err
+	}
+	walletID, err := EnsureWalletTx(ctx, tx, in.WorkspaceID, in.AppID, in.UserID)
+	if err != nil {
+		return Wallet{}, err
+	}
+	return creditInTx(ctx, tx, walletID, in, metaBytes)
+}
+
 func creditInTx(ctx context.Context, tx pgx.Tx, walletID uuid.UUID, in CreditInput, metaBytes []byte) (Wallet, error) {
 	var w Wallet
 	err := tx.QueryRow(ctx, `
