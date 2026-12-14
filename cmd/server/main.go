@@ -61,6 +61,11 @@ func main() {
 	capStore := capability.NewStore(pool, cfg.MasterEncryptionKey)
 	analyticsWriter := analytics.NewWriter(pool)
 	gatewayHandler := gateway.NewHandler(pool, capStore, ledger, analyticsWriter, cfg.MasterEncryptionKey)
+	videoDone := make(chan struct{})
+	go func() {
+		defer close(videoDone)
+		gatewayHandler.RunVideoReconciliation(ctx)
+	}()
 	paymentSvc := payment.NewService(pool, ledger, cfg.MasterEncryptionKey)
 	paymentSvc.SetPublicOrigin(cfg.PublicOrigin)
 	expiryDone := make(chan struct{})
@@ -118,6 +123,7 @@ func main() {
 	analyticsWriter.Close(shutdownCtx)
 	<-recoveryDone
 	<-expiryDone
+	<-videoDone
 }
 
 func corsMiddleware(next http.Handler) http.Handler {

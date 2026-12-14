@@ -1,0 +1,675 @@
+package gateway_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"io/fs"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/JiugeLi/soloapi/internal/account"
+	"github.com/JiugeLi/soloapi/internal/analytics"
+	"github.com/JiugeLi/soloapi/internal/auth"
+	"github.com/JiugeLi/soloapi/internal/billing"
+	"github.com/JiugeLi/soloapi/internal/capability"
+	"github.com/JiugeLi/soloapi/internal/db"
+	"github.com/JiugeLi/soloapi/internal/gateway"
+	"github.com/JiugeLi/soloapi/migrations"
+)
+
+func setupMediaGatewayEnv(t *testing.T) (*testEnv, *gateway.Handler) {
+	t.Helper()
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		dsn = "postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_test?sslmode=disable"
+	}
+	ctx := context.Background()
+	pool, err := db.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect test db: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	if err := db.Migrate(ctx, pool, migrations.FS); err != nil {
+		t.Fatalf("migrate test db: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `TRUNCATE workspaces CASCADE`); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+
+	authSvc := auth.NewService(pool)
+	ledger := billing.NewLedger(pool)
+	accHandler := account.NewHandler(pool)
+	capStore := capability.NewStore(pool, testMasterKey)
+	logger := analytics.NewWriter(pool)
+	gw := gateway.NewHandler(pool, capStore, ledger, logger, testMasterKey)
+
+	r := chi.NewRouter()
+	r.Use(authSvc.WorkspaceMiddleware)
+	authSvc.RegisterRoutes(r)
+	ledger.RegisterRoutes(r, authSvc)
+	accHandler.RegisterRoutes(r, authSvc)
+	capStore.RegisterRoutes(r, authSvc)
+	logger.RegisterRoutes(r, authSvc)
+	gw.RegisterRoutes(r, authSvc)
+
+	initRes, err := authSvc.SetupInit(ctx, auth.SetupInitInput{
+		WorkspaceName: "Media Test",
+		WorkspaceSlug: "media-test",
+		Email:         "owner@soloapi.dev",
+		Password:      "StrongPass123!",
+	})
+	if err != nil {
+		t.Fatalf("setup init: %v", err)
+	}
+
+	w, err := ledger.Credit(ctx, billing.CreditInput{
+		WorkspaceID:    initRes.WorkspaceID,
+		AppID:          initRes.AppID,
+		UserID:         initRes.UserID,
+		AmountNanoUSD:  10 * billing.NanoUSDPerUSD,
+		EntryType:      "admin_credit",
+		IdempotencyKey: "seed-media-10-usd",
+	})
+	if err != nil {
+		t.Fatalf("credit: %v", err)
+	}
+
+	rec := reqJSON(t, r, http.MethodPost, "/api/v1/api-keys", initRes.Token, nil, map[string]any{"name": "media-key"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create api key: %d %s", rec.Code, rec.Body.String())
+	}
+	var keyRes struct {
+		Key string `json:"key"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &keyRes)
+
+	env := &testEnv{
+		handler:   r,
+		pool:      pool,
+		ledger:    ledger,
+		logger:    logger,
+		wsID:      initRes.WorkspaceID,
+		appID:     initRes.AppID,
+		userID:    initRes.UserID,
+		walletID:  w.ID,
+		sessToken: initRes.Token,
+		apiKey:    keyRes.Key,
+	}
+	t.Cleanup(func() {
+		c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		logger.Close(c)
+	})
+	return env, gw
+}
+
+func buildTestWAVBytes(seconds int, sampleRate uint32) []byte {
+	byteRate := sampleRate * 2 // mono 16-bit PCM
+	dataLen := int(byteRate) * seconds
+	var buf bytes.Buffer
+	buf.WriteString("RIFF")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(36+dataLen))
+	buf.WriteString("WAVE")
+	buf.WriteString("fmt ")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(16))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1)) // PCM
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1)) // channels
+	_ = binary.Write(&buf, binary.LittleEndian, sampleRate)
+	_ = binary.Write(&buf, binary.LittleEndian, byteRate)
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(2))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(16))
+	buf.WriteString("data")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(dataLen))
+	buf.Write(make([]byte, dataLen))
+	return buf.Bytes()
+}
+
+func TestMigration0009UpgradeFrom0008(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		dsn = "postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_test?sslmode=disable"
+	}
+	ctx := context.Background()
+	pool, err := db.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect test db: %v", err)
+	}
+	defer pool.Close()
+
+	if _, err := pool.Exec(ctx, `DROP SCHEMA public CASCADE; CREATE SCHEMA public;`); err != nil {
+		t.Fatalf("reset schema: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`); err != nil {
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	entries, err := fs.ReadDir(migrations.FS, ".")
+	if err != nil {
+		t.Fatalf("read migrations dir: %v", err)
+	}
+	var pre []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") && e.Name() < "0009" {
+			pre = append(pre, e.Name())
+		}
+	}
+	sort.Strings(pre)
+	for _, fname := range pre {
+		raw, err := migrations.FS.ReadFile(fname)
+		if err != nil {
+			t.Fatalf("read %s: %v", fname, err)
+		}
+		if _, err := pool.Exec(ctx, string(raw)); err != nil {
+			t.Fatalf("apply %s: %v", fname, err)
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, fname); err != nil {
+			t.Fatalf("record %s: %v", fname, err)
+		}
+	}
+
+	if err := db.Migrate(ctx, pool, migrations.FS); err != nil {
+		t.Fatalf("upgrade to 0009: %v", err)
+	}
+
+	var hasVideoJobs, hasAnomalyCol bool
+	_ = pool.QueryRow(ctx, `SELECT to_regclass('video_jobs') IS NOT NULL`).Scan(&hasVideoJobs)
+	_ = pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='request_logs' AND column_name='usage_anomaly')`).Scan(&hasAnomalyCol)
+	if !hasVideoJobs || !hasAnomalyCol {
+		t.Fatalf("expected 0009 schema objects: video_jobs=%v usage_anomaly=%v", hasVideoJobs, hasAnomalyCol)
+	}
+}
+
+func TestCountTokensEndpoint(t *testing.T) {
+	env, _ := setupMediaGatewayEnv(t)
+	ctx := context.Background()
+
+	provID := createProvider(t, env, "ct-prov", "anthropic", "https://unused.example.test", "sk-ct")
+	capID := createCapability(t, env, map[string]any{"kind": "model", "slug": "claude-count", "name": "Claude Count"})
+	createRoute(t, env, capID, provID, "claude-count-up", "/v1/messages", 10)
+
+	rec := reqJSON(t, env.handler, http.MethodPost, "/v1/messages/count_tokens", env.apiKey, nil, map[string]any{
+		"model":  "claude-count",
+		"system": "You are concise.",
+		"messages": []map[string]any{
+			{"role": "user", "content": "Count the tokens in this Anthropic Messages request payload accurately."},
+		},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("count_tokens: %d %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		InputTokens int `json:"input_tokens"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	if out.InputTokens < 10 {
+		t.Fatalf("expected reasonable token count >= 10, got %d", out.InputTokens)
+	}
+
+	// Verify Anthropic error format for invalid payload & unknown model
+	badRec := reqJSON(t, env.handler, http.MethodPost, "/v1/messages/count_tokens", env.apiKey, nil, map[string]any{
+		"model": "claude-count",
+	})
+	if badRec.Code != http.StatusBadRequest || !strings.Contains(badRec.Body.String(), `"invalid_request_error"`) {
+		t.Fatalf("expected Anthropic 400 error envelope, got %d %s", badRec.Code, badRec.Body.String())
+	}
+
+	missingRec := reqJSON(t, env.handler, http.MethodPost, "/v1/messages/count_tokens", env.apiKey, nil, map[string]any{
+		"model":    "unknown-model",
+		"messages": []map[string]any{{"role": "user", "content": "hi"}},
+	})
+	if missingRec.Code != http.StatusNotFound || !strings.Contains(missingRec.Body.String(), `"not_found_error"`) {
+		t.Fatalf("expected Anthropic 404 error envelope, got %d %s", missingRec.Code, missingRec.Body.String())
+	}
+
+	// Zero wallet charge
+	w, err := env.ledger.GetWallet(ctx, env.wsID, env.appID, env.userID)
+	if err != nil || w.BalanceNanoUSD != 10*billing.NanoUSDPerUSD {
+		t.Fatalf("count_tokens must not charge wallet: %+v err=%v", w, err)
+	}
+}
+
+func TestImagesGenerationsAndEditsWithSizeLimit(t *testing.T) {
+	env, gw := setupMediaGatewayEnv(t)
+	ctx := context.Background()
+
+	var (
+		upstreamCalls atomic.Int32
+		seenPath      string
+		seenModel     string
+		seenPrompt    string
+		mu            sync.Mutex
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		mu.Lock()
+		seenPath = r.URL.Path
+		mu.Unlock()
+		if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+			_ = r.ParseMultipartForm(4 << 20)
+			mu.Lock()
+			seenModel = r.FormValue("model")
+			seenPrompt = r.FormValue("prompt")
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"data":[{"url":"https://img.test/edited.png"}]}`)
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		seenModel, _ = body["model"].(string)
+		seenPrompt, _ = body["prompt"].(string)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[{"b64_json":"aQ=="},{"b64_json":"ag=="}]}`)
+	}))
+	defer upstream.Close()
+
+	provID := createProvider(t, env, "img-prov", "openai", upstream.URL, "sk-img")
+	capID := createCapability(t, env, map[string]any{
+		"kind":               "tool",
+		"slug":               "gpt-image-1",
+		"name":               "GPT Image 1",
+		"pricing_unit":       "image",
+		"unit_price_nano_usd": 50_000_000, // $0.05/image
+		"procurement_nano_usd": 20_000_000,
+	})
+	createRoute(t, env, capID, provID, "gpt-image-upstream", "", 10)
+
+	// 1. /v1/images/generations with n=2 -> $0.10 billed
+	genRec := reqJSON(t, env.handler, http.MethodPost, "/v1/images/generations", env.apiKey, nil, map[string]any{
+		"model":  "gpt-image-1",
+		"prompt": "A sunny mountain",
+		"n":      2,
+	})
+	if genRec.Code != http.StatusOK {
+		t.Fatalf("images/generations: %d %s", genRec.Code, genRec.Body.String())
+	}
+	if seenPath != "/v1/images/generations" || seenModel != "gpt-image-upstream" || seenPrompt != "A sunny mountain" {
+		t.Fatalf("unexpected upstream generation call: path=%s model=%s prompt=%s", seenPath, seenModel, seenPrompt)
+	}
+
+	w1, _ := env.ledger.GetWallet(ctx, env.wsID, env.appID, env.userID)
+	if w1.BalanceNanoUSD != 10*billing.NanoUSDPerUSD-100_000_000 {
+		t.Fatalf("expected $0.10 debited for 2 images, got balance=%d", w1.BalanceNanoUSD)
+	}
+
+	// 2. /v1/images/edits via multipart/form-data -> $0.05 billed
+	var mbuf bytes.Buffer
+	mw := multipart.NewWriter(&mbuf)
+	_ = mw.WriteField("model", "gpt-image-1")
+	_ = mw.WriteField("prompt", "Add rainbow")
+	fw, _ := mw.CreateFormFile("image", "photo.png")
+	_, _ = fw.Write([]byte("fake-png-bytes"))
+	_ = mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/edits", &mbuf)
+	req.Header.Set("Authorization", "Bearer "+env.apiKey)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	editRec := httptest.NewRecorder()
+	env.handler.ServeHTTP(editRec, req)
+	if editRec.Code != http.StatusOK || !strings.Contains(editRec.Body.String(), "edited.png") {
+		t.Fatalf("images/edits: %d %s", editRec.Code, editRec.Body.String())
+	}
+	if seenPath != "/v1/images/edits" || seenModel != "gpt-image-upstream" || seenPrompt != "Add rainbow" {
+		t.Fatalf("unexpected upstream edit call: path=%s model=%s prompt=%s", seenPath, seenModel, seenPrompt)
+	}
+
+	w2, _ := env.ledger.GetWallet(ctx, env.wsID, env.appID, env.userID)
+	if w2.BalanceNanoUSD != w1.BalanceNanoUSD-50_000_000 {
+		t.Fatalf("expected $0.05 debited for 1 edited image, got balance=%d", w2.BalanceNanoUSD)
+	}
+
+	// 3. Enforce multipart limit -> 413 with 0 upstream calls and 0 debit
+	gw.SetMaxUploadBytes(64)
+	t.Cleanup(func() { gw.SetMaxUploadBytes(0) })
+	callsBefore := upstreamCalls.Load()
+	bigReq := httptest.NewRequest(http.MethodPost, "/v1/images/edits", bytes.NewReader(bytes.Repeat([]byte("a"), 256)))
+	bigReq.Header.Set("Authorization", "Bearer "+env.apiKey)
+	bigReq.Header.Set("Content-Type", "multipart/form-data; boundary=abc")
+	bigRec := httptest.NewRecorder()
+	env.handler.ServeHTTP(bigRec, bigReq)
+	if bigRec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 on oversized upload, got %d %s", bigRec.Code, bigRec.Body.String())
+	}
+	if upstreamCalls.Load() != callsBefore {
+		t.Fatalf("oversized upload must not reach upstream")
+	}
+	w3, _ := env.ledger.GetWallet(ctx, env.wsID, env.appID, env.userID)
+	if w3.BalanceNanoUSD != w2.BalanceNanoUSD {
+		t.Fatalf("oversized upload must not debit wallet")
+	}
+}
+
+func TestAudioSpeechAndTranscriptions(t *testing.T) {
+	env, gw := setupMediaGatewayEnv(t)
+	ctx := context.Background()
+
+	wavSpeech := buildTestWAVBytes(4, 8000) // 4 seconds
+	wavUpload := buildTestWAVBytes(6, 8000) // 6 seconds
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/audio/speech":
+			w.Header().Set("Content-Type", "audio/wav")
+			_, _ = w.Write(wavSpeech)
+		case "/v1/audio/transcriptions":
+			_ = r.ParseMultipartForm(4 << 20)
+			if r.FormValue("model") != "whisper-up" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"text":"hello soloapi"}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	provID := createProvider(t, env, "audio-prov", "openai", upstream.URL, "sk-audio")
+	ttsCap := createCapability(t, env, map[string]any{
+		"kind": "tool", "slug": "tts-1", "name": "TTS 1",
+		"pricing_unit": "second", "unit_price_nano_usd": 10_000_000, // $0.01/sec
+	})
+	createRoute(t, env, ttsCap, provID, "tts-up", "", 10)
+
+	asrCap := createCapability(t, env, map[string]any{
+		"kind": "tool", "slug": "whisper-1", "name": "Whisper 1",
+		"pricing_unit": "minute", "unit_price_nano_usd": 60_000_000, // $0.06/min ($0.001/sec -> 6s = $0.006 = 6_000_000)
+	})
+	createRoute(t, env, asrCap, provID, "whisper-up", "", 10)
+
+	// 1. Speech (4s WAV -> $0.04)
+	ttsRec := reqJSON(t, env.handler, http.MethodPost, "/v1/audio/speech", env.apiKey, nil, map[string]any{
+		"model": "tts-1", "input": "hello", "voice": "alloy", "response_format": "wav",
+	})
+	if ttsRec.Code != http.StatusOK || len(ttsRec.Body.Bytes()) != len(wavSpeech) {
+		t.Fatalf("audio/speech: %d len=%d", ttsRec.Code, ttsRec.Body.Len())
+	}
+	w1, _ := env.ledger.GetWallet(ctx, env.wsID, env.appID, env.userID)
+	if w1.BalanceNanoUSD != 10*billing.NanoUSDPerUSD-40_000_000 {
+		t.Fatalf("expected $0.04 charge for 4s WAV speech, got balance=%d", w1.BalanceNanoUSD)
+	}
+
+	// 2. Transcriptions (6s WAV @ $0.06/min -> $0.006 = 6_000_000)
+	var abuf bytes.Buffer
+	amw := multipart.NewWriter(&abuf)
+	_ = amw.WriteField("model", "whisper-1")
+	afw, _ := amw.CreateFormFile("file", "clip.wav")
+	_, _ = afw.Write(wavUpload)
+	_ = amw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", &abuf)
+	req.Header.Set("Authorization", "Bearer "+env.apiKey)
+	req.Header.Set("Content-Type", amw.FormDataContentType())
+	asrRec := httptest.NewRecorder()
+	env.handler.ServeHTTP(asrRec, req)
+	if asrRec.Code != http.StatusOK || !strings.Contains(asrRec.Body.String(), "hello soloapi") {
+		t.Fatalf("audio/transcriptions: %d %s", asrRec.Code, asrRec.Body.String())
+	}
+	w2, _ := env.ledger.GetWallet(ctx, env.wsID, env.appID, env.userID)
+	if w2.BalanceNanoUSD != w1.BalanceNanoUSD-6_000_000 {
+		t.Fatalf("expected 6_000_000 charge for 6s @ $0.06/min, got balance=%d (prev %d)", w2.BalanceNanoUSD, w1.BalanceNanoUSD)
+	}
+
+	// 3. Oversized audio upload -> 413
+	gw.SetMaxUploadBytes(128)
+	t.Cleanup(func() { gw.SetMaxUploadBytes(0) })
+	bigReq := httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", bytes.NewReader(wavUpload))
+	bigReq.Header.Set("Authorization", "Bearer "+env.apiKey)
+	bigReq.Header.Set("Content-Type", amw.FormDataContentType())
+	bigRec := httptest.NewRecorder()
+	env.handler.ServeHTTP(bigRec, bigReq)
+	if bigRec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 on oversized audio upload, got %d", bigRec.Code)
+	}
+}
+
+func TestDurableVideosLifecycleRestartAndDeletion(t *testing.T) {
+	env, _ := setupMediaGatewayEnv(t)
+	ctx := context.Background()
+
+	var (
+		mu          sync.Mutex
+		seq         int
+		jobStatus   = make(map[string]string)
+		deletedJobs = make(map[string]bool)
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/videos":
+			mu.Lock()
+			seq++
+			id := "up_vid_" + string(rune('0'+seq))
+			jobStatus[id] = "queued"
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "status": "queued"})
+
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/content"):
+			w.Header().Set("Content-Type", "video/mp4")
+			_, _ = w.Write([]byte("MP4VIDEOSTREAM"))
+
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/videos/"):
+			id := strings.TrimPrefix(r.URL.Path, "/v1/videos/")
+			mu.Lock()
+			st := jobStatus[id]
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "status": st})
+
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/videos/"):
+			id := strings.TrimPrefix(r.URL.Path, "/v1/videos/")
+			mu.Lock()
+			deletedJobs[id] = true
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"deleted":true}`)
+
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	provID := createProvider(t, env, "vid-prov", "openai", upstream.URL, "sk-vid")
+	vidCap := createCapability(t, env, map[string]any{
+		"kind": "tool", "slug": "sora-2", "name": "Sora 2",
+		"pricing_unit": "second", "unit_price_nano_usd": 50_000_000, // $0.05/sec -> 4s = $0.20 (200_000_000)
+	})
+	createRoute(t, env, vidCap, provID, "sora-up", "", 10)
+
+	// 1. Create video job 1 (4 seconds) -> queued + hold reserved ($0.20)
+	rec1 := reqJSON(t, env.handler, http.MethodPost, "/v1/videos", env.apiKey, nil, map[string]any{
+		"model": "sora-2", "prompt": "Ocean waves", "seconds": 4, "size": "1280x720",
+	})
+	if rec1.Code != http.StatusCreated {
+		t.Fatalf("create video 1: %d %s", rec1.Code, rec1.Body.String())
+	}
+	var v1 gateway.VideoJob
+	_ = json.Unmarshal(rec1.Body.Bytes(), &v1)
+	if v1.Status != "queued" || v1.UpstreamJobID == "" {
+		t.Fatalf("unexpected v1: %+v", v1)
+	}
+
+	w1, _ := env.ledger.GetWallet(ctx, env.wsID, env.appID, env.userID)
+	if w1.ReservedNanoUSD != 200_000_000 || w1.BalanceNanoUSD != 10*billing.NanoUSDPerUSD {
+		t.Fatalf("expected $0.20 reserved while queued, got %+v", w1)
+	}
+
+	// 2. Verify content fails while queued (409) and cross-user access returns 404
+	notReadyRec := reqJSON(t, env.handler, http.MethodGet, "/v1/videos/"+v1.ID.String()+"/content", env.apiKey, nil, nil)
+	if notReadyRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for pending video content, got %d", notReadyRec.Code)
+	}
+
+	otherUser, otherTok, err := auth.NewService(env.pool).Register(ctx, env.wsID, env.appID, "other-vid@test.dev", "OtherPass123!", "Other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = otherUser
+	otherKeyRec := reqJSON(t, env.handler, http.MethodPost, "/api/v1/api-keys", otherTok, nil, map[string]any{"name": "other"})
+	var otherKey struct{ Key string `json:"key"` }
+	_ = json.Unmarshal(otherKeyRec.Body.Bytes(), &otherKey)
+
+	if crossRec := reqJSON(t, env.handler, http.MethodGet, "/v1/videos/"+v1.ID.String(), otherKey.Key, nil, nil); crossRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 cross-user video access, got %d %s", crossRec.Code, crossRec.Body.String())
+	}
+
+	// 3. Simulate restart: mark upstream completed, create fresh Gateway handler, run ReconcilePendingVideos
+	mu.Lock()
+	jobStatus[v1.UpstreamJobID] = "completed"
+	mu.Unlock()
+
+	freshGW := gateway.NewHandler(env.pool, capability.NewStore(env.pool, testMasterKey), env.ledger, env.logger, testMasterKey)
+	checked, completed, released, err := freshGW.ReconcilePendingVideos(ctx)
+	if err != nil || checked != 1 || completed != 1 || released != 0 {
+		t.Fatalf("reconcile failed: checked=%d completed=%d released=%d err=%v", checked, completed, released, err)
+	}
+
+	w2, _ := env.ledger.GetWallet(ctx, env.wsID, env.appID, env.userID)
+	if w2.BalanceNanoUSD != 10*billing.NanoUSDPerUSD-200_000_000 || w2.ReservedNanoUSD != 0 {
+		t.Fatalf("expected $0.20 settled once, got %+v", w2)
+	}
+
+	// GET content streams MP4 bytes
+	cntRec := reqJSON(t, env.handler, http.MethodGet, "/v1/videos/"+v1.ID.String()+"/content", env.apiKey, nil, nil)
+	if cntRec.Code != http.StatusOK || cntRec.Body.String() != "MP4VIDEOSTREAM" {
+		t.Fatalf("expected MP4 stream, got %d %q", cntRec.Code, cntRec.Body.String())
+	}
+
+	// 4. Create video 2 and delete it -> releases hold with zero debit
+	rec2 := reqJSON(t, env.handler, http.MethodPost, "/v1/videos", env.apiKey, nil, map[string]any{
+		"model": "sora-2", "prompt": "Cancel me", "seconds": 6,
+	})
+	if rec2.Code != http.StatusCreated {
+		t.Fatalf("create video 2: %d", rec2.Code)
+	}
+	var v2 gateway.VideoJob
+	_ = json.Unmarshal(rec2.Body.Bytes(), &v2)
+
+	delRec := reqJSON(t, env.handler, http.MethodDelete, "/v1/videos/"+v2.ID.String(), env.apiKey, nil, nil)
+	if delRec.Code != http.StatusOK || !deletedJobs[v2.UpstreamJobID] {
+		t.Fatalf("delete video 2 failed: %d %s", delRec.Code, delRec.Body.String())
+	}
+	if getDel := reqJSON(t, env.handler, http.MethodGet, "/v1/videos/"+v2.ID.String(), env.apiKey, nil, nil); getDel.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 after video delete, got %d", getDel.Code)
+	}
+	w3, _ := env.ledger.GetWallet(ctx, env.wsID, env.appID, env.userID)
+	if w3.BalanceNanoUSD != w2.BalanceNanoUSD || w3.ReservedNanoUSD != 0 {
+		t.Fatalf("expected delete to release hold without debit, got %+v", w3)
+	}
+	if err := env.ledger.ReconcileWallet(ctx, env.walletID); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+}
+
+func TestIndependentToolMCPAndAgentContracts(t *testing.T) {
+	env, _ := setupMediaGatewayEnv(t)
+	ctx := context.Background()
+
+	var (
+		mu       sync.Mutex
+		sawSig   string
+		sawTS    string
+		sawBody  string
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		switch r.URL.Path {
+		case "/tool/exec":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"result":"tool_ok"}`)
+		case "/mcp":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Mcp-Session-Id", "mcp-sess-99")
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`)
+		case "/agent/run":
+			mu.Lock()
+			sawSig = r.Header.Get("X-SoloAPI-Signature")
+			sawTS = r.Header.Get("X-SoloAPI-Timestamp")
+			sawBody = string(raw)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"output":"agent_done"}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	// Tool
+	tProv := createProvider(t, env, "t-prov", "http", upstream.URL, "sk-t")
+	tCap := createCapability(t, env, map[string]any{"kind": "tool", "slug": "calc-tool", "name": "Calc", "unit_price_nano_usd": 10_000_000})
+	createRoute(t, env, tCap, tProv, "", "/tool/exec", 10)
+
+	// MCP
+	mProv := createProvider(t, env, "m-prov", "mcp", upstream.URL, "sk-m")
+	mCap := createCapability(t, env, map[string]any{"kind": "mcp", "slug": "git-mcp", "name": "Git MCP", "unit_price_nano_usd": 20_000_000})
+	createRoute(t, env, mCap, mProv, "", "/mcp", 10)
+
+	// Agent
+	aProv := createProvider(t, env, "a-prov", "http", upstream.URL, "sk-a")
+	aCap := createCapability(t, env, map[string]any{"kind": "agent", "slug": "code-agent", "name": "Code Agent", "unit_price_nano_usd": 30_000_000})
+	createRoute(t, env, aCap, aProv, "", "/agent/run", 10)
+
+	// Invoke Tool ($0.01)
+	tr := reqJSON(t, env.handler, http.MethodPost, "/v1/tools/calc-tool/invoke", env.apiKey, nil, map[string]any{"expr": "2+2"})
+	if tr.Code != http.StatusOK || !strings.Contains(tr.Body.String(), "tool_ok") {
+		t.Fatalf("tool invoke: %d %s", tr.Code, tr.Body.String())
+	}
+
+	// MCP tools/list -> FREE ($0.00), preserves Mcp-Session-Id
+	ml := reqJSON(t, env.handler, http.MethodPost, "/v1/mcp/git-mcp", env.apiKey, nil, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+	if ml.Code != http.StatusOK || ml.Header().Get("Mcp-Session-Id") != "mcp-sess-99" {
+		t.Fatalf("mcp tools/list: %d sess=%s %s", ml.Code, ml.Header().Get("Mcp-Session-Id"), ml.Body.String())
+	}
+	// MCP tools/call -> $0.02
+	mc := reqJSON(t, env.handler, http.MethodPost, "/v1/mcp/git-mcp", env.apiKey, nil, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/call"})
+	if mc.Code != http.StatusOK {
+		t.Fatalf("mcp tools/call: %d %s", mc.Code, mc.Body.String())
+	}
+
+	// Invoke Agent ($0.03) and verify HMAC-SHA256 X-SoloAPI-Signature
+	ar := reqJSON(t, env.handler, http.MethodPost, "/v1/agents/code-agent/invoke", env.apiKey, nil, map[string]any{"task": "audit"})
+	if ar.Code != http.StatusOK || !strings.Contains(ar.Body.String(), "agent_done") {
+		t.Fatalf("agent invoke: %d %s", ar.Code, ar.Body.String())
+	}
+	mu.Lock()
+	mac := hmac.New(sha256.New, testMasterKey)
+	mac.Write([]byte(sawTS))
+	mac.Write([]byte("."))
+	mac.Write([]byte(sawBody))
+	wantSig := "v1=" + hex.EncodeToString(mac.Sum(nil))
+	gotSig := sawSig
+	mu.Unlock()
+	if gotSig != wantSig || sawTS == "" {
+		t.Fatalf("invalid agent HMAC signature: got %q want %q ts=%q", gotSig, wantSig, sawTS)
+	}
+
+	// Total spent = $0.01 (tool) + $0.00 (mcp list) + $0.02 (mcp call) + $0.03 (agent) = $0.06 (60_000_000)
+	w, _ := env.ledger.GetWallet(ctx, env.wsID, env.appID, env.userID)
+	if w.BalanceNanoUSD != 10*billing.NanoUSDPerUSD-60_000_000 || w.ReservedNanoUSD != 0 {
+		t.Fatalf("expected $0.06 total spent across tool/mcp/agent, got %+v", w)
+	}
+	if err := env.ledger.ReconcileWallet(ctx, env.walletID); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+}

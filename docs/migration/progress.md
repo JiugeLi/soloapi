@@ -28,15 +28,29 @@
 - **TEN-01 (`TEN-01a..d` Verified; `TEN-01e` Implemented, verification pending)** — Workspace members, invitations, last-owner protection, ownership transfer preserving system roles, cross-workspace RBAC across all admin handlers (`internal/account/tenancy_test.go`), and per-tab `sessionStorage` + `/auth/me` membership refresh (`typecheck` & `generate` pass; Playwright two-tab check pending in `UI-01b`).
 - **DEP-01 (`DEP-01a..c`)** — Verified against local PostgreSQL `soloapi_test` + mock Cloudflare `/versions` & `/deployments` HTTP fixture with `/live/{workerName}` (`A -> B -> A`, provider 503 failure & retry, invalid/cross-workspace/already-active rejection, concurrent rollback 409 guard).
 - **LED-01 (`LED-01a..d`)** — Verified against local PostgreSQL `soloapi_test` (`migrations/0008`, `PricingSnapshot` pinned at admission on `wallet_holds`, explicit `intended_charge_nano_usd` & `undercollected_nano_usd` across `wallet_holds`/`ledger_entries`/`request_logs`, fixed cache & integer rounding examples, concurrent duplicate task settlement, and restart recovery).
+- **GW-01 (`GW-01a..e`)** — Verified against local PostgreSQL `soloapi_test` (`migrations/0009`, `/v1/messages/count_tokens`, `/v1/images/{generations,edits}`, `/v1/audio/{speech,transcriptions}`, durable `/v1/videos` lifecycle + restart reconciliation, multipart 413 limits, and independent Tool/MCP/Agent contracts).
 
 ### Matrix Counts
-- **Verified**: 23 (`PAY-01a..f`, `PAY-02a..f`, `TEN-01a..d`, `DEP-01a..c`, `LED-01a..d`)
+- **Verified**: 28 (`PAY-01a..f`, `PAY-02a..f`, `TEN-01a..d`, `DEP-01a..c`, `LED-01a..d`, `GW-01a..e`)
 - **Implemented, verification pending**: 1 (`TEN-01e` — pending Playwright two-tab check in `UI-01b`)
-- **Open**: 35
+- **Open**: 30
 - **Blocked**: 0
 - **Excluded with reason**: 8
 
 ## Verification Log
+### Phase 3A — GW-01
+- `go vet ./...`: passed (exit 0)
+- `TEST_DATABASE_URL="postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_test?sslmode=disable" go test -race -p 1 -count=1 ./...`:
+  - `cmd/cli`: pass (`1.026s`)
+  - `cmd/server`: pass (`2.223s`)
+  - `internal/account`: pass (`9.871s`)
+  - `internal/billing`: pass (`2.532s`)
+  - `internal/deploy`: pass (`6.478s`)
+  - `internal/gateway`: pass (`18.724s`)
+  - `internal/gateway/protocol`: pass (`1.022s`)
+  - `internal/payment`: pass (`11.278s`)
+- `cd web && npm run typecheck && npm run generate`: passed (`8.33s` typecheck, `7.81s` generate, 22 routes)
+
 ### Phase 2 — LED-01
 - `go vet ./...`: passed (exit 0)
 - `TEST_DATABASE_URL="postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_test?sslmode=disable" go test -race -p 1 -count=1 ./...`:
@@ -84,11 +98,12 @@
 - `4c46d11`: Phase 1 (`PAY-01`, `PAY-02`) payment checkout lifecycle, verified webhooks, and lock-free refunds.
 - `06f7b5a`: Phase 2 (`TEN-01`) workspace members, invitations, ownership transfer, and workspace-scoped RBAC.
 - `343bab8`: Phase 2 (`DEP-01`) versioned Cloudflare Worker deployments and verified remote rollback.
-- Pending LED-01 commit (`migrations/0008`, `internal/billing`, `internal/analytics`, `internal/gateway`, tests).
+- `b147864`: Phase 2 (`LED-01`) admission pricing pinning, explicit undercollection accounting, and ledger integrity.
+- Pending GW-01 commit (`migrations/0009`, `internal/gateway/{tokens,media_duration,media,videos,settings,soloauto,gateway,media_test}.go`, `cmd/server/main.go`).
 
 ## Unresolved Issues & Sandbox Notes
 - Disposable local PostgreSQL `soloapi_test` is PostgreSQL 18.7; CI runs PostgreSQL 17.
 - Live Stripe / WeChat Pay / Cloudflare sandbox credentials are not configured in this local environment; Phase 1/2 provider flows were verified using local HTTP/crypto fixtures, with live external sandbox confirmation remaining in the manual sandbox checklist.
 
 ## Next ID
-- **GW-01** (`GW-01a..e`), **GW-02** (`GW-02a..e`), **OPS-01..03**
+- **GW-02** (`GW-02a..e`), **OPS-01..03**

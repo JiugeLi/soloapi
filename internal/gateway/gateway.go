@@ -53,8 +53,9 @@ type Handler struct {
 	limiter       *RateLimiter
 	metrics       *RouteMetricsTracker
 	negCache      *ProtocolNegativeCache
-	client        *http.Client
-	signingSecret []byte
+	client         *http.Client
+	signingSecret  []byte
+	maxUploadBytes int64
 }
 
 // NewHandler constructs a Gateway Handler with pooled HTTP transport.
@@ -97,6 +98,18 @@ func (h *Handler) RegisterRoutes(r chi.Router, authSvc *auth.Service) {
 		gr.Post("/v1/chat/completions", h.handleChatCompletions)
 		gr.Post("/v1/responses", h.handleOpenAIResponses)
 		gr.Post("/v1/messages", h.handleAnthropicMessages)
+		gr.Post("/v1/messages/count_tokens", h.handleCountTokens)
+
+		gr.Post("/v1/images/generations", h.handleImageGenerations)
+		gr.Post("/v1/images/edits", h.handleImageEdits)
+		gr.Post("/v1/audio/speech", h.handleAudioSpeech)
+		gr.Post("/v1/audio/transcriptions", h.handleAudioTranscriptions)
+
+		gr.Post("/v1/videos", h.handleCreateVideo)
+		gr.Get("/v1/videos", h.handleListVideos)
+		gr.Get("/v1/videos/{videoId}", h.handleGetVideo)
+		gr.Delete("/v1/videos/{videoId}", h.handleDeleteVideo)
+		gr.Get("/v1/videos/{videoId}/content", h.handleGetVideoContent)
 
 		gr.Post("/v1/tools/{slug}/invoke", h.handleInvokeKind("tool"))
 		gr.Post("/v1/mcp/{slug}", h.handleInvokeKind("mcp"))
@@ -785,7 +798,7 @@ func (h *Handler) dispatchNonModel(w http.ResponseWriter, r *http.Request, p aut
 		if key := cand.PrimaryAPIKey(); key != "" {
 			req.Header.Set("Authorization", "Bearer "+key)
 		}
-		if target.Capability.Kind == "tool" {
+		if target.Capability.Kind == "tool" || target.Capability.Kind == "agent" {
 			ts := strconv.FormatInt(time.Now().Unix(), 10)
 			req.Header.Set("X-SoloAPI-Timestamp", ts)
 			req.Header.Set("X-SoloAPI-Signature", signPayload(h.signingSecret, ts, rawBody))
