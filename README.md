@@ -160,7 +160,7 @@ Migrations `migrations/0001_init.sql` through `0014_request_log_indexes_and_capt
 
 ## Full Verification Suite
 
-**Use a disposable database only.** The [browser test](scripts/test-browser-e2e.mjs) truncates tables with cascading effects. Create a separate empty `soloapi_test` database for the example below. Install `psql` and Chrome or Chromium. Set `PLAYWRIGHT_CHROME_PATH` if needed. Check that integration tests ran and report skips. Browser checks cover setup, navigation and selected isolation behavior. They do not prove a reconciled commercial delivery.
+**Use a disposable database only.** The [browser test](scripts/test-browser-e2e.mjs) truncates tables with cascading effects. Create a separate empty `soloapi_test` database for the example below (or run `bash scripts/setup-env.sh` on Ubuntu/Debian). Install `psql` and Chrome or Chromium. Set `PLAYWRIGHT_CHROME_PATH` if needed. Check that integration tests ran and report skips. Browser checks cover setup, navigation and selected isolation behavior. They do not prove a reconciled commercial delivery — see [examples/reference-journeys](examples/reference-journeys/README.md) for the offline deterministic multi-call task + second-App acceptance journey.
 
 ```bash
 go version

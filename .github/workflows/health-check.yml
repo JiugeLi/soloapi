@@ -1,0 +1,101 @@
+name: Scheduled Health Check
+
+on:
+  schedule:
+    # Weekly on Monday at 02:00 UTC
+    - cron: '0 2 * * 1'
+  workflow_dispatch:
+
+jobs:
+  backend-and-journeys:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: soloapi
+          POSTGRES_PASSWORD: soloapi
+          POSTGRES_DB: soloapi_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - name: Check gofmt drift
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::warning::The following Go files are not gofmt-formatted:"
+            echo "$unformatted"
+            {
+              echo "### gofmt drift"
+              echo '```'
+              echo "$unformatted"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "All Go files are gofmt-formatted."
+          fi
+      - name: Go vet
+        run: go vet ./...
+      - name: Run full Go race suite & reference journeys
+        env:
+          CGO_ENABLED: '1'
+          TEST_DATABASE_URL: postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_test?sslmode=disable
+          TEST_REDIS_URL: redis://127.0.0.1:6379/0
+        run: go test -race -p 1 -count=1 ./...
+
+  web-and-e2e:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: soloapi
+          POSTGRES_PASSWORD: soloapi
+          POSTGRES_DB: soloapi_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install postgresql-client & Chromium
+        working-directory: web
+        run: |
+          sudo apt-get update && sudo apt-get install -y postgresql-client
+          npm ci
+          npx playwright-core install chromium --with-deps
+      - name: Typecheck, generate SPA & run Playwright E2E
+        working-directory: web
+        env:
+          TEST_DATABASE_URL: postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_test?sslmode=disable
+        run: |
+          npm run typecheck
+          npm run generate
+          npm run test:e2e
