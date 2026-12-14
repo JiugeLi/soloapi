@@ -34,6 +34,10 @@ import (
 const (
 	defaultModelReserveNanoUSD int64 = 1_000_000 // $0.001 initial pre-auth if unit_price_nano_usd is 0
 	defaultCooldownDuration          = 30 * time.Second
+	// taskActivityTTL is how far a sub-call pushes a task budget's expiry forward.
+	// Task holds are reserved once for a whole multi-call run, so the budget must
+	// follow observed activity instead of expiring while the run is still working.
+	taskActivityTTL = 30 * time.Minute
 )
 
 var nonBillableMCPMethods = map[string]bool{
@@ -831,7 +835,7 @@ func (h *Handler) dispatchModel(
 		if quotaHold != nil {
 			billingErr = h.finalizeQuotaBillingAndLog(p, reqID, taskID, quotaHold.ID, effCap, usedCand, clientProto, resp.StatusCode, start, ttfbMS, usage, streamErr, anomalyRaw)
 		} else {
-			billingErr = h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, clientProto, resp.StatusCode, start, ttfbMS, usage, true, streamErr, anomalyRaw)
+			_, billingErr = h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, clientProto, resp.StatusCode, start, ttfbMS, usage, true, streamErr, anomalyRaw)
 		}
 		h.maybeCaptureSession(wsSettings, r, p, reqID, clientProto, payload, resp.Header, []byte("[SSE stream]"))
 		switch {
@@ -881,9 +885,13 @@ func (h *Handler) dispatchModel(
 			writeGatewayResultError(w, err)
 			return
 		}
-	} else if err := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, clientProto, resp.StatusCode, start, ttfbMS, usage, true, nil, anomalyRaw); err != nil {
-		writeGatewayResultError(w, err)
-		return
+	} else {
+		charge, err := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, clientProto, resp.StatusCode, start, ttfbMS, usage, true, nil, anomalyRaw)
+		if err != nil {
+			writeGatewayResultError(w, err)
+			return
+		}
+		setChargeHeaders(w, charge)
 	}
 	h.maybeCaptureSession(wsSettings, r, p, reqID, clientProto, payload, resp.Header, outBytes)
 
@@ -1073,10 +1081,12 @@ func (h *Handler) dispatchNonModel(w http.ResponseWriter, r *http.Request, p aut
 	}
 
 	w.Header().Set("X-Request-Id", reqID)
-	if err := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, protocol.Protocol(effCap.Kind), resp.StatusCode, start, ttfbMS, protocol.Usage{}, isBillable, nil, nil); err != nil {
+	charge, err := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, protocol.Protocol(effCap.Kind), resp.StatusCode, start, ttfbMS, protocol.Usage{}, isBillable, nil, nil)
+	if err != nil {
 		writeGatewayResultError(w, err)
 		return
 	}
+	setChargeHeaders(w, charge)
 
 	if ct := resp.Header.Get("Content-Type"); ct != "" {
 		w.Header().Set("Content-Type", ct)
@@ -1217,7 +1227,7 @@ func (h *Handler) finalizeBillingAndLog(
 	billable bool,
 	streamErr error,
 	anomalyRaw []byte,
-) error {
+) (int64, error) {
 	inTok, outTok := usage.InputTokens, usage.OutputTokens
 	var charge, cost int64
 	var usageErr error
@@ -1265,7 +1275,17 @@ func (h *Handler) finalizeBillingAndLog(
 		message = logErr.Error()
 	}
 	h.enqueueLogFull(p, reqID, taskID, capItem, usedCand.ProviderSlug, string(proto), statusCode, start, ttfbMS, inTok, outTok, usage.CacheReadTokens, usage.CacheCreationTokens, actual, undercollected, cost, anomalyRaw, message)
-	return resultErr
+	return actual, resultErr
+}
+
+// setChargeHeaders publishes the settled debit so a client can see what a request
+// cost without querying the request log. Streaming responses finish after headers
+// are sent, so this applies to buffered responses only.
+func setChargeHeaders(w http.ResponseWriter, chargeNanoUSD int64) {
+	if chargeNanoUSD <= 0 {
+		return
+	}
+	w.Header().Set("X-SoloAPI-Charge-Nano-USD", strconv.FormatInt(chargeNanoUSD, 10))
 }
 
 func (h *Handler) settleCharge(reqID string, taskID, holdID uuid.UUID, capItem capability.Capability, usage protocol.Usage, charge, cost int64) (int64, int64, error) {
@@ -1390,6 +1410,16 @@ func (h *Handler) validateTaskHeader(ctx context.Context, p auth.Principal, raw 
 	}
 	if remaining < minimumCharge {
 		return uuid.Nil, billing.ErrBudgetExceeded
+	}
+	// A sub-call proves the task is still alive, so slide the expiry forward without
+	// changing the reserved amount or the consumed total.
+	if _, renewErr := h.pool.Exec(ctx, `
+		UPDATE wallet_holds
+		SET expires_at = GREATEST(expires_at, clock_timestamp() + $2 * interval '1 second'),
+			updated_at = clock_timestamp()
+		WHERE id = $1 AND status = 'active'
+	`, id, int(taskActivityTTL.Seconds())); renewErr != nil {
+		slog.Warn("task hold renewal failed", "hold_id", id, "error", renewErr)
 	}
 	return id, nil
 }
