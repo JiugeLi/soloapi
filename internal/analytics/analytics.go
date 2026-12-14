@@ -4,9 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
-	"net/http"
-	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,7 +14,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/JiugeLi/soloapi/internal/auth"
-	"github.com/JiugeLi/soloapi/internal/httpx"
 )
 
 // RequestLog represents one gateway request log entry persisted reliably.
@@ -416,97 +412,15 @@ func (w *Writer) DrainOutbox(ctx context.Context) (int, error) {
 	return replayed, nil
 }
 
-// RegisterRoutes mounts request-logs and hourly rollup query endpoints.
+// RegisterRoutes mounts request-logs, export, capture, and hourly rollup query endpoints.
 func (w *Writer) RegisterRoutes(r chi.Router, authSvc *auth.Service) {
 	r.Group(func(pr chi.Router) {
 		pr.Use(authSvc.RequireAuth)
 		pr.Get("/api/v1/request-logs", w.handleListRequestLogs(authSvc))
+		pr.Get("/api/v1/request-logs/export", w.handleExportRequestLogs(authSvc))
+		pr.Get("/api/v1/request-logs/{id}", w.handleGetRequestLog(authSvc))
+		pr.Get("/api/v1/request-logs/{id}/capture", w.handleGetSessionCapture(authSvc))
 		pr.Get("/api/v1/analytics/rollups", w.handleListRollups(authSvc))
 		pr.Post("/api/v1/analytics/rollups/rebuild", w.handleRebuildRollups(authSvc))
 	})
-}
-
-func (w *Writer) handleListRequestLogs(authSvc *auth.Service) http.HandlerFunc {
-	return func(rw http.ResponseWriter, r *http.Request) {
-		p, _ := auth.PrincipalFromContext(r.Context())
-		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-		if limit <= 0 || limit > 200 {
-			limit = 50
-		}
-
-		wsParam := strings.TrimSpace(r.URL.Query().Get("workspace_id"))
-		targetWS, err := auth.ResolveTargetWorkspace(r, p, wsParam)
-		if err != nil {
-			httpx.WriteError(rw, http.StatusBadRequest, "bad_request", "invalid workspace_id")
-			return
-		}
-
-		canReadWS, err := authSvc.CanAccessWorkspace(r.Context(), p, targetWS, "analytics:read")
-		if err != nil {
-			httpx.WriteError(rw, http.StatusInternalServerError, "internal_error", err.Error())
-			return
-		}
-		if wsParam != "" && !canReadWS {
-			httpx.WriteError(rw, http.StatusForbidden, "forbidden", "missing required workspace permission: analytics:read")
-			return
-		}
-
-		var (
-			appID  *uuid.UUID
-			userID *uuid.UUID
-		)
-		if canReadWS {
-			if q := strings.TrimSpace(r.URL.Query().Get("app_id")); q != "" {
-				parsed, err := uuid.Parse(q)
-				if err != nil {
-					httpx.WriteError(rw, http.StatusBadRequest, "bad_request", "invalid app_id")
-					return
-				}
-				appID = &parsed
-			}
-		} else {
-			if targetWS != p.WorkspaceID {
-				httpx.WriteError(rw, http.StatusForbidden, "forbidden", "cannot read logs of another workspace")
-				return
-			}
-			appID = &p.AppID
-			userID = &p.UserID
-		}
-
-		rows, err := w.pool.Query(r.Context(), `
-			SELECT id, request_id, workspace_id, app_id, user_id, api_key_id,
-				task_id, capability_kind, capability_slug, provider_slug, protocol,
-				status_code, latency_ms, ttfb_ms, input_tokens, output_tokens,
-				cache_read_tokens, cache_write_tokens,
-				charge_nano_usd, undercollected_nano_usd, cost_nano_usd, profit_nano_usd, usage_anomaly, error_message, created_at
-			FROM request_logs
-			WHERE workspace_id = $1
-			  AND ($2::uuid IS NULL OR app_id = $2)
-			  AND ($3::uuid IS NULL OR user_id = $3)
-			ORDER BY created_at DESC
-			LIMIT $4
-		`, targetWS, appID, userID, limit)
-		if err != nil {
-			httpx.WriteError(rw, http.StatusInternalServerError, "internal_error", err.Error())
-			return
-		}
-		defer rows.Close()
-
-		logs := []RequestLog{}
-		for rows.Next() {
-			var l RequestLog
-			if err := rows.Scan(
-				&l.ID, &l.RequestID, &l.WorkspaceID, &l.AppID, &l.UserID, &l.APIKeyID,
-				&l.TaskID, &l.CapabilityKind, &l.CapabilitySlug, &l.ProviderSlug, &l.Protocol,
-				&l.StatusCode, &l.LatencyMS, &l.TTFBMS, &l.InputTokens, &l.OutputTokens,
-				&l.CacheReadTokens, &l.CacheWriteTokens,
-				&l.ChargeNanoUSD, &l.UndercollectedNanoUSD, &l.CostNanoUSD, &l.ProfitNanoUSD, &l.UsageAnomaly, &l.ErrorMessage, &l.CreatedAt,
-			); err != nil {
-				httpx.WriteError(rw, http.StatusInternalServerError, "internal_error", err.Error())
-				return
-			}
-			logs = append(logs, l)
-		}
-		httpx.WriteJSON(rw, http.StatusOK, map[string]any{"logs": logs})
-	}
 }

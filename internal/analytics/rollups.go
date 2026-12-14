@@ -58,6 +58,9 @@ func (w *Writer) RunRollupScheduler(ctx context.Context) {
 			if _, err := w.DrainOutbox(runCtx); err != nil {
 				slog.Warn("periodic outbox drain failed", "error", err)
 			}
+			if _, err := w.PurgeExpiredSessionCaptures(runCtx); err != nil {
+				slog.Warn("periodic expired session capture cleanup failed", "error", err)
+			}
 			if _, err := w.RebuildHourlyRollups(runCtx, nil, nil, nil); err != nil {
 				slog.Warn("periodic hourly rollup rebuild failed", "error", err)
 			}

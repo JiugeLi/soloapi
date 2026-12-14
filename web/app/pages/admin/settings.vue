@@ -13,6 +13,8 @@ const form = reactive({
   brand_name: 'SoloAPI',
   announcement: '',
   default_model: 'solo-auto',
+  session_capture_enabled: false,
+  session_capture_retention_hours: 24,
 })
 const saving = ref(false)
 const notice = ref('')
@@ -27,6 +29,8 @@ onMounted(async () => {
     form.brand_name = (me.workspace.solomux_config?.brand_name && me.workspace.solomux_config.brand_name !== 'SoloMux') ? me.workspace.solomux_config.brand_name : 'SoloAPI'
     form.announcement = me.workspace.solomux_config?.announcement || ''
     form.default_model = me.workspace.solomux_config?.default_model || 'solo-auto'
+    form.session_capture_enabled = Boolean(me.workspace.solomux_config?.session_capture_enabled)
+    form.session_capture_retention_hours = Number(me.workspace.solomux_config?.session_capture_retention_hours || 24)
   } catch (e: any) {
     errorMsg.value = e.message
   }
@@ -47,6 +51,8 @@ async function save() {
           brand_name: form.brand_name,
           announcement: form.announcement,
           default_model: form.default_model,
+          session_capture_enabled: form.session_capture_enabled,
+          session_capture_retention_hours: Number(form.session_capture_retention_hours || 24),
         },
       }),
     })
@@ -88,6 +94,23 @@ async function save() {
         <UFormField :label="isZh ? '用户门户公告（展示于门户顶部）' : 'Portal Announcement'">
           <UTextarea v-model="form.announcement" :rows="3" :placeholder="isZh ? '例如：欢迎使用 SoloAPI，推荐使用 model: solo-auto 自动选择性价比最优模型。' : 'Optional announcement banner...'" class="w-full" />
         </UFormField>
+        <div class="rounded-lg border border-slate-200 p-4 space-y-3 bg-slate-50/50">
+          <div class="flex items-center justify-between gap-4">
+            <div>
+              <div class="text-sm font-medium text-slate-900">{{ isZh ? '会话抓包捕获（默认关闭）' : 'Opt-In Session Capture (Off by Default)' }}</div>
+              <div class="text-xs text-slate-500">
+                {{ isZh ? '仅在排查问题时开启：自动对 Authorization、API Key 与密钥字段脱敏，并在过期后清理' : 'Redacts Authorization, API keys, and tokens automatically and purges after retention expiry.' }}
+              </div>
+            </div>
+            <label class="inline-flex items-center gap-2 text-sm">
+              <input v-model="form.session_capture_enabled" type="checkbox" class="rounded border-slate-300">
+              <span>{{ form.session_capture_enabled ? (isZh ? '已开启' : 'Enabled') : (isZh ? '已关闭' : 'Disabled') }}</span>
+            </label>
+          </div>
+          <UFormField v-if="form.session_capture_enabled" :label="isZh ? '抓包保留时长（小时，1–168）' : 'Retention Hours (1–168)'">
+            <UInput v-model.number="form.session_capture_retention_hours" type="number" min="1" max="168" class="w-40" />
+          </UFormField>
+        </div>
         <UButton type="submit" :loading="saving" icon="i-lucide-save">
           {{ isZh ? '保存设置' : 'Save Settings' }}
         </UButton>

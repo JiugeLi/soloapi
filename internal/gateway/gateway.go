@@ -821,10 +821,11 @@ func (h *Handler) dispatchModel(
 		}
 		var billingErr error
 		if quotaHold != nil {
-			billingErr = h.finalizeQuotaBillingAndLog(p, reqID, taskID, quotaHold.ID, effCap, usedCand, resp.StatusCode, start, ttfbMS, usage, streamErr, anomalyRaw)
+			billingErr = h.finalizeQuotaBillingAndLog(p, reqID, taskID, quotaHold.ID, effCap, usedCand, clientProto, resp.StatusCode, start, ttfbMS, usage, streamErr, anomalyRaw)
 		} else {
-			billingErr = h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, resp.StatusCode, start, ttfbMS, usage, true, streamErr, anomalyRaw)
+			billingErr = h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, clientProto, resp.StatusCode, start, ttfbMS, usage, true, streamErr, anomalyRaw)
 		}
+		h.maybeCaptureSession(wsSettings, r, p, reqID, clientProto, payload, resp.Header, []byte("[SSE stream]"))
 		switch {
 		case billingErr != nil:
 			_, code := gatewayResultError(billingErr)
@@ -868,14 +869,15 @@ func (h *Handler) dispatchModel(
 		}
 	}
 	if quotaHold != nil {
-		if err := h.finalizeQuotaBillingAndLog(p, reqID, taskID, quotaHold.ID, effCap, usedCand, resp.StatusCode, start, ttfbMS, usage, nil, anomalyRaw); err != nil {
+		if err := h.finalizeQuotaBillingAndLog(p, reqID, taskID, quotaHold.ID, effCap, usedCand, clientProto, resp.StatusCode, start, ttfbMS, usage, nil, anomalyRaw); err != nil {
 			writeGatewayResultError(w, err)
 			return
 		}
-	} else if err := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, resp.StatusCode, start, ttfbMS, usage, true, nil, anomalyRaw); err != nil {
+	} else if err := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, clientProto, resp.StatusCode, start, ttfbMS, usage, true, nil, anomalyRaw); err != nil {
 		writeGatewayResultError(w, err)
 		return
 	}
+	h.maybeCaptureSession(wsSettings, r, p, reqID, clientProto, payload, resp.Header, outBytes)
 
 	if usedProto != clientProto && resp.StatusCode < 400 {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -1063,7 +1065,7 @@ func (h *Handler) dispatchNonModel(w http.ResponseWriter, r *http.Request, p aut
 	}
 
 	w.Header().Set("X-Request-Id", reqID)
-	if err := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, resp.StatusCode, start, ttfbMS, protocol.Usage{}, isBillable, nil, nil); err != nil {
+	if err := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, protocol.Protocol(effCap.Kind), resp.StatusCode, start, ttfbMS, protocol.Usage{}, isBillable, nil, nil); err != nil {
 		writeGatewayResultError(w, err)
 		return
 	}
@@ -1156,6 +1158,7 @@ func (h *Handler) finalizeQuotaBillingAndLog(
 	taskID, quotaHoldID uuid.UUID,
 	capItem capability.Capability,
 	usedCand capability.RouteCandidate,
+	proto protocol.Protocol,
 	statusCode int,
 	start time.Time,
 	ttfbMS int,
@@ -1188,7 +1191,7 @@ func (h *Handler) finalizeQuotaBillingAndLog(
 	if logErr != nil {
 		msg = logErr.Error()
 	}
-	h.enqueueLogWithAnomaly(p, reqID, taskID, capItem, usedCand.ProviderSlug, statusCode, start, ttfbMS, usage.InputTokens, usage.OutputTokens, 0, 0, cost, anomalyRaw, msg)
+	h.enqueueLogFull(p, reqID, taskID, capItem, usedCand.ProviderSlug, string(proto), statusCode, start, ttfbMS, usage.InputTokens, usage.OutputTokens, usage.CacheReadTokens, usage.CacheCreationTokens, 0, 0, cost, anomalyRaw, msg)
 	return quotaErr
 }
 
@@ -1198,6 +1201,7 @@ func (h *Handler) finalizeBillingAndLog(
 	taskID, holdID uuid.UUID,
 	capItem capability.Capability,
 	usedCand capability.RouteCandidate,
+	proto protocol.Protocol,
 	statusCode int,
 	start time.Time,
 	ttfbMS int,
@@ -1252,7 +1256,7 @@ func (h *Handler) finalizeBillingAndLog(
 	if logErr := errors.Join(logErrors...); logErr != nil {
 		message = logErr.Error()
 	}
-	h.enqueueLogWithAnomaly(p, reqID, taskID, capItem, usedCand.ProviderSlug, statusCode, start, ttfbMS, inTok, outTok, actual, undercollected, cost, anomalyRaw, message)
+	h.enqueueLogFull(p, reqID, taskID, capItem, usedCand.ProviderSlug, string(proto), statusCode, start, ttfbMS, inTok, outTok, usage.CacheReadTokens, usage.CacheCreationTokens, actual, undercollected, cost, anomalyRaw, message)
 	return resultErr
 }
 
@@ -1394,7 +1398,7 @@ func (h *Handler) enqueueLog(
 	chargeNano, undercollectedNano, costNano int64,
 	errMsg string,
 ) {
-	h.enqueueLogWithAnomaly(p, reqID, taskID, capItem, providerSlug, statusCode, start, ttfbMS, inTok, outTok, chargeNano, undercollectedNano, costNano, nil, errMsg)
+	h.enqueueLogFull(p, reqID, taskID, capItem, providerSlug, "", statusCode, start, ttfbMS, inTok, outTok, 0, 0, chargeNano, undercollectedNano, costNano, nil, errMsg)
 }
 
 func (h *Handler) enqueueLogWithAnomaly(
@@ -1406,6 +1410,22 @@ func (h *Handler) enqueueLogWithAnomaly(
 	statusCode int,
 	start time.Time,
 	ttfbMS, inTok, outTok int,
+	chargeNano, undercollectedNano, costNano int64,
+	anomalyRaw []byte,
+	errMsg string,
+) {
+	h.enqueueLogFull(p, reqID, taskID, capItem, providerSlug, "", statusCode, start, ttfbMS, inTok, outTok, 0, 0, chargeNano, undercollectedNano, costNano, anomalyRaw, errMsg)
+}
+
+func (h *Handler) enqueueLogFull(
+	p auth.Principal,
+	reqID string,
+	taskID uuid.UUID,
+	capItem capability.Capability,
+	providerSlug, proto string,
+	statusCode int,
+	start time.Time,
+	ttfbMS, inTok, outTok, cacheReadTok, cacheWriteTok int,
 	chargeNano, undercollectedNano, costNano int64,
 	anomalyRaw []byte,
 	errMsg string,
@@ -1429,17 +1449,65 @@ func (h *Handler) enqueueLogWithAnomaly(
 		CapabilityKind:        capItem.Kind,
 		CapabilitySlug:        capItem.Slug,
 		ProviderSlug:          providerSlug,
+		Protocol:              proto,
 		StatusCode:            statusCode,
 		LatencyMS:             int(time.Since(start).Milliseconds()),
 		TTFBMS:                ttfbMS,
 		InputTokens:           inTok,
 		OutputTokens:          outTok,
+		CacheReadTokens:       cacheReadTok,
+		CacheWriteTokens:      cacheWriteTok,
 		ChargeNanoUSD:         chargeNano,
 		UndercollectedNanoUSD: undercollectedNano,
 		CostNanoUSD:           costNano,
 		UsageAnomaly:          anomalyRaw,
 		ErrorMessage:          errMsg,
 	})
+}
+
+func (h *Handler) maybeCaptureSession(
+	wsSettings WorkspaceGatewaySettings,
+	r *http.Request,
+	p auth.Principal,
+	reqID string,
+	proto protocol.Protocol,
+	payload map[string]any,
+	respHeaders http.Header,
+	respBody []byte,
+) {
+	if h.logger == nil || !wsSettings.SessionCaptureEnabled {
+		return
+	}
+	hours := wsSettings.SessionCaptureRetentionHours
+	if hours <= 0 {
+		hours = 24
+	}
+	if hours > 168 {
+		hours = 168
+	}
+	var reqBodyStr string
+	if payload != nil {
+		if raw, err := json.Marshal(payload); err == nil {
+			reqBodyStr = string(raw)
+		}
+	}
+	uid := p.UserID
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := h.logger.SaveSessionCapture(ctx, analytics.SessionCapture{
+		RequestID:       reqID,
+		WorkspaceID:     p.WorkspaceID,
+		AppID:           p.AppID,
+		UserID:          &uid,
+		Protocol:        string(proto),
+		RequestHeaders:  analytics.RedactHeaders(r.Header),
+		RequestBody:     reqBodyStr,
+		ResponseHeaders: analytics.RedactHeaders(respHeaders),
+		ResponseBody:    string(respBody),
+		ExpiresAt:       time.Now().UTC().Add(time.Duration(hours) * time.Hour),
+	}); err != nil {
+		slog.Warn("save session capture failed", "request_id", reqID, "error", err)
+	}
 }
 
 func (h *Handler) writeCapabilityError(w http.ResponseWriter, err error) {

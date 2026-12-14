@@ -25,12 +25,14 @@ type RoutingProfile struct {
 	StrategyOverride string         `json:"strategy_override"`
 }
 
-// WorkspaceGatewaySettings holds gateway limits, compaction, and routing profiles from workspaces.solomux_config.
+// WorkspaceGatewaySettings holds gateway limits, compaction, session capture, and routing profiles from workspaces.solomux_config.
 type WorkspaceGatewaySettings struct {
-	DefaultModel      string                    `json:"default_model"`
-	MaxInputTokens    int                       `json:"max_input_tokens"`
-	ContextCompaction ContextCompactionConfig   `json:"context_compaction"`
-	RoutingProfiles   map[string]RoutingProfile `json:"routing_profiles"`
+	DefaultModel                 string                    `json:"default_model"`
+	MaxInputTokens               int                       `json:"max_input_tokens"`
+	SessionCaptureEnabled        bool                      `json:"session_capture_enabled"`
+	SessionCaptureRetentionHours int                       `json:"session_capture_retention_hours"`
+	ContextCompaction            ContextCompactionConfig   `json:"context_compaction"`
+	RoutingProfiles              map[string]RoutingProfile `json:"routing_profiles"`
 }
 
 func (h *Handler) loadWorkspaceGatewaySettings(ctx context.Context, wsID uuid.UUID) (WorkspaceGatewaySettings, error) {
