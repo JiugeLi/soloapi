@@ -37,7 +37,8 @@ need() { command -v "$1" >/dev/null 2>&1 || { echo "missing dependency: $1"; exi
 need go; need python3; need curl; need openssl
 
 # Reset the disposable schema so the run is deterministic.
-psql "$SMOKE_DATABASE_URL" -q -c 'DROP SCHEMA public CASCADE; CREATE SCHEMA public;' \
+psql "$SMOKE_DATABASE_URL" -q -v ON_ERROR_STOP=1 \
+  -c 'DROP SCHEMA public CASCADE; CREATE SCHEMA public;' 2>/dev/null \
   || { echo "cannot reset $SMOKE_DATABASE_URL"; exit 1; }
 
 cat > "$WORK/mock.py" <<'PY'
