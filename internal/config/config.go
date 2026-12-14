@@ -17,6 +17,11 @@ type Config struct {
 	PublicOrigin        string
 	DatabaseURL         string
 	MasterEncryptionKey []byte
+	SMTPHost            string
+	SMTPPort            string
+	SMTPUser            string
+	SMTPPass            string
+	SMTPFrom            string
 }
 
 // Load reads Config from environment variables with safe development defaults.
@@ -51,6 +56,11 @@ func Load() (Config, error) {
 		PublicOrigin:        publicOrigin,
 		DatabaseURL:         dbURL,
 		MasterEncryptionKey: masterKey,
+		SMTPHost:            getEnv("SMTP_HOST", ""),
+		SMTPPort:            getEnv("SMTP_PORT", "587"),
+		SMTPUser:            getEnv("SMTP_USER", ""),
+		SMTPPass:            getEnv("SMTP_PASS", ""),
+		SMTPFrom:            getEnv("SMTP_FROM", ""),
 	}, nil
 }
 

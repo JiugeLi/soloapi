@@ -590,33 +590,201 @@ func releaseHoldTx(ctx context.Context, tx pgx.Tx, hold *WalletHold) error {
 	return nil
 }
 
+// RedemptionCodeItem describes an admin-visible redemption code (without exposing the plaintext secret).
+type RedemptionCodeItem struct {
+	ID            uuid.UUID  `json:"id"`
+	WorkspaceID   uuid.UUID  `json:"workspace_id"`
+	AppID         uuid.UUID  `json:"app_id"`
+	CodeHint      string     `json:"code_hint"`
+	BatchLabel    string     `json:"batch_label"`
+	CreditNanoUSD int64      `json:"credit_nano_usd"`
+	MaxUses       int        `json:"max_uses"`
+	UsedCount     int        `json:"used_count"`
+	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
+	IsActive      bool       `json:"is_active"`
+	DisabledAt    *time.Time `json:"disabled_at,omitempty"`
+	CreatedBy     *uuid.UUID `json:"created_by,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+}
+
+// GeneratedRedemptionCode returns the plaintext code once when generated.
+type GeneratedRedemptionCode struct {
+	ID            uuid.UUID  `json:"id"`
+	Code          string     `json:"code"`
+	CodeHint      string     `json:"code_hint"`
+	BatchLabel    string     `json:"batch_label"`
+	CreditNanoUSD int64      `json:"credit_nano_usd"`
+	MaxUses       int        `json:"max_uses"`
+	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
+}
+
+// RedemptionHistoryItem records a code redemption event for admin and user history views.
+type RedemptionHistoryItem struct {
+	ID               uuid.UUID `json:"id"`
+	RedemptionCodeID uuid.UUID `json:"redemption_code_id"`
+	CodeHint         string    `json:"code_hint"`
+	BatchLabel       string    `json:"batch_label"`
+	WorkspaceID      uuid.UUID `json:"workspace_id"`
+	AppID            uuid.UUID `json:"app_id"`
+	UserID           uuid.UUID `json:"user_id"`
+	UserEmail        string    `json:"user_email"`
+	CreditNanoUSD    int64     `json:"credit_nano_usd"`
+	RedeemedAt       time.Time `json:"redeemed_at"`
+}
+
 // CreateRedemptionCode creates a new single-use or multi-use redemption code and returns its plaintext code once.
 func (l *Ledger) CreateRedemptionCode(ctx context.Context, workspaceID, appID, createdBy uuid.UUID, creditNanoUSD int64, maxUses int, expiresAt *time.Time) (string, uuid.UUID, error) {
+	items, err := l.BulkCreateRedemptionCodes(ctx, workspaceID, appID, createdBy, 1, creditNanoUSD, maxUses, expiresAt, "")
+	if err != nil {
+		return "", uuid.Nil, err
+	}
+	return items[0].Code, items[0].ID, nil
+}
+
+// BulkCreateRedemptionCodes generates count redemption codes atomically inside one transaction.
+func (l *Ledger) BulkCreateRedemptionCodes(
+	ctx context.Context,
+	workspaceID, appID, createdBy uuid.UUID,
+	count int,
+	creditNanoUSD int64,
+	maxUses int,
+	expiresAt *time.Time,
+	batchLabel string,
+) ([]GeneratedRedemptionCode, error) {
+	if count <= 0 || count > 500 {
+		return nil, errors.New("count must be between 1 and 500")
+	}
 	if creditNanoUSD <= 0 {
-		return "", uuid.Nil, ErrInvalidAmount
+		return nil, ErrInvalidAmount
 	}
 	if maxUses <= 0 {
 		maxUses = 1
 	}
-	rawSuffix, err := crypto.RandomHex(12)
-	if err != nil {
-		return "", uuid.Nil, err
+	if expiresAt != nil && !expiresAt.After(time.Now()) {
+		return nil, errors.New("expires_at must be in the future")
 	}
-	rawCode := "SOLO-" + strings.ToUpper(rawSuffix)
-	codeHash := crypto.HashToken(rawCode)
-	codeHint := rawCode[:9] + "..." + rawCode[len(rawCode)-4:]
-	codeID := uuid.New()
+	batchLabel = strings.TrimSpace(batchLabel)
 
-	_, err = l.pool.Exec(ctx, `
-		INSERT INTO redemption_codes (
-			id, workspace_id, app_id, code_hash, code_hint,
-			credit_nano_usd, max_uses, expires_at, created_by
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-	`, codeID, workspaceID, appID, codeHash, codeHint, creditNanoUSD, maxUses, expiresAt, createdBy)
+	out := make([]GeneratedRedemptionCode, 0, count)
+	err := db.WithTx(ctx, l.pool, func(tx pgx.Tx) error {
+		for range count {
+			rawSuffix, err := crypto.RandomHex(12)
+			if err != nil {
+				return err
+			}
+			rawCode := "SOLO-" + strings.ToUpper(rawSuffix)
+			codeHash := crypto.HashToken(rawCode)
+			codeHint := rawCode[:9] + "..." + rawCode[len(rawCode)-4:]
+			codeID := uuid.New()
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO redemption_codes (
+					id, workspace_id, app_id, code_hash, code_hint, batch_label,
+					credit_nano_usd, max_uses, expires_at, created_by
+				) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+			`, codeID, workspaceID, appID, codeHash, codeHint, batchLabel, creditNanoUSD, maxUses, expiresAt, createdBy); err != nil {
+				return fmt.Errorf("insert redemption_code: %w", err)
+			}
+			out = append(out, GeneratedRedemptionCode{
+				ID:            codeID,
+				Code:          rawCode,
+				CodeHint:      codeHint,
+				BatchLabel:    batchLabel,
+				CreditNanoUSD: creditNanoUSD,
+				MaxUses:       maxUses,
+				ExpiresAt:     expiresAt,
+			})
+		}
+		return nil
+	})
 	if err != nil {
-		return "", uuid.Nil, fmt.Errorf("insert redemption_code: %w", err)
+		return nil, err
 	}
-	return rawCode, codeID, nil
+	return out, nil
+}
+
+// ListRedemptionCodes returns admin redemption code metadata (excluding hashes/secrets).
+func (l *Ledger) ListRedemptionCodes(ctx context.Context, workspaceID uuid.UUID, appID *uuid.UUID, limit int) ([]RedemptionCodeItem, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	rows, err := l.pool.Query(ctx, `
+		SELECT id, workspace_id, app_id, code_hint, batch_label, credit_nano_usd,
+			max_uses, used_count, expires_at, is_active, disabled_at, created_by, created_at
+		FROM redemption_codes
+		WHERE workspace_id = $1
+		  AND ($2::uuid IS NULL OR app_id = $2)
+		ORDER BY created_at DESC
+		LIMIT $3
+	`, workspaceID, appID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list redemption codes: %w", err)
+	}
+	defer rows.Close()
+
+	items := []RedemptionCodeItem{}
+	for rows.Next() {
+		var c RedemptionCodeItem
+		if err := rows.Scan(
+			&c.ID, &c.WorkspaceID, &c.AppID, &c.CodeHint, &c.BatchLabel, &c.CreditNanoUSD,
+			&c.MaxUses, &c.UsedCount, &c.ExpiresAt, &c.IsActive, &c.DisabledAt, &c.CreatedBy, &c.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, c)
+	}
+	return items, rows.Err()
+}
+
+// SetRedemptionCodeActive enables or disables a redemption code in workspaceID.
+func (l *Ledger) SetRedemptionCodeActive(ctx context.Context, workspaceID, codeID uuid.UUID, active bool) (RedemptionCodeItem, error) {
+	var c RedemptionCodeItem
+	err := l.pool.QueryRow(ctx, `
+		UPDATE redemption_codes
+		SET is_active = $3,
+		    disabled_at = CASE WHEN $3 THEN NULL ELSE COALESCE(disabled_at, NOW()) END
+		WHERE id = $1 AND workspace_id = $2
+		RETURNING id, workspace_id, app_id, code_hint, batch_label, credit_nano_usd,
+			max_uses, used_count, expires_at, is_active, disabled_at, created_by, created_at
+	`, codeID, workspaceID, active).Scan(
+		&c.ID, &c.WorkspaceID, &c.AppID, &c.CodeHint, &c.BatchLabel, &c.CreditNanoUSD,
+		&c.MaxUses, &c.UsedCount, &c.ExpiresAt, &c.IsActive, &c.DisabledAt, &c.CreatedBy, &c.CreatedAt,
+	)
+	return c, err
+}
+
+// ListRedemptionHistory returns code redemption history filtered by workspace and optionally userID.
+func (l *Ledger) ListRedemptionHistory(ctx context.Context, workspaceID uuid.UUID, userID *uuid.UUID, limit int) ([]RedemptionHistoryItem, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := l.pool.Query(ctx, `
+		SELECT h.id, h.redemption_code_id, c.code_hint, c.batch_label, h.workspace_id,
+			h.app_id, h.user_id, u.email, h.credit_nano_usd, h.redeemed_at
+		FROM redemption_code_uses h
+		JOIN redemption_codes c ON c.id = h.redemption_code_id
+		JOIN users u ON u.id = h.user_id
+		WHERE h.workspace_id = $1
+		  AND ($2::uuid IS NULL OR h.user_id = $2)
+		ORDER BY h.redeemed_at DESC
+		LIMIT $3
+	`, workspaceID, userID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list redemption history: %w", err)
+	}
+	defer rows.Close()
+
+	out := []RedemptionHistoryItem{}
+	for rows.Next() {
+		var item RedemptionHistoryItem
+		if err := rows.Scan(
+			&item.ID, &item.RedemptionCodeID, &item.CodeHint, &item.BatchLabel, &item.WorkspaceID,
+			&item.AppID, &item.UserID, &item.UserEmail, &item.CreditNanoUSD, &item.RedeemedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
 }
 
 // RedeemCode atomically validates, increments usage, credits the user wallet, and writes a ledger entry.
@@ -633,19 +801,20 @@ func (l *Ledger) RedeemCode(ctx context.Context, workspaceID, appID, userID uuid
 	)
 	err := db.WithTx(ctx, l.pool, func(tx pgx.Tx) error {
 		var (
-			codeID    uuid.UUID
-			creditAmt int64
-			maxUses   int
-			usedCount int
-			expiresAt *time.Time
-			isActive  bool
+			codeID     uuid.UUID
+			creditAmt  int64
+			maxUses    int
+			usedCount  int
+			expiresAt  *time.Time
+			isActive   bool
+			disabledAt *time.Time
 		)
 		err := tx.QueryRow(ctx, `
-			SELECT id, credit_nano_usd, max_uses, used_count, expires_at, is_active
+			SELECT id, credit_nano_usd, max_uses, used_count, expires_at, is_active, disabled_at
 			FROM redemption_codes
 			WHERE code_hash = $1 AND workspace_id = $2 AND app_id = $3
 			FOR UPDATE
-		`, codeHash, workspaceID, appID).Scan(&codeID, &creditAmt, &maxUses, &usedCount, &expiresAt, &isActive)
+		`, codeHash, workspaceID, appID).Scan(&codeID, &creditAmt, &maxUses, &usedCount, &expiresAt, &isActive, &disabledAt)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrRedeemInvalid
@@ -653,7 +822,7 @@ func (l *Ledger) RedeemCode(ctx context.Context, workspaceID, appID, userID uuid
 			return fmt.Errorf("lock redemption code: %w", err)
 		}
 
-		if !isActive || usedCount >= maxUses || (expiresAt != nil && time.Now().UTC().After(*expiresAt)) {
+		if !isActive || disabledAt != nil || usedCount >= maxUses || (expiresAt != nil && time.Now().UTC().After(*expiresAt)) {
 			return ErrRedeemInvalid
 		}
 
@@ -662,6 +831,13 @@ func (l *Ledger) RedeemCode(ctx context.Context, workspaceID, appID, userID uuid
 			UPDATE redemption_codes SET used_count = $2 WHERE id = $1
 		`, codeID, newUsed); err != nil {
 			return fmt.Errorf("increment redemption code: %w", err)
+		}
+
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO redemption_code_uses (id, redemption_code_id, workspace_id, app_id, user_id, credit_nano_usd)
+			VALUES ($1,$2,$3,$4,$5,$6)
+		`, uuid.New(), codeID, workspaceID, appID, userID, creditAmt); err != nil {
+			return fmt.Errorf("record redemption use: %w", err)
 		}
 
 		walletID, err := EnsureWalletTx(ctx, tx, workspaceID, appID, userID)

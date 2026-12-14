@@ -11,8 +11,8 @@ const errorMsg = ref('')
 const history = ref<any[]>([])
 
 async function load() {
-  const res = await api<{ entries: any[] }>('/api/v1/billing/ledger?limit=50')
-  history.value = (res.entries || []).filter(e => e.entry_type === 'redeem')
+  const res = await api<{ redemptions: any[] }>('/api/v1/billing/redemptions?limit=50')
+  history.value = res.redemptions || []
 }
 
 onMounted(load)
@@ -59,9 +59,12 @@ async function redeem() {
     <UCard>
       <template #header><h2 class="font-semibold">{{ isZh ? '兑换历史' : 'Redemption History' }}</h2></template>
       <div class="divide-y divide-slate-100 text-sm">
-        <div v-for="h in history" :key="h.id" class="py-2.5 flex items-center justify-between">
-          <span class="font-medium text-emerald-600">+{{ formatNanoUSD(h.amount_nano_usd) }}</span>
-          <span class="text-xs text-slate-400">{{ new Date(h.created_at).toLocaleString() }}</span>
+        <div v-for="h in history" :key="h.id" class="py-2.5 flex items-center justify-between gap-3">
+          <div class="space-y-0.5">
+            <span class="font-medium text-emerald-600">+{{ formatNanoUSD(h.credit_nano_usd) }}</span>
+            <span v-if="h.code_hint" class="ml-2 font-mono text-xs text-slate-500">{{ h.code_hint }}</span>
+          </div>
+          <span class="text-xs text-slate-400">{{ new Date(h.redeemed_at).toLocaleString() }}</span>
         </div>
         <p v-if="!history.length" class="text-xs text-slate-400 py-6 text-center">{{ isZh ? '暂无兑换记录' : 'No redemptions yet.' }}</p>
       </div>

@@ -60,6 +60,22 @@ async function savePermissions() {
     errorMsg.value = e.message
   }
 }
+
+async function toggleUserStatus(u: any) {
+  errorMsg.value = ''
+  notice.value = ''
+  const nextStatus = u.status === 'active' ? 'disabled' : 'active'
+  try {
+    await api(`/api/v1/users/${u.id}/status`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status: nextStatus }),
+    })
+    notice.value = isZh.value ? `已将 ${u.email} 状态设为 ${nextStatus}` : `Updated ${u.email} status to ${nextStatus}`
+    await load()
+  } catch (e: any) {
+    errorMsg.value = e.message
+  }
+}
 </script>
 
 <template>
@@ -108,7 +124,7 @@ async function savePermissions() {
               <th class="px-4 py-2.5">{{ isZh ? '邮箱' : 'Email' }}</th>
               <th class="px-4 py-2.5">{{ isZh ? '所属产品 / App' : 'App' }}</th>
               <th class="px-4 py-2.5">{{ isZh ? '余额' : 'Balance' }}</th>
-              <th class="px-4 py-2.5">{{ isZh ? '角色' : 'Role' }}</th>
+              <th class="px-4 py-2.5">{{ isZh ? '角色 / 状态' : 'Role / Status' }}</th>
               <th class="px-4 py-2.5">{{ isZh ? '授权范围' : 'Permissions' }}</th>
               <th class="px-4 py-2.5 text-right" />
             </tr>
@@ -118,11 +134,23 @@ async function savePermissions() {
               <td class="px-4 py-3 font-medium">{{ u.email }}</td>
               <td class="px-4 py-3"><UBadge size="xs" variant="subtle">{{ u.app_name }}</UBadge></td>
               <td class="px-4 py-3 font-medium">{{ formatNanoUSD(u.balance_nano_usd) }}</td>
-              <td class="px-4 py-3"><UBadge size="xs">{{ u.system_role }}</UBadge></td>
+              <td class="px-4 py-3 space-x-1">
+                <UBadge size="xs">{{ u.system_role }}</UBadge>
+                <UBadge size="xs" :color="u.status === 'active' ? 'success' : 'error'" variant="subtle">{{ u.status }}</UBadge>
+              </td>
               <td class="px-4 py-3 font-mono text-xs text-slate-500">{{ (u.system_permissions || []).join(', ') || '-' }}</td>
-              <td class="px-4 py-3 text-right">
+              <td class="px-4 py-3 text-right space-x-1.5 whitespace-nowrap">
                 <UButton v-if="u.system_role !== 'owner'" size="xs" variant="soft" @click="startEdit(u)">
                   {{ isZh ? '分配权限' : 'Permissions' }}
+                </UButton>
+                <UButton
+                  v-if="u.system_role !== 'owner'"
+                  size="xs"
+                  variant="ghost"
+                  :color="u.status === 'active' ? 'warning' : 'success'"
+                  @click="toggleUserStatus(u)"
+                >
+                  {{ u.status === 'active' ? (isZh ? '停用' : 'Disable') : (isZh ? '启用' : 'Enable') }}
                 </UButton>
               </td>
             </tr>

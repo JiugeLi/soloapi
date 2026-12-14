@@ -299,7 +299,7 @@ func checkAPIKeyModelScope(w http.ResponseWriter, p auth.Principal, slug string,
 
 func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFromContext(r.Context())
-	payload, requestedModel, ok := h.readModelJSONPayload(w, r)
+	payload, requestedModel, ok := h.readModelJSONPayload(w, r, p)
 	if !ok {
 		return
 	}
@@ -328,7 +328,7 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 
 func (h *Handler) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFromContext(r.Context())
-	payload, requestedModel, ok := h.readModelJSONPayload(w, r)
+	payload, requestedModel, ok := h.readModelJSONPayload(w, r, p)
 	if !ok {
 		return
 	}
@@ -363,7 +363,7 @@ func (h *Handler) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) 
 
 func (h *Handler) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFromContext(r.Context())
-	payload, requestedModel, ok := h.readModelJSONPayload(w, r)
+	payload, requestedModel, ok := h.readModelJSONPayload(w, r, p)
 	if !ok {
 		return
 	}
@@ -390,7 +390,7 @@ func (h *Handler) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 	h.dispatchModel(w, r, p, "model", resolvedSlug, payload, isStream, protocol.ProtocolAnthropicMessages, autoReason, strategyOverride)
 }
 
-func (h *Handler) readModelJSONPayload(w http.ResponseWriter, r *http.Request) (map[string]any, string, bool) {
+func (h *Handler) readModelJSONPayload(w http.ResponseWriter, r *http.Request, p auth.Principal) (map[string]any, string, bool) {
 	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
 	if err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "failed to read request body")
@@ -402,11 +402,20 @@ func (h *Handler) readModelJSONPayload(w http.ResponseWriter, r *http.Request) (
 		return nil, "", false
 	}
 	requestedModel, _ := payload["model"].(string)
-	if strings.TrimSpace(requestedModel) == "" {
+	trimmed := strings.TrimSpace(requestedModel)
+	if trimmed == "" || strings.EqualFold(trimmed, "default") {
+		if wsSettings, err := h.loadWorkspaceGatewaySettings(r.Context(), p.WorkspaceID); err == nil {
+			if dm := strings.TrimSpace(wsSettings.DefaultModel); dm != "" {
+				trimmed = dm
+				payload["model"] = dm
+			}
+		}
+	}
+	if trimmed == "" || strings.EqualFold(trimmed, "default") {
 		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "model is required")
 		return nil, "", false
 	}
-	return payload, requestedModel, true
+	return payload, trimmed, true
 }
 
 func (h *Handler) resolveSoloAutoProfile(w http.ResponseWriter, ctx context.Context, p auth.Principal, msgs []any, hasTools bool, profileSlug string, anthropicErr bool) (slug, reason, strategyOverride string, ok bool) {
@@ -776,6 +785,7 @@ func (h *Handler) dispatchModel(
 
 	w.Header().Set("X-Request-Id", reqID)
 	w.Header().Set("X-SoloAPI-Provider", usedCand.ProviderSlug)
+	w.Header().Set("X-SoloAPI-Resolved-Model", slug)
 	w.Header().Set("X-SoloAPI-Upstream-Protocol", string(usedProto))
 	w.Header().Set("X-SoloAPI-Routing-Strategy", target.Capability.RoutingStrategy)
 	if autoReason != "" {

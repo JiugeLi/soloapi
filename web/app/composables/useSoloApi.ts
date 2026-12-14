@@ -23,6 +23,7 @@ export interface Principal {
   app_id: string
   email: string
   display_name: string
+  email_verified_at?: string
   system_role: 'owner' | 'admin' | 'user'
   system_permissions: string[]
 }

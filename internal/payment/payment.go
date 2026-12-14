@@ -28,6 +28,7 @@ var (
 	ErrOrderInvalidState   = errors.New("order is not in required state")
 	ErrOrderAlreadyPaid    = errors.New("order has already been paid")
 	ErrPackageNotFound     = errors.New("credit package not found")
+	ErrPackageArchived     = errors.New("archived credit package cannot be edited")
 	ErrAccountNotFound     = errors.New("payment account not found")
 	ErrAccountDisabled     = errors.New("payment channel is disabled or not configured")
 	ErrInvalidSignature    = errors.New("invalid webhook signature")
@@ -45,15 +46,26 @@ const defaultOrderExpiryTTL = 30 * time.Minute
 
 // CreditPackage defines a purchasable credit pack scoped to a workspace + app.
 type CreditPackage struct {
-	ID            uuid.UUID `json:"id"`
-	WorkspaceID   uuid.UUID `json:"workspace_id"`
-	AppID         uuid.UUID `json:"app_id"`
-	Name          string    `json:"name"`
-	CreditNanoUSD int64     `json:"credit_nano_usd"`
-	PriceMinor    int64     `json:"price_minor"`
-	Currency      string    `json:"currency"`
-	IsActive      bool      `json:"is_active"`
-	CreatedAt     time.Time `json:"created_at"`
+	ID            uuid.UUID  `json:"id"`
+	WorkspaceID   uuid.UUID  `json:"workspace_id"`
+	AppID         uuid.UUID  `json:"app_id"`
+	Name          string     `json:"name"`
+	CreditNanoUSD int64      `json:"credit_nano_usd"`
+	PriceMinor    int64      `json:"price_minor"`
+	Currency      string     `json:"currency"`
+	IsActive      bool       `json:"is_active"`
+	ArchivedAt    *time.Time `json:"archived_at,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
+}
+
+// UpdatePackageInput defines mutable fields for an unarchived credit package.
+type UpdatePackageInput struct {
+	Name          *string `json:"name"`
+	CreditNanoUSD *int64  `json:"credit_nano_usd"`
+	PriceMinor    *int64  `json:"price_minor"`
+	Currency      *string `json:"currency"`
+	IsActive      *bool   `json:"is_active"`
 }
 
 // PaymentAccount represents a workspace-isolated payment processor configuration.
@@ -192,22 +204,29 @@ func (s *Service) CreatePackage(ctx context.Context, wsID, appID uuid.UUID, name
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO credit_packages (id, workspace_id, app_id, name, credit_nano_usd, price_minor, currency)
 		VALUES ($1,$2,$3,$4,$5,$6,$7)
-		RETURNING id, workspace_id, app_id, name, credit_nano_usd, price_minor, currency, is_active, created_at
+		RETURNING id, workspace_id, app_id, name, credit_nano_usd, price_minor, currency, is_active, archived_at, created_at, updated_at
 	`, uuid.New(), wsID, appID, strings.TrimSpace(name), creditNanoUSD, priceMinor, strings.ToUpper(currency)).Scan(
 		&pkg.ID, &pkg.WorkspaceID, &pkg.AppID, &pkg.Name, &pkg.CreditNanoUSD,
-		&pkg.PriceMinor, &pkg.Currency, &pkg.IsActive, &pkg.CreatedAt,
+		&pkg.PriceMinor, &pkg.Currency, &pkg.IsActive, &pkg.ArchivedAt, &pkg.CreatedAt, &pkg.UpdatedAt,
 	)
 	return pkg, err
 }
 
-// ListPackages returns active packages for workspace + app.
+// ListPackages returns active (unarchived) packages for workspace + app.
 func (s *Service) ListPackages(ctx context.Context, wsID, appID uuid.UUID) ([]CreditPackage, error) {
+	return s.ListPackagesWithFilter(ctx, wsID, appID, false)
+}
+
+// ListPackagesWithFilter lists packages for workspace + app, optionally including archived packages.
+func (s *Service) ListPackagesWithFilter(ctx context.Context, wsID, appID uuid.UUID, includeArchived bool) ([]CreditPackage, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, workspace_id, app_id, name, credit_nano_usd, price_minor, currency, is_active, created_at
+		SELECT id, workspace_id, app_id, name, credit_nano_usd, price_minor, currency, is_active, archived_at, created_at, updated_at
 		FROM credit_packages
-		WHERE workspace_id = $1 AND app_id = $2 AND is_active = true
-		ORDER BY price_minor ASC
-	`, wsID, appID)
+		WHERE workspace_id = $1
+		  AND ($2::uuid IS NULL OR app_id = $2)
+		  AND ($3::boolean OR (is_active = true AND archived_at IS NULL))
+		ORDER BY archived_at IS NOT NULL ASC, price_minor ASC, created_at DESC
+	`, wsID, nullUUIDIfNil(appID), includeArchived)
 	if err != nil {
 		return nil, err
 	}
@@ -216,12 +235,109 @@ func (s *Service) ListPackages(ctx context.Context, wsID, appID uuid.UUID) ([]Cr
 	out := []CreditPackage{}
 	for rows.Next() {
 		var p CreditPackage
-		if err := rows.Scan(&p.ID, &p.WorkspaceID, &p.AppID, &p.Name, &p.CreditNanoUSD, &p.PriceMinor, &p.Currency, &p.IsActive, &p.CreatedAt); err != nil {
+		if err := rows.Scan(&p.ID, &p.WorkspaceID, &p.AppID, &p.Name, &p.CreditNanoUSD, &p.PriceMinor, &p.Currency, &p.IsActive, &p.ArchivedAt, &p.CreatedAt, &p.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+func nullUUIDIfNil(id uuid.UUID) *uuid.UUID {
+	if id == uuid.Nil {
+		return nil
+	}
+	return &id
+}
+
+// UpdatePackage modifies an unarchived credit package without mutating historical order snapshots.
+func (s *Service) UpdatePackage(ctx context.Context, wsID, pkgID uuid.UUID, in UpdatePackageInput) (CreditPackage, error) {
+	var cur CreditPackage
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, workspace_id, app_id, name, credit_nano_usd, price_minor, currency, is_active, archived_at, created_at, updated_at
+		FROM credit_packages
+		WHERE id = $1 AND workspace_id = $2
+	`, pkgID, wsID).Scan(
+		&cur.ID, &cur.WorkspaceID, &cur.AppID, &cur.Name, &cur.CreditNanoUSD,
+		&cur.PriceMinor, &cur.Currency, &cur.IsActive, &cur.ArchivedAt, &cur.CreatedAt, &cur.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return CreditPackage{}, ErrPackageNotFound
+		}
+		return CreditPackage{}, err
+	}
+	if cur.ArchivedAt != nil {
+		return CreditPackage{}, ErrPackageArchived
+	}
+	if in.Name != nil {
+		trimmed := strings.TrimSpace(*in.Name)
+		if trimmed == "" {
+			return CreditPackage{}, errors.New("name cannot be empty")
+		}
+		cur.Name = trimmed
+	}
+	if in.CreditNanoUSD != nil {
+		if *in.CreditNanoUSD <= 0 {
+			return CreditPackage{}, errors.New("credit_nano_usd must be positive")
+		}
+		cur.CreditNanoUSD = *in.CreditNanoUSD
+	}
+	if in.PriceMinor != nil {
+		if *in.PriceMinor <= 0 {
+			return CreditPackage{}, errors.New("price_minor must be positive")
+		}
+		cur.PriceMinor = *in.PriceMinor
+	}
+	if in.Currency != nil {
+		trimmed := strings.ToUpper(strings.TrimSpace(*in.Currency))
+		if trimmed == "" {
+			return CreditPackage{}, errors.New("currency cannot be empty")
+		}
+		cur.Currency = trimmed
+	}
+	if in.IsActive != nil {
+		cur.IsActive = *in.IsActive
+	}
+
+	err = s.pool.QueryRow(ctx, `
+		UPDATE credit_packages
+		SET name = $3,
+		    credit_nano_usd = $4,
+		    price_minor = $5,
+		    currency = $6,
+		    is_active = $7,
+		    updated_at = NOW()
+		WHERE id = $1 AND workspace_id = $2 AND archived_at IS NULL
+		RETURNING id, workspace_id, app_id, name, credit_nano_usd, price_minor, currency, is_active, archived_at, created_at, updated_at
+	`, pkgID, wsID, cur.Name, cur.CreditNanoUSD, cur.PriceMinor, cur.Currency, cur.IsActive).Scan(
+		&cur.ID, &cur.WorkspaceID, &cur.AppID, &cur.Name, &cur.CreditNanoUSD,
+		&cur.PriceMinor, &cur.Currency, &cur.IsActive, &cur.ArchivedAt, &cur.CreatedAt, &cur.UpdatedAt,
+	)
+	return cur, err
+}
+
+// ArchivePackage soft-archives a package so it disappears from checkout catalogs while preserving historical order records.
+func (s *Service) ArchivePackage(ctx context.Context, wsID, pkgID uuid.UUID) (CreditPackage, error) {
+	var cur CreditPackage
+	err := s.pool.QueryRow(ctx, `
+		UPDATE credit_packages
+		SET is_active = false,
+		    archived_at = COALESCE(archived_at, NOW()),
+		    updated_at = NOW()
+		WHERE id = $1 AND workspace_id = $2
+		RETURNING id, workspace_id, app_id, name, credit_nano_usd, price_minor, currency, is_active, archived_at, created_at, updated_at
+	`, pkgID, wsID).Scan(
+		&cur.ID, &cur.WorkspaceID, &cur.AppID, &cur.Name, &cur.CreditNanoUSD,
+		&cur.PriceMinor, &cur.Currency, &cur.IsActive, &cur.ArchivedAt, &cur.CreatedAt, &cur.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return CreditPackage{}, ErrPackageNotFound
+		}
+		return CreditPackage{}, err
+	}
+	return cur, nil
 }
 
 // CreatePaymentAccount stores a workspace-scoped payment provider configuration encrypted with AES-256-GCM.
@@ -1367,12 +1483,12 @@ func maskTail(v string) string {
 func (s *Service) loadActivePackage(ctx context.Context, wsID, appID, packageID uuid.UUID) (CreditPackage, error) {
 	var pkg CreditPackage
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, workspace_id, app_id, name, credit_nano_usd, price_minor, currency, is_active, created_at
+		SELECT id, workspace_id, app_id, name, credit_nano_usd, price_minor, currency, is_active, archived_at, created_at, updated_at
 		FROM credit_packages
-		WHERE id = $1 AND workspace_id = $2 AND app_id = $3 AND is_active = true
+		WHERE id = $1 AND workspace_id = $2 AND app_id = $3 AND is_active = true AND archived_at IS NULL
 	`, packageID, wsID, appID).Scan(
 		&pkg.ID, &pkg.WorkspaceID, &pkg.AppID, &pkg.Name, &pkg.CreditNanoUSD,
-		&pkg.PriceMinor, &pkg.Currency, &pkg.IsActive, &pkg.CreatedAt,
+		&pkg.PriceMinor, &pkg.Currency, &pkg.IsActive, &pkg.ArchivedAt, &pkg.CreatedAt, &pkg.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

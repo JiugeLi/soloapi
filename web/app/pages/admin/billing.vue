@@ -5,12 +5,18 @@ const { api, formatNanoUSD, createOperationKey } = useSoloApi()
 const { isZh } = useI18nText()
 
 const orders = ref<any[]>([])
+const packages = ref<any[]>([])
+const redemptionCodes = ref<any[]>([])
+const redemptionHistory = ref<any[]>([])
 const accounts = ref<any[]>([])
 const reconciliationItems = ref<any[]>([])
 const events = ref<any[]>([])
 const creditForm = reactive({ user_id: '', amount_usd: 10, note: 'manual admin credit' })
 const pkgForm = reactive({ name: 'Starter $10', credit_usd: 10, price_usd: 10, currency: 'USD' })
-const codeForm = reactive({ credit_usd: 5, max_uses: 1 })
+const editingPkg = ref<any>(null)
+const editPkgForm = reactive({ name: '', credit_usd: 10, price_usd: 10, currency: 'USD', is_active: true })
+const codeForm = reactive({ count: 1, credit_usd: 5, max_uses: 1, batch_label: '', expires_at: '' })
+const generatedCodes = ref<string[]>([])
 const acctForm = reactive({
   provider: 'stripe',
   name: 'ws-stripe',
@@ -34,13 +40,19 @@ const infoMsg = ref('')
 const errorMsg = ref('')
 
 async function load() {
-  const [oRes, aRes, rRes, eRes] = await Promise.all([
+  const [oRes, pRes, cRes, hRes, aRes, rRes, eRes] = await Promise.all([
     api<{ orders: any[] }>('/api/v1/payment/orders'),
+    api<{ packages: any[] }>('/api/v1/payment/packages?include_archived=true'),
+    api<{ codes: any[] }>('/api/v1/billing/redemption-codes'),
+    api<{ redemptions: any[] }>('/api/v1/billing/redemptions?scope=workspace&limit=50'),
     api<{ accounts: any[] }>('/api/v1/payment/accounts'),
     api<{ items: any[] }>('/api/v1/payment/reconciliation'),
     api<{ events: any[] }>('/api/v1/payment/events?limit=30'),
   ])
   orders.value = oRes.orders || []
+  packages.value = pRes.packages || []
+  redemptionCodes.value = cRes.codes || []
+  redemptionHistory.value = hRes.redemptions || []
   accounts.value = aRes.accounts || []
   reconciliationItems.value = rRes.items || []
   events.value = eRes.events || []
@@ -146,6 +158,51 @@ async function createPackage() {
       }),
     })
     notice.value = isZh.value ? `套餐「${pkgForm.name}」已创建` : `Package ${pkgForm.name} created`
+    await load()
+  } catch (e: any) {
+    errorMsg.value = e.message
+  }
+}
+
+function startEditPackage(pkg: any) {
+  editingPkg.value = pkg
+  editPkgForm.name = pkg.name
+  editPkgForm.credit_usd = Number((pkg.credit_nano_usd / 1_000_000_000).toFixed(4))
+  editPkgForm.price_usd = Number((pkg.price_minor / 100).toFixed(2))
+  editPkgForm.currency = pkg.currency || 'USD'
+  editPkgForm.is_active = pkg.is_active !== false
+}
+
+async function saveEditPackage() {
+  if (!editingPkg.value) return
+  errorMsg.value = ''
+  notice.value = ''
+  try {
+    await api(`/api/v1/payment/packages/${editingPkg.value.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        name: editPkgForm.name,
+        credit_nano_usd: Math.round(Number(editPkgForm.credit_usd) * 1_000_000_000),
+        price_minor: Math.round(Number(editPkgForm.price_usd) * 100),
+        currency: editPkgForm.currency,
+        is_active: editPkgForm.is_active,
+      }),
+    })
+    editingPkg.value = null
+    notice.value = isZh.value ? '套餐已更新（历史订单保持原快照不变）' : 'Package updated'
+    await load()
+  } catch (e: any) {
+    errorMsg.value = e.message
+  }
+}
+
+async function archivePackage(pkgId: string) {
+  errorMsg.value = ''
+  notice.value = ''
+  try {
+    await api(`/api/v1/payment/packages/${pkgId}`, { method: 'DELETE' })
+    notice.value = isZh.value ? '套餐已软归档' : 'Package archived'
+    await load()
   } catch (e: any) {
     errorMsg.value = e.message
   }
@@ -153,15 +210,40 @@ async function createPackage() {
 
 async function createRedemptionCode() {
   errorMsg.value = ''
+  generatedCode.value = ''
+  generatedCodes.value = []
   try {
-    const res = await api<{ code: string }>('/api/v1/billing/redemption-codes', {
+    const count = Math.max(1, Math.min(500, Number(codeForm.count) || 1))
+    const payload: any = {
+      count,
+      credit_nano_usd: Math.round(Number(codeForm.credit_usd) * 1_000_000_000),
+      max_uses: Number(codeForm.max_uses) || 1,
+      batch_label: codeForm.batch_label.trim(),
+    }
+    if (codeForm.expires_at) {
+      const dt = new Date(codeForm.expires_at)
+      if (!Number.isNaN(dt.getTime())) payload.expires_at = dt.toISOString()
+    }
+    const res = await api<{ codes: { code: string }[] }>('/api/v1/billing/redemption-codes/bulk', {
       method: 'POST',
-      body: JSON.stringify({
-        credit_nano_usd: Math.round(Number(codeForm.credit_usd) * 1_000_000_000),
-        max_uses: Number(codeForm.max_uses),
-      }),
+      body: JSON.stringify(payload),
     })
-    generatedCode.value = res.code
+    generatedCodes.value = (res.codes || []).map(c => c.code)
+    generatedCode.value = generatedCodes.value.join('\n')
+    await load()
+  } catch (e: any) {
+    errorMsg.value = e.message
+  }
+}
+
+async function toggleCodeActive(c: any) {
+  errorMsg.value = ''
+  try {
+    await api(`/api/v1/billing/redemption-codes/${c.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ is_active: !c.is_active }),
+    })
+    await load()
   } catch (e: any) {
     errorMsg.value = e.message
   }
@@ -306,12 +388,120 @@ async function reconcileRefund(refundId: string) {
       </UCard>
 
       <UCard>
-        <template #header><h2 class="font-semibold">{{ isZh ? '生成兑换码' : 'Generate Redemption Code' }}</h2></template>
+        <template #header><h2 class="font-semibold">{{ isZh ? '批量生成兑换码' : 'Generate Redemption Codes' }}</h2></template>
         <form class="space-y-3" @submit.prevent="createRedemptionCode">
+          <div class="grid grid-cols-2 gap-2">
+            <UInput v-model.number="codeForm.count" type="number" min="1" max="500" :placeholder="isZh ? '数量 N' : 'Count'" class="w-full" />
+            <UInput v-model.number="codeForm.max_uses" type="number" min="1" :placeholder="isZh ? '单码可用次数' : 'Max Uses'" class="w-full" />
+          </div>
           <UInput v-model.number="codeForm.credit_usd" type="number" step="0.01" :placeholder="isZh ? '面额 USD' : 'Credit USD'" class="w-full" />
-          <UInput v-model.number="codeForm.max_uses" type="number" :placeholder="isZh ? '可用次数' : 'Max Uses'" class="w-full" />
-          <UButton type="submit" block>{{ isZh ? '生成兑换码' : 'Generate Code' }}</UButton>
+          <UInput v-model="codeForm.batch_label" :placeholder="isZh ? '批次备注（可选）' : 'Batch label (opt)'" class="w-full" />
+          <UInput v-model="codeForm.expires_at" type="datetime-local" :title="isZh ? '过期时间（可选）' : 'Expires at (opt)'" class="w-full" />
+          <UButton type="submit" block>{{ isZh ? '生成兑换码' : 'Generate Codes' }}</UButton>
         </form>
+      </UCard>
+    </div>
+
+    <!-- Credit Packages Management -->
+    <UCard>
+      <template #header><h2 class="font-semibold">{{ isZh ? '额度套餐管理（支持编辑与软归档）' : 'Credit Packages' }} ({{ packages.length }})</h2></template>
+      <div v-if="editingPkg" class="mb-4 p-4 rounded-xl border border-slate-200 bg-slate-50/70 space-y-3">
+        <div class="flex items-center justify-between">
+          <span class="text-sm font-semibold">{{ isZh ? '编辑套餐' : 'Edit Package' }}</span>
+          <UButton size="xs" variant="ghost" @click="editingPkg = null">{{ isZh ? '取消' : 'Cancel' }}</UButton>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-4 gap-2">
+          <UInput v-model="editPkgForm.name" />
+          <UInput v-model.number="editPkgForm.credit_usd" type="number" step="0.01" />
+          <UInput v-model.number="editPkgForm.price_usd" type="number" step="0.01" />
+          <UButton @click="saveEditPackage">{{ isZh ? '保存修改' : 'Save' }}</UButton>
+        </div>
+      </div>
+      <div class="overflow-x-auto">
+        <table class="text-sm text-left w-full">
+          <thead class="bg-slate-50/80 text-xs text-slate-500 border-b border-slate-200">
+            <tr>
+              <th class="px-4 py-2.5">{{ isZh ? '名称' : 'Name' }}</th>
+              <th class="px-4 py-2.5">{{ isZh ? '到账额度' : 'Credits' }}</th>
+              <th class="px-4 py-2.5">{{ isZh ? '售价' : 'Price' }}</th>
+              <th class="px-4 py-2.5">{{ isZh ? '状态' : 'Status' }}</th>
+              <th class="px-4 py-2.5 text-right">{{ isZh ? '操作' : 'Action' }}</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-100">
+            <tr v-for="pkg in packages" :key="pkg.id">
+              <td class="px-4 py-2.5 font-medium">{{ pkg.name }}</td>
+              <td class="px-4 py-2.5">{{ formatNanoUSD(pkg.credit_nano_usd) }}</td>
+              <td class="px-4 py-2.5">{{ (pkg.price_minor / 100).toFixed(2) }} {{ pkg.currency }}</td>
+              <td class="px-4 py-2.5">
+                <UBadge size="xs" :color="pkg.archived_at ? 'neutral' : pkg.is_active ? 'success' : 'warning'">
+                  {{ pkg.archived_at ? (isZh ? '已归档' : 'Archived') : pkg.is_active ? (isZh ? '上架中' : 'Active') : (isZh ? '停用' : 'Inactive') }}
+                </UBadge>
+              </td>
+              <td class="px-4 py-2.5 text-right space-x-1.5 whitespace-nowrap">
+                <UButton v-if="!pkg.archived_at" size="xs" variant="soft" @click="startEditPackage(pkg)">{{ isZh ? '编辑' : 'Edit' }}</UButton>
+                <UButton v-if="!pkg.archived_at" size="xs" color="error" variant="ghost" @click="archivePackage(pkg.id)">{{ isZh ? '归档' : 'Archive' }}</UButton>
+              </td>
+            </tr>
+            <tr v-if="!packages.length">
+              <td colspan="5" class="px-4 py-6 text-center text-slate-400 text-xs">{{ isZh ? '暂无套餐' : 'No packages.' }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </UCard>
+
+    <!-- Redemption Codes & History -->
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <UCard>
+        <template #header><h2 class="font-semibold">{{ isZh ? '兑换码台账' : 'Redemption Codes' }} ({{ redemptionCodes.length }})</h2></template>
+        <div class="overflow-x-auto">
+          <table class="text-sm text-left w-full">
+            <thead class="bg-slate-50/80 text-xs text-slate-500 border-b border-slate-200">
+              <tr>
+                <th class="px-3 py-2">{{ isZh ? '代码摘要' : 'Code Hint' }}</th>
+                <th class="px-3 py-2">{{ isZh ? '面额' : 'Credit' }}</th>
+                <th class="px-3 py-2">{{ isZh ? '使用 / 上限' : 'Uses' }}</th>
+                <th class="px-3 py-2 text-right">{{ isZh ? '状态' : 'Status' }}</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100">
+              <tr v-for="c in redemptionCodes" :key="c.id">
+                <td class="px-3 py-2 font-mono text-xs">
+                  <div>{{ c.code_hint }}</div>
+                  <div v-if="c.batch_label" class="text-[11px] text-slate-400">{{ c.batch_label }}</div>
+                </td>
+                <td class="px-3 py-2 text-xs">{{ formatNanoUSD(c.credit_nano_usd) }}</td>
+                <td class="px-3 py-2 text-xs">{{ c.used_count }} / {{ c.max_uses }}</td>
+                <td class="px-3 py-2 text-right">
+                  <UButton size="xs" variant="ghost" :color="c.is_active ? 'warning' : 'success'" @click="toggleCodeActive(c)">
+                    {{ c.is_active ? (isZh ? '停用' : 'Disable') : (isZh ? '启用' : 'Enable') }}
+                  </UButton>
+                </td>
+              </tr>
+              <tr v-if="!redemptionCodes.length">
+                <td colspan="4" class="px-3 py-6 text-center text-slate-400 text-xs">{{ isZh ? '暂无兑换码' : 'No codes.' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </UCard>
+
+      <UCard>
+        <template #header><h2 class="font-semibold">{{ isZh ? '最近兑换记录' : 'Recent Redemptions' }}</h2></template>
+        <div class="divide-y divide-slate-100 text-sm">
+          <div v-for="h in redemptionHistory" :key="h.id" class="py-2 flex items-center justify-between gap-2">
+            <div>
+              <span class="font-medium">{{ h.user_email }}</span>
+              <span class="ml-2 font-mono text-xs text-slate-400">{{ h.code_hint }}</span>
+            </div>
+            <div class="text-right">
+              <span class="text-emerald-600 font-medium">+{{ formatNanoUSD(h.credit_nano_usd) }}</span>
+              <div class="text-[11px] text-slate-400">{{ new Date(h.redeemed_at).toLocaleString() }}</div>
+            </div>
+          </div>
+          <p v-if="!redemptionHistory.length" class="text-xs text-slate-400 py-6 text-center">{{ isZh ? '暂无兑换记录' : 'No redemptions yet.' }}</p>
+        </div>
       </UCard>
     </div>
 

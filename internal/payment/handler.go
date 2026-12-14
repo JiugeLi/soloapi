@@ -26,7 +26,7 @@ func (s *Service) RegisterRoutes(r chi.Router, authSvc *auth.Service) {
 		pr.Use(authSvc.RequireAuth)
 
 		pr.Get("/api/v1/payment/methods", s.handleListMethods)
-		pr.Get("/api/v1/payment/packages", s.handleListPackages)
+		pr.Get("/api/v1/payment/packages", s.handleListPackages(authSvc))
 		pr.Get("/api/v1/payment/orders", s.handleListOrders(authSvc))
 		pr.Post("/api/v1/payment/orders", s.handleCreateOrder)
 		pr.Post("/api/v1/payment/checkout", s.handleCheckout)
@@ -36,6 +36,8 @@ func (s *Service) RegisterRoutes(r chi.Router, authSvc *auth.Service) {
 		pr.Post("/api/v1/payment/orders/{orderId}/cancel", s.handleCancelOrder(authSvc))
 
 		pr.Post("/api/v1/payment/packages", s.handleCreatePackage(authSvc))
+		pr.Patch("/api/v1/payment/packages/{packageId}", s.handleUpdatePackage(authSvc))
+		pr.Delete("/api/v1/payment/packages/{packageId}", s.handleArchivePackage(authSvc))
 		pr.Get("/api/v1/payment/accounts", s.handleListAccounts(authSvc))
 		pr.Post("/api/v1/payment/accounts", s.handleCreateAccount(authSvc))
 		pr.Patch("/api/v1/payment/accounts/{accountId}", s.handleUpdateAccount(authSvc))
@@ -85,23 +87,44 @@ func (s *Service) handleListMethods(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"methods": methods})
 }
 
-func (s *Service) handleListPackages(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.PrincipalFromContext(r.Context())
-	appID := p.AppID
-	if q := strings.TrimSpace(r.URL.Query().Get("app_id")); q != "" {
-		parsed, err := uuid.Parse(q)
+func (s *Service) handleListPackages(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		wsID := p.WorkspaceID
+		if qWS := strings.TrimSpace(r.URL.Query().Get("workspace_id")); qWS != "" {
+			resolvedWS, err := auth.ResolveTargetWorkspace(r, p, qWS)
+			if err != nil {
+				httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
+				return
+			}
+			wsID = resolvedWS
+		}
+		includeArchived := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_archived")), "true") || strings.TrimSpace(r.URL.Query().Get("include_archived")) == "1"
+		if includeArchived || wsID != p.WorkspaceID {
+			if _, ok := s.requireBillingAccess(w, r, authSvc, wsID); !ok {
+				return
+			}
+		}
+
+		appID := p.AppID
+		if q := strings.TrimSpace(r.URL.Query().Get("app_id")); q != "" {
+			parsed, err := uuid.Parse(q)
+			if err != nil {
+				httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid app_id")
+				return
+			}
+			appID = parsed
+		} else if includeArchived {
+			appID = uuid.Nil
+		}
+
+		pkgs, err := s.ListPackagesWithFilter(r.Context(), wsID, appID, includeArchived)
 		if err != nil {
-			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid app_id")
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
 			return
 		}
-		appID = parsed
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"packages": pkgs})
 	}
-	pkgs, err := s.ListPackages(r.Context(), p.WorkspaceID, appID)
-	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"packages": pkgs})
 }
 
 func (s *Service) handleCreatePackage(authSvc *auth.Service) http.HandlerFunc {
@@ -152,6 +175,68 @@ func (s *Service) handleCreatePackage(authSvc *auth.Service) http.HandlerFunc {
 			return
 		}
 		httpx.WriteJSON(w, http.StatusCreated, pkg)
+	}
+}
+
+func (s *Service) handleUpdatePackage(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		pkgID, err := uuid.Parse(chi.URLParam(r, "packageId"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid packageId")
+			return
+		}
+		wsID, ok := s.workspaceForTableID(w, r, `SELECT workspace_id FROM credit_packages WHERE id = $1`, pkgID, ErrPackageNotFound.Error())
+		if !ok {
+			return
+		}
+		if _, ok := s.requireBillingAccess(w, r, authSvc, wsID); !ok {
+			return
+		}
+		var body UpdatePackageInput
+		if err := httpx.DecodeJSON(w, r, &body); err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		pkg, err := s.UpdatePackage(r.Context(), wsID, pkgID, body)
+		if err != nil {
+			switch {
+			case errors.Is(err, ErrPackageNotFound):
+				httpx.WriteError(w, http.StatusNotFound, "not_found", err.Error())
+			case errors.Is(err, ErrPackageArchived):
+				httpx.WriteError(w, http.StatusConflict, "package_archived", err.Error())
+			default:
+				httpx.WriteError(w, http.StatusBadRequest, "update_package_failed", err.Error())
+			}
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, pkg)
+	}
+}
+
+func (s *Service) handleArchivePackage(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		pkgID, err := uuid.Parse(chi.URLParam(r, "packageId"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid packageId")
+			return
+		}
+		wsID, ok := s.workspaceForTableID(w, r, `SELECT workspace_id FROM credit_packages WHERE id = $1`, pkgID, ErrPackageNotFound.Error())
+		if !ok {
+			return
+		}
+		if _, ok := s.requireBillingAccess(w, r, authSvc, wsID); !ok {
+			return
+		}
+		pkg, err := s.ArchivePackage(r.Context(), wsID, pkgID)
+		if err != nil {
+			if errors.Is(err, ErrPackageNotFound) {
+				httpx.WriteError(w, http.StatusNotFound, "not_found", err.Error())
+				return
+			}
+			httpx.WriteError(w, http.StatusInternalServerError, "archive_package_failed", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, pkg)
 	}
 }
 

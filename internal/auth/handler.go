@@ -23,6 +23,8 @@ func (s *Service) RegisterRoutes(r chi.Router) {
 
 	r.Post("/api/v1/auth/register", s.handleRegister)
 	r.Post("/api/v1/auth/login", s.handleLogin)
+	r.Post("/api/v1/auth/request-password-reset", s.handleRequestPasswordReset)
+	r.Post("/api/v1/auth/reset-password", s.handleResetPassword)
 
 	r.Group(func(pr chi.Router) {
 		pr.Use(s.RequireAuth)
@@ -30,6 +32,10 @@ func (s *Service) RegisterRoutes(r chi.Router) {
 		pr.Get("/api/v1/auth/me", s.handleMe)
 		pr.Patch("/api/v1/auth/me", s.handleUpdateMe)
 		pr.Post("/api/v1/auth/change-password", s.handleChangePassword)
+		pr.Post("/api/v1/auth/request-email-verification", s.handleRequestEmailVerification)
+		pr.Post("/api/v1/auth/verify-email", s.handleVerifyEmail)
+		pr.Get("/api/v1/auth/sessions", s.handleListSessions)
+		pr.Delete("/api/v1/auth/sessions/{sessionId}", s.handleRevokeSessionByID)
 
 		pr.Get("/api/v1/api-keys", s.handleListAPIKeys)
 		pr.Post("/api/v1/api-keys", s.handleCreateAPIKey)
@@ -170,6 +176,137 @@ func (s *Service) handleLogout(w http.ResponseWriter, r *http.Request) {
 	p, _ := PrincipalFromContext(r.Context())
 	if p.SessionID != uuid.Nil {
 		_ = s.RevokeSession(r.Context(), p.SessionID)
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Service) handleRequestEmailVerification(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFromContext(r.Context())
+	if err := s.RequestEmailVerification(r.Context(), p); err != nil {
+		if errors.Is(err, ErrCodeRateLimited) {
+			httpx.WriteError(w, http.StatusTooManyRequests, "rate_limited", err.Error())
+			return
+		}
+		httpx.WriteError(w, http.StatusInternalServerError, "verification_request_failed", err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Service) handleVerifyEmail(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFromContext(r.Context())
+	var body struct {
+		Code string `json:"code"`
+	}
+	if err := httpx.DecodeJSON(w, r, &body); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if err := s.VerifyEmail(r.Context(), p, body.Code); err != nil {
+		if errors.Is(err, ErrInvalidCode) {
+			httpx.WriteError(w, http.StatusBadRequest, "invalid_code", err.Error())
+			return
+		}
+		httpx.WriteError(w, http.StatusInternalServerError, "verify_email_failed", err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Service) handleRequestPasswordReset(w http.ResponseWriter, r *http.Request) {
+	ws, ok := WorkspaceFromContext(r.Context())
+	if !ok {
+		httpx.WriteError(w, http.StatusServiceUnavailable, "not_initialized", "workspace not resolved")
+		return
+	}
+	var body struct {
+		AppID string `json:"app_id"`
+		Email string `json:"email"`
+	}
+	if err := httpx.DecodeJSON(w, r, &body); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	appID := ws.SoloMuxAppID
+	if body.AppID != "" {
+		parsed, err := uuid.Parse(body.AppID)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid app_id")
+			return
+		}
+		appID = parsed
+	}
+	if err := s.RequestPasswordReset(r.Context(), ws.WorkspaceID, appID, body.Email); err != nil {
+		if errors.Is(err, ErrCodeRateLimited) {
+			httpx.WriteError(w, http.StatusTooManyRequests, "rate_limited", err.Error())
+			return
+		}
+		httpx.WriteError(w, http.StatusBadRequest, "reset_request_failed", err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Service) handleResetPassword(w http.ResponseWriter, r *http.Request) {
+	ws, ok := WorkspaceFromContext(r.Context())
+	if !ok {
+		httpx.WriteError(w, http.StatusServiceUnavailable, "not_initialized", "workspace not resolved")
+		return
+	}
+	var body struct {
+		AppID       string `json:"app_id"`
+		Email       string `json:"email"`
+		Code        string `json:"code"`
+		NewPassword string `json:"new_password"`
+	}
+	if err := httpx.DecodeJSON(w, r, &body); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	appID := ws.SoloMuxAppID
+	if body.AppID != "" {
+		parsed, err := uuid.Parse(body.AppID)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid app_id")
+			return
+		}
+		appID = parsed
+	}
+	if err := s.ResetPassword(r.Context(), ws.WorkspaceID, appID, body.Email, body.Code, body.NewPassword); err != nil {
+		if errors.Is(err, ErrInvalidCode) {
+			httpx.WriteError(w, http.StatusBadRequest, "invalid_code", err.Error())
+			return
+		}
+		httpx.WriteError(w, http.StatusBadRequest, "reset_password_failed", err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Service) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFromContext(r.Context())
+	items, err := s.ListUserSessions(r.Context(), p.UserID, p.SessionID)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"sessions": items})
+}
+
+func (s *Service) handleRevokeSessionByID(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFromContext(r.Context())
+	sessID, err := uuid.Parse(chi.URLParam(r, "sessionId"))
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid sessionId")
+		return
+	}
+	if err := s.RevokeUserSession(r.Context(), p.UserID, sessID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			httpx.WriteError(w, http.StatusNotFound, "not_found", "session not found")
+			return
+		}
+		httpx.WriteError(w, http.StatusInternalServerError, "revoke_session_failed", err.Error())
+		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

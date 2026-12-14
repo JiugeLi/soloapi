@@ -50,6 +50,9 @@ func main() {
 	}
 
 	authSvc := auth.NewService(pool)
+	if cfg.SMTPHost != "" {
+		authSvc.SetMailer(auth.NewSMTPMailer(cfg.SMTPHost, cfg.SMTPPort, cfg.SMTPUser, cfg.SMTPPass, cfg.SMTPFrom))
+	}
 	ledger := billing.NewLedger(pool)
 	recoveryDone := make(chan struct{})
 	go func() {

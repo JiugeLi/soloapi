@@ -51,19 +51,20 @@ type WorkspaceContext struct {
 
 // Principal represents the authenticated unified user from session or API key.
 type Principal struct {
-	UserID            uuid.UUID `json:"user_id"`
-	WorkspaceID       uuid.UUID `json:"workspace_id"`
-	AppID             uuid.UUID `json:"app_id"`
-	Email             string    `json:"email"`
-	DisplayName       string    `json:"display_name"`
-	SystemRole        string    `json:"system_role"`
-	SystemPermissions []string  `json:"system_permissions"`
-	SessionID         uuid.UUID `json:"session_id,omitempty"`
-	APIKeyID          uuid.UUID `json:"api_key_id,omitempty"`
-	Scopes            []string  `json:"scopes,omitempty"`
-	AllowedModels     []string  `json:"allowed_models,omitempty"`
-	DailyLimitNanoUSD *int64    `json:"daily_limit_nano_usd,omitempty"`
-	RPMLimit          *int      `json:"rpm_limit,omitempty"`
+	UserID            uuid.UUID  `json:"user_id"`
+	WorkspaceID       uuid.UUID  `json:"workspace_id"`
+	AppID             uuid.UUID  `json:"app_id"`
+	Email             string     `json:"email"`
+	DisplayName       string     `json:"display_name"`
+	EmailVerifiedAt   *time.Time `json:"email_verified_at,omitempty"`
+	SystemRole        string     `json:"system_role"`
+	SystemPermissions []string   `json:"system_permissions"`
+	SessionID         uuid.UUID  `json:"session_id,omitempty"`
+	APIKeyID          uuid.UUID  `json:"api_key_id,omitempty"`
+	Scopes            []string   `json:"scopes,omitempty"`
+	AllowedModels     []string   `json:"allowed_models,omitempty"`
+	DailyLimitNanoUSD *int64     `json:"daily_limit_nano_usd,omitempty"`
+	RPMLimit          *int       `json:"rpm_limit,omitempty"`
 }
 
 // AllowsModel reports whether the API key permits invoking slug (empty allowed_models means unrestricted).
@@ -122,12 +123,20 @@ func PrincipalFromContext(ctx context.Context) (Principal, bool) {
 
 // Service handles bootstrap, host resolution, authentication, sessions, RBAC, and API keys.
 type Service struct {
-	pool *pgxpool.Pool
+	pool   *pgxpool.Pool
+	mailer Mailer
 }
 
 // NewService constructs an auth Service.
 func NewService(pool *pgxpool.Pool) *Service {
-	return &Service{pool: pool}
+	return &Service{pool: pool, mailer: NoopMailer{}}
+}
+
+// SetMailer configures the transactional mailer used for verification and password recovery codes.
+func (s *Service) SetMailer(m Mailer) {
+	if m != nil {
+		s.mailer = m
+	}
 }
 
 // IsInitialized returns true if at least one user exists in the database.
@@ -376,11 +385,11 @@ func (s *Service) Login(ctx context.Context, workspaceID, appID uuid.UUID, email
 		status string
 	)
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, workspace_id, app_id, email, password_hash, display_name, status, system_role, system_permissions
+		SELECT id, workspace_id, app_id, email, password_hash, display_name, email_verified_at, status, system_role, system_permissions
 		FROM users
 		WHERE workspace_id = $1 AND app_id = $2 AND email = $3
 	`, workspaceID, appID, email).Scan(
-		&p.UserID, &p.WorkspaceID, &p.AppID, &p.Email, &pwHash, &p.DisplayName,
+		&p.UserID, &p.WorkspaceID, &p.AppID, &p.Email, &pwHash, &p.DisplayName, &p.EmailVerifiedAt,
 		&status, &p.SystemRole, &p.SystemPermissions,
 	)
 	if err != nil {
@@ -418,7 +427,7 @@ func (s *Service) AuthenticateSession(ctx context.Context, rawToken string) (Pri
 		status string
 	)
 	err := s.pool.QueryRow(ctx, `
-		SELECT u.id, u.workspace_id, u.app_id, u.email, u.display_name, u.status,
+		SELECT u.id, u.workspace_id, u.app_id, u.email, u.display_name, u.email_verified_at, u.status,
 			u.system_role, u.system_permissions, s.id
 		FROM auth_sessions s
 		JOIN users u ON u.id = s.user_id
@@ -426,7 +435,7 @@ func (s *Service) AuthenticateSession(ctx context.Context, rawToken string) (Pri
 		  AND s.revoked_at IS NULL
 		  AND s.expires_at > NOW()
 	`, crypto.HashToken(rawToken)).Scan(
-		&p.UserID, &p.WorkspaceID, &p.AppID, &p.Email, &p.DisplayName, &status,
+		&p.UserID, &p.WorkspaceID, &p.AppID, &p.Email, &p.DisplayName, &p.EmailVerifiedAt, &status,
 		&p.SystemRole, &p.SystemPermissions, &p.SessionID,
 	)
 	if err != nil {

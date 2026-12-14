@@ -54,6 +54,7 @@ func (h *Handler) RegisterRoutes(r chi.Router, authSvc *auth.Service) {
 		// Unified Users & Granular RBAC
 		pr.Get("/api/v1/users", h.handleListUsers(authSvc))
 		pr.With(auth.RequireOwner).Patch("/api/v1/users/{userId}/permissions", h.handleUpdateUserPermissions)
+		pr.Patch("/api/v1/users/{userId}/status", h.handleUpdateUserStatus(authSvc))
 
 		// Operations Analytics Overview (sliceable by workspace_id & app_id)
 		pr.Get("/api/v1/analytics/overview", h.handleAnalyticsOverview(authSvc))
@@ -229,7 +230,7 @@ func (h *Handler) handleUpdateWorkspace(authSvc *auth.Service) http.HandlerFunc 
 			SET
 				name = COALESCE($2, name),
 				custom_domain = COALESCE(NULLIF(LOWER(TRIM($3)), ''), custom_domain),
-				solomux_config = COALESCE($4, solomux_config),
+				solomux_config = CASE WHEN $4::jsonb IS NULL THEN solomux_config ELSE COALESCE(solomux_config, '{}'::jsonb) || $4::jsonb END,
 				updated_at = NOW()
 			WHERE id = $1
 		`, wsID, body.Name, body.CustomDomain, cfgBytes)
@@ -372,17 +373,18 @@ func (h *Handler) handleCreateApp(authSvc *auth.Service) http.HandlerFunc {
 }
 
 type userSummary struct {
-	ID                uuid.UUID `json:"id"`
-	WorkspaceID       uuid.UUID `json:"workspace_id"`
-	AppID             uuid.UUID `json:"app_id"`
-	AppName           string    `json:"app_name"`
-	Email             string    `json:"email"`
-	DisplayName       string    `json:"display_name"`
-	Status            string    `json:"status"`
-	SystemRole        string    `json:"system_role"`
-	SystemPermissions []string  `json:"system_permissions"`
-	BalanceNanoUSD    int64     `json:"balance_nano_usd"`
-	CreatedAt         time.Time `json:"created_at"`
+	ID                uuid.UUID  `json:"id"`
+	WorkspaceID       uuid.UUID  `json:"workspace_id"`
+	AppID             uuid.UUID  `json:"app_id"`
+	AppName           string     `json:"app_name"`
+	Email             string     `json:"email"`
+	DisplayName       string     `json:"display_name"`
+	EmailVerifiedAt   *time.Time `json:"email_verified_at,omitempty"`
+	Status            string     `json:"status"`
+	SystemRole        string     `json:"system_role"`
+	SystemPermissions []string   `json:"system_permissions"`
+	BalanceNanoUSD    int64      `json:"balance_nano_usd"`
+	CreatedAt         time.Time  `json:"created_at"`
 }
 
 func (h *Handler) handleListUsers(authSvc *auth.Service) http.HandlerFunc {
@@ -434,7 +436,7 @@ func (h *Handler) handleListUsers(authSvc *auth.Service) http.HandlerFunc {
 		}
 
 		rows, err := h.pool.Query(r.Context(), `
-			SELECT u.id, u.workspace_id, u.app_id, a.name, u.email, u.display_name, u.status,
+			SELECT u.id, u.workspace_id, u.app_id, a.name, u.email, u.display_name, u.email_verified_at, u.status,
 				u.system_role, u.system_permissions, COALESCE(w.balance_nano_usd, 0), u.created_at
 			FROM users u
 			JOIN apps a ON a.id = u.app_id
@@ -453,7 +455,7 @@ func (h *Handler) handleListUsers(authSvc *auth.Service) http.HandlerFunc {
 		users := []userSummary{}
 		for rows.Next() {
 			var u userSummary
-			if err := rows.Scan(&u.ID, &u.WorkspaceID, &u.AppID, &u.AppName, &u.Email, &u.DisplayName, &u.Status, &u.SystemRole, &u.SystemPermissions, &u.BalanceNanoUSD, &u.CreatedAt); err != nil {
+			if err := rows.Scan(&u.ID, &u.WorkspaceID, &u.AppID, &u.AppName, &u.Email, &u.DisplayName, &u.EmailVerifiedAt, &u.Status, &u.SystemRole, &u.SystemPermissions, &u.BalanceNanoUSD, &u.CreatedAt); err != nil {
 				httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
 				return
 			}
@@ -509,6 +511,66 @@ func (h *Handler) handleUpdateUserPermissions(w http.ResponseWriter, r *http.Req
 		"system_role":        body.SystemRole,
 		"system_permissions": body.SystemPermissions,
 	})
+}
+
+func (h *Handler) handleUpdateUserStatus(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		actor, _ := auth.PrincipalFromContext(r.Context())
+		targetID, err := uuid.Parse(chi.URLParam(r, "userId"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid userId")
+			return
+		}
+		var body struct {
+			Status string `json:"status"`
+		}
+		if err := httpx.DecodeJSON(w, r, &body); err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		nextStatus := strings.ToLower(strings.TrimSpace(body.Status))
+		if nextStatus != "active" && nextStatus != "disabled" {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "status must be 'active' or 'disabled'")
+			return
+		}
+
+		var (
+			targetWS   uuid.UUID
+			systemRole string
+		)
+		err = h.pool.QueryRow(r.Context(), `SELECT workspace_id, system_role FROM users WHERE id = $1`, targetID).Scan(&targetWS, &systemRole)
+		if err != nil {
+			if err == pgx.ErrNoRows {
+				httpx.WriteError(w, http.StatusNotFound, "not_found", "user not found")
+				return
+			}
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		if _, ok := h.requireWorkspaceAccess(w, r, authSvc, targetWS, "users:manage"); !ok {
+			return
+		}
+		if nextStatus == "disabled" && (systemRole == "owner" || actor.UserID == targetID) {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "cannot disable workspace owner or yourself")
+			return
+		}
+
+		if err := db.WithTx(r.Context(), h.pool, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(r.Context(), `UPDATE users SET status = $2, updated_at = NOW() WHERE id = $1`, targetID, nextStatus); err != nil {
+				return err
+			}
+			if nextStatus == "disabled" {
+				if _, err := tx.Exec(r.Context(), `UPDATE auth_sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL`, targetID); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "update_status_failed", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"user_id": targetID, "status": nextStatus})
+	}
 }
 
 func (h *Handler) handleAnalyticsOverview(authSvc *auth.Service) http.HandlerFunc {
