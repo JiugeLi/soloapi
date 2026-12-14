@@ -1,9 +1,33 @@
-# SoloAPI Engineering Rules
+# SoloAPI · Guide for coding agents and contributors
+
+This file applies to the whole repository, regardless of the coding tool. Start with the [product goal and setup](README.md). No previous conversation, private repo or hosted account is required to understand the work.
+
+**Optimize for the second launch.** A developer who has integrated one Agent should be able to sell access to a different App on the same installation without changing Core, copying billing code or weakening tenant isolation. The first launch must be easy enough to repeat.
+
+## Start a session
+
+1. Identify the requested outcome. For a scoped task, solve that task and use the goals below as design constraints. For an open-ended iteration, follow the priority order below. Never assume permission to publish from a local checkout.
+2. Check `git status --short --branch`, `git log -5 --oneline`, applicable local instructions and relevant tests. Inspect existing PRs and CI when available. Preserve uncommitted work. On an offline checkout, continue using local evidence and state what could not be checked.
+3. Trace one real user action through the current implementation. Identify the App-owned behavior, public contract and persisted effect. Define how to reproduce the problem and what should change before editing.
+4. Ship the smallest independently testable improvement in scope. When public instructions and behavior disagree, reproduce the difference and correct the relevant code or documentation. Treat roadmap examples as targets until verified.
+
+## Where to look
+
+| User question | Start here | Evidence to seek |
+| --- | --- | --- |
+| Can I install and connect? | `cmd/server`, `internal/config`, `deploy`, `cmd/cli` | Fresh setup, health, doctor output, useful errors |
+| Who can use this App? | `internal/auth`, `migrations`, `web` | Allowed and denied operations across tenants |
+| Which provider ran and why? | `internal/gateway`, `internal/capability` | Route selection, retries, budgets, final usage |
+| What did the customer pay? | `internal/payment`, `internal/billing`, `internal/analytics` | Order, hold, debit, reconciliation and recovery |
+| Can I operate a second product? | `cmd/cli`, `web`, `internal/deploy` | Repeatable configuration, isolated access and rollback |
+
+**Decision example.** A document generator needs to reject an empty file. Validate it in the App. If a retry debits a task twice, reproduce and fix that in Core. If the developer cannot understand the debit, improve the public diagnostics. Do not teach Core what a valid presentation looks like.
 
 ## Architecture Invariants
 
 - **One Core / One DB / One Gateway / One Ledger**: Keep all core backend logic inside this single Go modular monolith backed by PostgreSQL.
 - **Keep Packages Flat & Simple**: Each `internal/<domain>` package has HTTP handlers and domain methods directly over `pgxpool`/`pgx.Tx`. Do not add superfluous Repository/Service/DAO/Adapter wrapper layers.
+- **Optional coordination**: Redis may accelerate shared limits, cache invalidation and cooldowns. Keep single-instance operation working without it. Preserve PostgreSQL authority for authentication, balances and settlement. Test degraded behavior when changing coordination.
 - **No Cloud Lock-in**: SoloAPI Core must run natively on Linux/Docker + PostgreSQL with zero cloud-provider runtime dependencies. Cloudflare Workers deployment (`internal/deploy`) is strictly an optional outbound target for publishing user Apps.
 - **Capabilities & Boundaries**:
   - Core supports `model`, `tool`, `mcp`, `agent`.
@@ -18,7 +42,7 @@
   - First bootstrapped user is `system_role = 'owner'`; delegated admins have `system_role = 'admin'` with explicit `system_permissions TEXT[]`.
   - Default Workspace (`is_default = true`) maps to the main domain; custom Workspaces resolve by `custom_domain` (or dev header).
 
-## Product direction for Codex
+## Product direction
 
 **Help an independent developer turn a working Agent into a self-hosted, independently branded paid product, then launch a second product without rebuilding the business infrastructure.**
 
@@ -65,3 +89,17 @@ Within a priority, prefer the issue affecting more users or blocking more journe
 - Run targeted tests and, for backend changes, `go test -race -p 1 ./...` when available. Check that database-backed tests actually ran. Use the scripts declared in `web/package.json` for affected UI and verify the user journey. Report skipped checks, environmental blockers and remaining uncertainty explicitly.
 - Work in this repository only. Use an isolated branch and a reviewable PR for unattended changes. Reuse a related pending PR if appropriate. Never overwrite human edits, auto-merge, deploy to production, incur real charges or expose credentials. Avoid duplicate work if a previous run is active.
 - Leave a concise handoff in the PR or run report with the baseline, change, before/after evidence, test commands, limitations, rollback and next highest-value gap. On the next run check whether it still applies. If blocked, advance an independent test or fix. If no justified change remains, report that without generating churn.
+
+
+## Verification and handoff
+
+Use the [verification commands](README.md#full-verification-suite) for the affected paths. The browser suite **truncates tables**. Only use a disposable test database distinct from development and production. A skipped database test cannot establish ledger correctness. A UI screenshot cannot establish isolation. Include a negative case for behavior changes. For documentation-only edits, check links, commands, paths and claims against the current source.
+
+Leave the following evidence in the PR or local report so another agent can continue without chat history. Keep durable behavior in tests and public docs. Never commit secrets, real customer records or a per-run diary.
+
+- **Outcome** — user action and previous failure or friction.
+- **Change** — affected contract, files, compatibility and rollback.
+- **Proof** — exact commands, observed before/after result, environment, failures and skips.
+- **Next** — first remaining unverified step, its reproduction and expected result.
+
+If a different tool reads only README, point it here. Keep these rules tool-neutral and maintain one canonical set of project instructions.
