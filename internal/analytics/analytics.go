@@ -2,6 +2,7 @@ package analytics
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -37,10 +38,11 @@ type RequestLog struct {
 	OutputTokens          int        `json:"output_tokens"`
 	ChargeNanoUSD         int64      `json:"charge_nano_usd"`
 	UndercollectedNanoUSD int64      `json:"undercollected_nano_usd"`
-	CostNanoUSD           int64      `json:"cost_nano_usd"`
-	ProfitNanoUSD         int64      `json:"profit_nano_usd"`
-	ErrorMessage   string     `json:"error_message"`
-	CreatedAt      time.Time  `json:"created_at"`
+	CostNanoUSD           int64           `json:"cost_nano_usd"`
+	ProfitNanoUSD         int64           `json:"profit_nano_usd"`
+	UsageAnomaly          json.RawMessage `json:"usage_anomaly,omitempty"`
+	ErrorMessage          string          `json:"error_message"`
+	CreatedAt             time.Time       `json:"created_at"`
 }
 
 // Writer asynchronously batches request_logs writes via pgx.CopyFrom so hot paths never block on log I/O.
@@ -126,11 +128,15 @@ func (w *Writer) loop() {
 func (w *Writer) flushBatch(ctx context.Context, batch []RequestLog) {
 	rows := make([][]any, 0, len(batch))
 	for _, r := range batch {
+		var anomalyArg any
+		if len(r.UsageAnomaly) > 0 {
+			anomalyArg = []byte(r.UsageAnomaly)
+		}
 		rows = append(rows, []any{
 			r.ID, r.RequestID, r.WorkspaceID, r.AppID, r.UserID, r.APIKeyID,
 			r.TaskID, r.CapabilityKind, r.CapabilitySlug, r.ProviderSlug,
 			r.StatusCode, r.LatencyMS, r.TTFBMS, r.InputTokens, r.OutputTokens,
-			r.ChargeNanoUSD, r.UndercollectedNanoUSD, r.CostNanoUSD, r.ProfitNanoUSD, r.ErrorMessage, r.CreatedAt,
+			r.ChargeNanoUSD, r.UndercollectedNanoUSD, r.CostNanoUSD, r.ProfitNanoUSD, anomalyArg, r.ErrorMessage, r.CreatedAt,
 		})
 	}
 	_, err := w.pool.CopyFrom(
@@ -140,7 +146,7 @@ func (w *Writer) flushBatch(ctx context.Context, batch []RequestLog) {
 			"id", "request_id", "workspace_id", "app_id", "user_id", "api_key_id",
 			"task_id", "capability_kind", "capability_slug", "provider_slug",
 			"status_code", "latency_ms", "ttfb_ms", "input_tokens", "output_tokens",
-			"charge_nano_usd", "undercollected_nano_usd", "cost_nano_usd", "profit_nano_usd", "error_message", "created_at",
+			"charge_nano_usd", "undercollected_nano_usd", "cost_nano_usd", "profit_nano_usd", "usage_anomaly", "error_message", "created_at",
 		},
 		pgx.CopyFromRows(rows),
 	)
@@ -208,7 +214,7 @@ func (w *Writer) handleListRequestLogs(authSvc *auth.Service) http.HandlerFunc {
 			SELECT id, request_id, workspace_id, app_id, user_id, api_key_id,
 				task_id, capability_kind, capability_slug, provider_slug,
 				status_code, latency_ms, ttfb_ms, input_tokens, output_tokens,
-				charge_nano_usd, undercollected_nano_usd, cost_nano_usd, profit_nano_usd, error_message, created_at
+				charge_nano_usd, undercollected_nano_usd, cost_nano_usd, profit_nano_usd, usage_anomaly, error_message, created_at
 			FROM request_logs
 			WHERE workspace_id = $1
 			  AND ($2::uuid IS NULL OR app_id = $2)
@@ -229,7 +235,7 @@ func (w *Writer) handleListRequestLogs(authSvc *auth.Service) http.HandlerFunc {
 				&l.ID, &l.RequestID, &l.WorkspaceID, &l.AppID, &l.UserID, &l.APIKeyID,
 				&l.TaskID, &l.CapabilityKind, &l.CapabilitySlug, &l.ProviderSlug,
 				&l.StatusCode, &l.LatencyMS, &l.TTFBMS, &l.InputTokens, &l.OutputTokens,
-				&l.ChargeNanoUSD, &l.UndercollectedNanoUSD, &l.CostNanoUSD, &l.ProfitNanoUSD, &l.ErrorMessage, &l.CreatedAt,
+				&l.ChargeNanoUSD, &l.UndercollectedNanoUSD, &l.CostNanoUSD, &l.ProfitNanoUSD, &l.UsageAnomaly, &l.ErrorMessage, &l.CreatedAt,
 			); err != nil {
 				httpx.WriteError(rw, http.StatusInternalServerError, "internal_error", err.Error())
 				return

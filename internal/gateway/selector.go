@@ -193,6 +193,19 @@ func OrderCandidates(
 	metrics *RouteMetricsTracker,
 	negCache *ProtocolNegativeCache,
 ) []ResolvedCandidate {
+	return OrderCandidatesWithAffinity(candidates, strategy, clientProto, metrics, negCache, "")
+}
+
+// OrderCandidatesWithAffinity resolves effective protocols and orders candidate routes by strategy,
+// using affinityKey to stabilize weighted round-robin selection across conversation turns for prompt cache affinity.
+func OrderCandidatesWithAffinity(
+	candidates []capability.RouteCandidate,
+	strategy string,
+	clientProto protocol.Protocol,
+	metrics *RouteMetricsTracker,
+	negCache *ProtocolNegativeCache,
+	affinityKey string,
+) []ResolvedCandidate {
 	var healthy, cooling []ResolvedCandidate
 	for _, c := range candidates {
 		unsupportedResp := negCache != nil && negCache.IsUnsupported(c.ProviderID, c.UpstreamModel, protocol.ProtocolOpenAIResponses)
@@ -208,8 +221,8 @@ func OrderCandidates(
 		}
 	}
 
-	sortGroup(healthy, strategy, clientProto, metrics)
-	sortGroup(cooling, strategy, clientProto, metrics)
+	sortGroup(healthy, strategy, clientProto, metrics, affinityKey)
+	sortGroup(cooling, strategy, clientProto, metrics, affinityKey)
 	return append(healthy, cooling...)
 }
 
@@ -221,7 +234,7 @@ func effectiveProcurementScore(c ResolvedCandidate) int64 {
 	return c.ProcurementInputNanoUSD + 3*c.ProcurementOutputNanoUSD
 }
 
-func sortGroup(group []ResolvedCandidate, strategy string, clientProto protocol.Protocol, metrics *RouteMetricsTracker) {
+func sortGroup(group []ResolvedCandidate, strategy string, clientProto protocol.Protocol, metrics *RouteMetricsTracker, affinityKey string) {
 	if len(group) <= 1 {
 		return
 	}
@@ -263,8 +276,8 @@ func sortGroup(group []ResolvedCandidate, strategy string, clientProto protocol.
 				bridged = append(bridged, c)
 			}
 		}
-		weightedShuffleInPlace(exact)
-		weightedShuffleInPlace(bridged)
+		weightedShuffleInPlace(exact, affinityKey)
+		weightedShuffleInPlace(bridged, affinityKey)
 		copy(group, append(exact, bridged...))
 	default: // "priority"
 		sort.SliceStable(group, func(i, j int) bool {
@@ -281,8 +294,9 @@ func sortGroup(group []ResolvedCandidate, strategy string, clientProto protocol.
 	}
 }
 
-// Efraimidis-Spirakis weighted random shuffle without replacement.
-func weightedShuffleInPlace(items []ResolvedCandidate) {
+// Efraimidis-Spirakis weighted shuffle without replacement. When affinityKey is non-empty,
+// draws deterministic U in (0, 1) via SeededUnit(affinityKey + ":" + RouteID) so turns of the same conversation hit the same route.
+func weightedShuffleInPlace(items []ResolvedCandidate, affinityKey string) {
 	if len(items) <= 1 {
 		return
 	}
@@ -297,7 +311,12 @@ func weightedShuffleInPlace(items []ResolvedCandidate) {
 			arr[i] = scored{item: it, key: -1}
 			continue
 		}
-		u := rand.Float64()
+		var u float64
+		if affinityKey != "" {
+			u = SeededUnit(affinityKey + ":" + it.RouteID.String())
+		} else {
+			u = rand.Float64()
+		}
 		if u <= 1e-12 {
 			u = 1e-12
 		}

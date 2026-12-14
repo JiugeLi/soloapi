@@ -150,6 +150,7 @@ func (h *Handler) handleRouterSimulate(authSvc *auth.Service) http.HandlerFunc {
 		var body struct {
 			WorkspaceID string `json:"workspace_id"`
 			AppID       string `json:"app_id"`
+			Model       string `json:"model"`
 			Messages    []any  `json:"messages"`
 			HasTools    bool   `json:"has_tools"`
 		}
@@ -182,21 +183,55 @@ func (h *Handler) handleRouterSimulate(authSvc *auth.Service) http.HandlerFunc {
 		} else if wsID != p.WorkspaceID {
 			_ = h.pool.QueryRow(r.Context(), `SELECT id FROM apps WHERE workspace_id = $1 AND is_default = true`, wsID).Scan(&appID)
 		}
-		tier, reason := ClassifyComplexity(body.Messages, body.HasTools)
+
+		requested := strings.TrimSpace(body.Model)
+		if requested == "" {
+			requested = "solo-auto"
+		}
+		isAuto, profileSlug, valid := ParseSoloAutoModel(requested)
+		if !isAuto || !valid {
+			httpx.WriteError(w, http.StatusBadRequest, "invalid_routing_profile", "model must be solo-auto or solo-auto-<slug>")
+			return
+		}
+
 		models, err := h.store.ListSoloAutoModels(r.Context(), wsID, appID)
 		if err != nil {
 			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
 			return
 		}
-		selected, ok := SelectSoloAutoModel(models, tier)
-		var selectedModel any
-		if ok {
-			selectedModel = selected
+		var profile *RoutingProfile
+		if profileSlug != "" {
+			wsSettings, _ := h.loadWorkspaceGatewaySettings(r.Context(), wsID)
+			prof, ok := wsSettings.RoutingProfiles[profileSlug]
+			if !ok {
+				httpx.WriteError(w, http.StatusBadRequest, "invalid_routing_profile", "unknown routing profile: "+profileSlug)
+				return
+			}
+			profile = &prof
+		}
+
+		decision, err := ResolveSoloAutoDecision(models, body.Messages, body.HasTools, profileSlug, profile)
+		if err != nil {
+			if errors.Is(err, ErrInvalidRoutingProfile) {
+				httpx.WriteError(w, http.StatusBadRequest, "invalid_routing_profile", err.Error())
+				return
+			}
+			httpx.WriteJSON(w, http.StatusOK, map[string]any{
+				"tier":                    0,
+				"reason":                  err.Error(),
+				"selected_model":          nil,
+				"available_tiered_models": models,
+			})
+			return
 		}
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{
-			"tier":                    tier,
-			"reason":                  reason,
-			"selected_model":          selectedModel,
+			"base_tier":               decision.BaseTier,
+			"tier":                    decision.Tier,
+			"escalated":               decision.Escalated,
+			"stuck_loop":              decision.StuckLoop,
+			"profile":                 decision.Profile,
+			"reason":                  decision.Reason,
+			"selected_model":          decision.Model,
 			"available_tiered_models": models,
 		})
 	}
@@ -254,19 +289,23 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	}
 
 	resolvedSlug := requestedModel
-	var autoReason string
-	if requestedModel == "solo-auto" {
+	var autoReason, strategyOverride string
+	if isAuto, profileSlug, valid := ParseSoloAutoModel(requestedModel); isAuto {
+		if !valid {
+			httpx.WriteError(w, http.StatusBadRequest, "invalid_routing_profile", "invalid solo-auto routing profile")
+			return
+		}
 		msgs, _ := payload["messages"].([]any)
 		tools, _ := payload["tools"].([]any)
 		var resolved bool
-		resolvedSlug, autoReason, resolved = h.resolveSoloAuto(w, r.Context(), p, msgs, len(tools) > 0)
+		resolvedSlug, autoReason, strategyOverride, resolved = h.resolveSoloAutoProfile(w, r.Context(), p, msgs, len(tools) > 0, profileSlug, false)
 		if !resolved {
 			return
 		}
 	}
 
 	isStream, _ := payload["stream"].(bool)
-	h.dispatchModel(w, r, p, "model", resolvedSlug, payload, isStream, protocol.ProtocolOpenAIChat, autoReason)
+	h.dispatchModel(w, r, p, "model", resolvedSlug, payload, isStream, protocol.ProtocolOpenAIChat, autoReason, strategyOverride)
 }
 
 func (h *Handler) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) {
@@ -277,8 +316,12 @@ func (h *Handler) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) 
 	}
 
 	resolvedSlug := requestedModel
-	var autoReason string
-	if requestedModel == "solo-auto" {
+	var autoReason, strategyOverride string
+	if isAuto, profileSlug, valid := ParseSoloAutoModel(requestedModel); isAuto {
+		if !valid {
+			httpx.WriteError(w, http.StatusBadRequest, "invalid_routing_profile", "invalid solo-auto routing profile")
+			return
+		}
 		var msgs []any
 		switch inp := payload["input"].(type) {
 		case string:
@@ -288,14 +331,14 @@ func (h *Handler) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) 
 		}
 		tools, _ := payload["tools"].([]any)
 		var resolved bool
-		resolvedSlug, autoReason, resolved = h.resolveSoloAuto(w, r.Context(), p, msgs, len(tools) > 0)
+		resolvedSlug, autoReason, strategyOverride, resolved = h.resolveSoloAutoProfile(w, r.Context(), p, msgs, len(tools) > 0, profileSlug, false)
 		if !resolved {
 			return
 		}
 	}
 
 	isStream, _ := payload["stream"].(bool)
-	h.dispatchModel(w, r, p, "model", resolvedSlug, payload, isStream, protocol.ProtocolOpenAIResponses, autoReason)
+	h.dispatchModel(w, r, p, "model", resolvedSlug, payload, isStream, protocol.ProtocolOpenAIResponses, autoReason, strategyOverride)
 }
 
 func (h *Handler) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
@@ -306,19 +349,23 @@ func (h *Handler) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 	}
 
 	resolvedSlug := requestedModel
-	var autoReason string
-	if requestedModel == "solo-auto" {
+	var autoReason, strategyOverride string
+	if isAuto, profileSlug, valid := ParseSoloAutoModel(requestedModel); isAuto {
+		if !valid {
+			writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", "invalid solo-auto routing profile")
+			return
+		}
 		msgs, _ := payload["messages"].([]any)
 		tools, _ := payload["tools"].([]any)
 		var resolved bool
-		resolvedSlug, autoReason, resolved = h.resolveSoloAuto(w, r.Context(), p, msgs, len(tools) > 0)
+		resolvedSlug, autoReason, strategyOverride, resolved = h.resolveSoloAutoProfile(w, r.Context(), p, msgs, len(tools) > 0, profileSlug, true)
 		if !resolved {
 			return
 		}
 	}
 
 	isStream, _ := payload["stream"].(bool)
-	h.dispatchModel(w, r, p, "model", resolvedSlug, payload, isStream, protocol.ProtocolAnthropicMessages, autoReason)
+	h.dispatchModel(w, r, p, "model", resolvedSlug, payload, isStream, protocol.ProtocolAnthropicMessages, autoReason, strategyOverride)
 }
 
 func (h *Handler) readModelJSONPayload(w http.ResponseWriter, r *http.Request) (map[string]any, string, bool) {
@@ -340,19 +387,49 @@ func (h *Handler) readModelJSONPayload(w http.ResponseWriter, r *http.Request) (
 	return payload, requestedModel, true
 }
 
-func (h *Handler) resolveSoloAuto(w http.ResponseWriter, ctx context.Context, p auth.Principal, msgs []any, hasTools bool) (string, string, bool) {
+func (h *Handler) resolveSoloAutoProfile(w http.ResponseWriter, ctx context.Context, p auth.Principal, msgs []any, hasTools bool, profileSlug string, anthropicErr bool) (slug, reason, strategyOverride string, ok bool) {
 	models, err := h.store.ListSoloAutoModels(ctx, p.WorkspaceID, p.AppID)
 	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
-		return "", "", false
+		if anthropicErr {
+			writeAnthropicError(w, http.StatusInternalServerError, "api_error", err.Error())
+		} else {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		}
+		return "", "", "", false
 	}
-	tier, reason := ClassifyComplexity(msgs, hasTools)
-	chosen, ok := SelectSoloAutoModel(models, tier)
-	if !ok {
-		httpx.WriteError(w, http.StatusServiceUnavailable, "no_models", "no solo-auto tiered models available")
-		return "", "", false
+	var profile *RoutingProfile
+	if profileSlug != "" {
+		wsSettings, _ := h.loadWorkspaceGatewaySettings(ctx, p.WorkspaceID)
+		prof, exists := wsSettings.RoutingProfiles[profileSlug]
+		if !exists {
+			if anthropicErr {
+				writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", "unknown solo-auto routing profile: "+profileSlug)
+			} else {
+				httpx.WriteError(w, http.StatusBadRequest, "invalid_routing_profile", "unknown solo-auto routing profile: "+profileSlug)
+			}
+			return "", "", "", false
+		}
+		profile = &prof
+		strategyOverride = prof.StrategyOverride
 	}
-	return chosen.Slug, reason, true
+	decision, err := ResolveSoloAutoDecision(models, msgs, hasTools, profileSlug, profile)
+	if err != nil {
+		if errors.Is(err, ErrInvalidRoutingProfile) {
+			if anthropicErr {
+				writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+			} else {
+				httpx.WriteError(w, http.StatusBadRequest, "invalid_routing_profile", err.Error())
+			}
+		} else {
+			if anthropicErr {
+				writeAnthropicError(w, http.StatusServiceUnavailable, "overloaded_error", err.Error())
+			} else {
+				httpx.WriteError(w, http.StatusServiceUnavailable, "no_models", err.Error())
+			}
+		}
+		return "", "", "", false
+	}
+	return decision.Model.Slug, decision.Reason, strategyOverride, true
 }
 
 func (h *Handler) handleInvokeKind(kind string) http.HandlerFunc {
@@ -379,7 +456,7 @@ func (h *Handler) handleInvokeKind(kind string) http.HandlerFunc {
 				return
 			}
 			isStream, _ := payload["stream"].(bool)
-			h.dispatchModel(w, r, p, "model", slug, payload, isStream, protocol.ProtocolOpenAIChat, "")
+			h.dispatchModel(w, r, p, "model", slug, payload, isStream, protocol.ProtocolOpenAIChat, "", "")
 			return
 		}
 
@@ -453,6 +530,17 @@ func (h *Handler) handleCompleteTask(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, hold)
 }
 
+func compactionShapeForProtocol(proto protocol.Protocol) CompactionShape {
+	switch proto {
+	case protocol.ProtocolAnthropicMessages:
+		return ShapeAnthropic
+	case protocol.ProtocolOpenAIResponses:
+		return ShapeResponses
+	default:
+		return ShapeChat
+	}
+}
+
 func (h *Handler) dispatchModel(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -462,14 +550,43 @@ func (h *Handler) dispatchModel(
 	isStream bool,
 	clientProto protocol.Protocol,
 	autoReason string,
+	strategyOverride string,
 ) {
 	start := time.Now()
 	reqID := requestIDFromRequest(r)
+
+	wsSettings, _ := h.loadWorkspaceGatewaySettings(r.Context(), p.WorkspaceID)
+	tokenLimit := EffectiveInputTokenLimit(wsSettings.MaxInputTokens)
+	estTokens, usageBound := EstimateInputTokens(payload, tokenLimit)
+	if wsSettings.ContextCompaction.Enabled {
+		shape := compactionShapeForProtocol(clientProto)
+		compacted := h.maybeCompactPayload(r.Context(), p, payload, shape, wsSettings.ContextCompaction, estTokens)
+		payload = compacted
+		estTokens, usageBound = EstimateInputTokens(payload, tokenLimit)
+	}
+	if estTokens > tokenLimit {
+		msg := fmt.Sprintf("estimated input tokens (%d) exceed configured limit (%d)", estTokens, tokenLimit)
+		if clientProto == protocol.ProtocolAnthropicMessages {
+			writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", msg)
+		} else {
+			httpx.WriteError(w, http.StatusBadRequest, "input_token_limit_exceeded", msg)
+		}
+		return
+	}
+	coversInput := BodyCoversInput(payload)
+	principalID := p.UserID.String()
+	if p.APIKeyID != uuid.Nil {
+		principalID = p.APIKeyID.String()
+	}
+	affinityID := SessionAffinityID(p.WorkspaceID, p.AppID, principalID, r.Header, payload)
 
 	target, err := h.store.ResolveRoutes(r.Context(), p.WorkspaceID, p.AppID, kind, slug)
 	if err != nil {
 		h.writeCapabilityError(w, err)
 		return
+	}
+	if strategyOverride != "" {
+		target.Capability.RoutingStrategy = strategyOverride
 	}
 
 	if !h.checkRateLimits(w, p, target) {
@@ -516,7 +633,7 @@ func (h *Handler) dispatchModel(
 		defer stopLease()
 	}
 
-	ordered := OrderCandidates(target.Candidates, target.Capability.RoutingStrategy, clientProto, h.metrics, h.negCache)
+	ordered := OrderCandidatesWithAffinity(target.Candidates, target.Capability.RoutingStrategy, clientProto, h.metrics, h.negCache, affinityID)
 
 	var (
 		resp         *http.Response
@@ -539,6 +656,7 @@ func (h *Handler) dispatchModel(
 			}
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("X-Request-Id", reqID)
+			ApplySessionAffinityHeaders(req.Header, affinityID)
 			if upProto == protocol.ProtocolAnthropicMessages {
 				req.Header.Set("anthropic-version", "2023-06-01")
 				if apiKey != "" {
@@ -626,7 +744,15 @@ func (h *Handler) dispatchModel(
 	if isStream && resp.StatusCode < 400 && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
 		w.Header().Add("Trailer", "X-SoloAPI-Stream-Error")
 		usage, streamErr := protocol.BridgeSSE(w, resp.StatusCode, resp.Body, usedProto, clientProto, slug)
-		billingErr := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, resp.StatusCode, start, ttfbMS, usage, true, streamErr)
+		var anomalyRaw []byte
+		if coversInput && usage.Reported && usageBound > 0 {
+			capped, anomaly := CapAnomalousUsage(usage, usageBound)
+			if anomaly != nil {
+				usage = capped
+				anomalyRaw, _ = json.Marshal(anomaly)
+			}
+		}
+		billingErr := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, resp.StatusCode, start, ttfbMS, usage, true, streamErr, anomalyRaw)
 		switch {
 		case billingErr != nil:
 			_, code := gatewayResultError(billingErr)
@@ -659,7 +785,15 @@ func (h *Handler) dispatchModel(
 		}
 	}
 
-	if err := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, resp.StatusCode, start, ttfbMS, usage, true, nil); err != nil {
+	var anomalyRaw []byte
+	if coversInput && usage.Reported && usageBound > 0 && resp.StatusCode < 400 {
+		capped, anomaly := CapAnomalousUsage(usage, usageBound)
+		if anomaly != nil {
+			usage = capped
+			anomalyRaw, _ = json.Marshal(anomaly)
+		}
+	}
+	if err := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, resp.StatusCode, start, ttfbMS, usage, true, nil, anomalyRaw); err != nil {
 		writeGatewayResultError(w, err)
 		return
 	}
@@ -850,7 +984,7 @@ func (h *Handler) dispatchNonModel(w http.ResponseWriter, r *http.Request, p aut
 	}
 
 	w.Header().Set("X-Request-Id", reqID)
-	if err := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, resp.StatusCode, start, ttfbMS, protocol.Usage{}, isBillable, nil); err != nil {
+	if err := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, resp.StatusCode, start, ttfbMS, protocol.Usage{}, isBillable, nil, nil); err != nil {
 		writeGatewayResultError(w, err)
 		return
 	}
@@ -936,6 +1070,7 @@ func (h *Handler) finalizeBillingAndLog(
 	usage protocol.Usage,
 	billable bool,
 	streamErr error,
+	anomalyRaw []byte,
 ) error {
 	inTok, outTok := usage.InputTokens, usage.OutputTokens
 	var charge, cost int64
@@ -983,7 +1118,7 @@ func (h *Handler) finalizeBillingAndLog(
 	if logErr := errors.Join(logErrors...); logErr != nil {
 		message = logErr.Error()
 	}
-	h.enqueueLog(p, reqID, taskID, capItem, usedCand.ProviderSlug, statusCode, start, ttfbMS, inTok, outTok, actual, undercollected, cost, message)
+	h.enqueueLogWithAnomaly(p, reqID, taskID, capItem, usedCand.ProviderSlug, statusCode, start, ttfbMS, inTok, outTok, actual, undercollected, cost, anomalyRaw, message)
 	return resultErr
 }
 
@@ -1125,6 +1260,22 @@ func (h *Handler) enqueueLog(
 	chargeNano, undercollectedNano, costNano int64,
 	errMsg string,
 ) {
+	h.enqueueLogWithAnomaly(p, reqID, taskID, capItem, providerSlug, statusCode, start, ttfbMS, inTok, outTok, chargeNano, undercollectedNano, costNano, nil, errMsg)
+}
+
+func (h *Handler) enqueueLogWithAnomaly(
+	p auth.Principal,
+	reqID string,
+	taskID uuid.UUID,
+	capItem capability.Capability,
+	providerSlug string,
+	statusCode int,
+	start time.Time,
+	ttfbMS, inTok, outTok int,
+	chargeNano, undercollectedNano, costNano int64,
+	anomalyRaw []byte,
+	errMsg string,
+) {
 	if h.logger == nil {
 		return
 	}
@@ -1152,6 +1303,7 @@ func (h *Handler) enqueueLog(
 		ChargeNanoUSD:         chargeNano,
 		UndercollectedNanoUSD: undercollectedNano,
 		CostNanoUSD:           costNano,
+		UsageAnomaly:          anomalyRaw,
 		ErrorMessage:          errMsg,
 	})
 }
