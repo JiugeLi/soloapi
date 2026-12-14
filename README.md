@@ -129,6 +129,16 @@ Token-priced requests settle using usage reported by the upstream provider. If a
 
 An interrupted stream settles any token usage received before the interruption. Missing usage produces an error and releases the request reservation without a token debit. An incomplete flat-rate model stream also releases its reservation. Once stream headers have been sent, the gateway reports finalization errors in the request log and the `X-SoloAPI-Stream-Error` HTTP trailer.
 
+A buffered response reports the settled debit in `X-SoloAPI-Charge-Nano-USD` (integer nano-USD), so a client can show the cost of its own request without querying the request log. Streaming responses settle after their headers are sent, so they report the charge only in the request log.
+
+A task budget's expiry follows activity. Each sub-call that presents `X-SoloAPI-Task-Id` pushes the hold's expiry forward by 30 minutes without changing the reserved amount, so a long agent run keeps its budget while it is working. A run that stops calling releases its unused budget through hold recovery.
+
+## Workspace and App boundaries
+
+`X-SoloAPI-Workspace-Slug` is a development affordance for addressing a second Workspace from `localhost` and for tests. With `ENV=prod` the server ignores the header and resolves Workspaces from Host or `custom_domain` only.
+
+Public registration, login and password recovery accept an `app_id` selector, and reject any App that does not belong to the resolved Workspace. System owners administer the installation; workspace members act only inside Workspaces where they have a membership role or their home Workspace.
+
 ## Multiple API keys for one model provider
 
 Open **Admin → Providers** and edit the existing provider. Add a named upstream key and save. To replace a key, add its replacement and select **Remove on save** on the old key in the same edit. The model and its routes keep using the provider you already configured.
