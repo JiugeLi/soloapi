@@ -8,6 +8,15 @@ export interface PortalContext {
   solomux_app_id: string
 }
 
+export interface WorkspaceMembership {
+  workspace_id: string
+  workspace_slug: string
+  workspace_name: string
+  is_default: boolean
+  role: 'owner' | 'admin' | 'member'
+  permissions: string[]
+}
+
 export interface Principal {
   user_id: string
   workspace_id: string
@@ -18,8 +27,16 @@ export interface Principal {
   system_permissions: string[]
 }
 
+export interface AuthMeResponse {
+  user: Principal
+  workspace: PortalContext
+  memberships?: WorkspaceMembership[]
+  active_workspace_role?: string
+  active_workspace_permissions?: string[]
+}
+
 const TOKEN_KEY = 'soloapi_session_token'
-const WORKSPACE_SLUG_KEY = 'soloapi_dev_workspace_slug'
+const WORKSPACE_SLUG_KEY = 'soloapi_tab_workspace_slug'
 
 export function useSoloApi() {
   const token = useState<string>('soloapi_token', () => {
@@ -29,12 +46,24 @@ export function useSoloApi() {
     return ''
   })
 
+  // Stored per-tab in sessionStorage so two tabs never clobber each other's active workspace.
   const workspaceSlug = useState<string>('soloapi_ws_slug', () => {
     if (import.meta.client) {
-      return localStorage.getItem(WORKSPACE_SLUG_KEY) || ''
+      const fromQuery = new URLSearchParams(window.location.search).get('workspace')?.trim().toLowerCase()
+      if (fromQuery) {
+        sessionStorage.setItem(WORKSPACE_SLUG_KEY, fromQuery)
+        return fromQuery
+      }
+      return sessionStorage.getItem(WORKSPACE_SLUG_KEY) || ''
     }
     return ''
   })
+
+  const currentUser = useState<Principal | null>('soloapi_user', () => null)
+  const currentWorkspace = useState<PortalContext | null>('soloapi_workspace', () => null)
+  const memberships = useState<WorkspaceMembership[]>('soloapi_memberships', () => [])
+  const activeWorkspaceRole = useState<string>('soloapi_active_ws_role', () => '')
+  const activeWorkspacePermissions = useState<string[]>('soloapi_active_ws_perms', () => [])
 
   function setToken(value: string) {
     token.value = value
@@ -45,10 +74,11 @@ export function useSoloApi() {
   }
 
   function setWorkspaceSlug(slug: string) {
-    workspaceSlug.value = slug
+    const normalized = (slug || '').trim().toLowerCase()
+    workspaceSlug.value = normalized
     if (import.meta.client) {
-      if (slug) localStorage.setItem(WORKSPACE_SLUG_KEY, slug)
-      else localStorage.removeItem(WORKSPACE_SLUG_KEY)
+      if (normalized) sessionStorage.setItem(WORKSPACE_SLUG_KEY, normalized)
+      else sessionStorage.removeItem(WORKSPACE_SLUG_KEY)
     }
   }
 
@@ -82,7 +112,33 @@ export function useSoloApi() {
   function hasPermission(user: Principal | null | undefined, perm: string): boolean {
     if (!user) return false
     if (user.system_role === 'owner') return true
-    return user.system_role === 'admin' && Array.isArray(user.system_permissions) && user.system_permissions.includes(perm)
+    if (activeWorkspaceRole.value === 'owner') return true
+    if (activeWorkspaceRole.value === 'admin') {
+      return Array.isArray(activeWorkspacePermissions.value) && activeWorkspacePermissions.value.includes(perm)
+    }
+    if (activeWorkspaceRole.value === 'member') {
+      return perm === 'workspace:read'
+    }
+    if (!currentWorkspace.value || currentWorkspace.value.workspace_id === user.workspace_id) {
+      return user.system_role === 'admin' && Array.isArray(user.system_permissions) && user.system_permissions.includes(perm)
+    }
+    return false
+  }
+
+  function canAccessAdmin(user: Principal | null | undefined): boolean {
+    if (!user) return false
+    if (user.system_role === 'owner' || user.system_role === 'admin') return true
+    return memberships.value.some(m => m.role === 'owner' || m.role === 'admin')
+  }
+
+  async function refreshAuth(): Promise<AuthMeResponse> {
+    const me = await api<AuthMeResponse>('/api/v1/auth/me')
+    currentUser.value = me.user
+    currentWorkspace.value = me.workspace
+    memberships.value = Array.isArray(me.memberships) ? me.memberships : []
+    activeWorkspaceRole.value = me.active_workspace_role || ''
+    activeWorkspacePermissions.value = Array.isArray(me.active_workspace_permissions) ? me.active_workspace_permissions : []
+    return me
   }
 
   function formatNanoUSD(nano: number | undefined | null, precision = 4): string {
@@ -113,15 +169,27 @@ export function useSoloApi() {
       // ignore logout error
     }
     setToken('')
+    currentUser.value = null
+    currentWorkspace.value = null
+    memberships.value = []
+    activeWorkspaceRole.value = ''
+    activeWorkspacePermissions.value = []
   }
 
   return {
     token,
     workspaceSlug,
+    currentUser,
+    currentWorkspace,
+    memberships,
+    activeWorkspaceRole,
+    activeWorkspacePermissions,
     setToken,
     setWorkspaceSlug,
     api,
     hasPermission,
+    canAccessAdmin,
+    refreshAuth,
     formatNanoUSD,
     createOperationKey,
     logout,

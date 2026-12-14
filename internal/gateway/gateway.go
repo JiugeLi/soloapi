@@ -86,9 +86,8 @@ func NewHandler(pool *pgxpool.Pool, store *capability.Store, ledger *billing.Led
 func (h *Handler) RegisterRoutes(r chi.Router, authSvc *auth.Service) {
 	r.Group(func(ar chi.Router) {
 		ar.Use(authSvc.RequireAuth)
-		ar.Use(auth.RequireSystemPermission("providers:manage"))
-		ar.Post("/api/v1/router/simulate", h.handleRouterSimulate)
-		ar.Get("/api/v1/router/metrics", h.handleRouterMetrics)
+		ar.Post("/api/v1/router/simulate", h.handleRouterSimulate(authSvc))
+		ar.Get("/api/v1/router/metrics", h.handleRouterMetrics(authSvc))
 	})
 
 	r.Group(func(gr chi.Router) {
@@ -109,39 +108,85 @@ func (h *Handler) RegisterRoutes(r chi.Router, authSvc *auth.Service) {
 	})
 }
 
-func (h *Handler) handleRouterMetrics(w http.ResponseWriter, r *http.Request) {
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{
-		"metrics": h.metrics.Snapshot(),
-	})
+func (h *Handler) handleRouterMetrics(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		wsID, err := auth.ResolveTargetWorkspace(r, p, r.URL.Query().Get("workspace_id"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
+			return
+		}
+		allowed, err := authSvc.CanAccessWorkspace(r.Context(), p, wsID, "providers:manage")
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		if !allowed {
+			httpx.WriteError(w, http.StatusForbidden, "forbidden", "missing required workspace permission: providers:manage")
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{
+			"metrics": h.metrics.Snapshot(),
+		})
+	}
 }
 
-func (h *Handler) handleRouterSimulate(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.PrincipalFromContext(r.Context())
-	var body struct {
-		Messages []any `json:"messages"`
-		HasTools bool  `json:"has_tools"`
+func (h *Handler) handleRouterSimulate(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		var body struct {
+			WorkspaceID string `json:"workspace_id"`
+			AppID       string `json:"app_id"`
+			Messages    []any  `json:"messages"`
+			HasTools    bool   `json:"has_tools"`
+		}
+		if err := httpx.DecodeJSON(w, r, &body); err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		wsID, err := auth.ResolveTargetWorkspace(r, p, body.WorkspaceID)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
+			return
+		}
+		allowed, err := authSvc.CanAccessWorkspace(r.Context(), p, wsID, "providers:manage")
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		if !allowed {
+			httpx.WriteError(w, http.StatusForbidden, "forbidden", "missing required workspace permission: providers:manage")
+			return
+		}
+		appID := p.AppID
+		if body.AppID != "" {
+			parsed, err := uuid.Parse(body.AppID)
+			if err != nil {
+				httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid app_id")
+				return
+			}
+			appID = parsed
+		} else if wsID != p.WorkspaceID {
+			_ = h.pool.QueryRow(r.Context(), `SELECT id FROM apps WHERE workspace_id = $1 AND is_default = true`, wsID).Scan(&appID)
+		}
+		tier, reason := ClassifyComplexity(body.Messages, body.HasTools)
+		models, err := h.store.ListSoloAutoModels(r.Context(), wsID, appID)
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		selected, ok := SelectSoloAutoModel(models, tier)
+		var selectedModel any
+		if ok {
+			selectedModel = selected
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{
+			"tier":                    tier,
+			"reason":                  reason,
+			"selected_model":          selectedModel,
+			"available_tiered_models": models,
+		})
 	}
-	if err := httpx.DecodeJSON(w, r, &body); err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
-		return
-	}
-	tier, reason := ClassifyComplexity(body.Messages, body.HasTools)
-	models, err := h.store.ListSoloAutoModels(r.Context(), p.WorkspaceID, p.AppID)
-	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
-		return
-	}
-	selected, ok := SelectSoloAutoModel(models, tier)
-	var selectedModel any
-	if ok {
-		selectedModel = selected
-	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{
-		"tier":                    tier,
-		"reason":                  reason,
-		"selected_model":          selectedModel,
-		"available_tiered_models": models,
-	})
 }
 
 func (h *Handler) handleListModels(w http.ResponseWriter, r *http.Request) {

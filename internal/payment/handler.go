@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/JiugeLi/soloapi/internal/auth"
 	"github.com/JiugeLi/soloapi/internal/httpx"
@@ -26,27 +27,52 @@ func (s *Service) RegisterRoutes(r chi.Router, authSvc *auth.Service) {
 
 		pr.Get("/api/v1/payment/methods", s.handleListMethods)
 		pr.Get("/api/v1/payment/packages", s.handleListPackages)
-		pr.Get("/api/v1/payment/orders", s.handleListOrders)
+		pr.Get("/api/v1/payment/orders", s.handleListOrders(authSvc))
 		pr.Post("/api/v1/payment/orders", s.handleCreateOrder)
 		pr.Post("/api/v1/payment/checkout", s.handleCheckout)
-		pr.Get("/api/v1/payment/orders/{orderId}", s.handleGetOrder)
+		pr.Get("/api/v1/payment/orders/{orderId}", s.handleGetOrder(authSvc))
 		pr.Post("/api/v1/payment/orders/{orderId}/pay", s.handleRetryPay)
-		pr.Post("/api/v1/payment/orders/{orderId}/sync", s.handleSyncOrder)
-		pr.Post("/api/v1/payment/orders/{orderId}/cancel", s.handleCancelOrder)
+		pr.Post("/api/v1/payment/orders/{orderId}/sync", s.handleSyncOrder(authSvc))
+		pr.Post("/api/v1/payment/orders/{orderId}/cancel", s.handleCancelOrder(authSvc))
 
-		pr.Group(func(ar chi.Router) {
-			ar.Use(auth.RequireSystemPermission("billing:manage"))
-			ar.Post("/api/v1/payment/packages", s.handleCreatePackage)
-			ar.Get("/api/v1/payment/accounts", s.handleListAccounts)
-			ar.Post("/api/v1/payment/accounts", s.handleCreateAccount)
-			ar.Patch("/api/v1/payment/accounts/{accountId}", s.handleUpdateAccount)
-			ar.Post("/api/v1/payment/orders/{orderId}/mark-paid", s.handleMarkPaid)
-			ar.Post("/api/v1/payment/orders/{orderId}/refund", s.handleRefund)
-			ar.Post("/api/v1/payment/refunds/{refundId}/reconcile", s.handleReconcileRefund)
-			ar.Get("/api/v1/payment/reconciliation", s.handleListReconciliation)
-			ar.Get("/api/v1/payment/events", s.handleListEvents)
-		})
+		pr.Post("/api/v1/payment/packages", s.handleCreatePackage(authSvc))
+		pr.Get("/api/v1/payment/accounts", s.handleListAccounts(authSvc))
+		pr.Post("/api/v1/payment/accounts", s.handleCreateAccount(authSvc))
+		pr.Patch("/api/v1/payment/accounts/{accountId}", s.handleUpdateAccount(authSvc))
+		pr.Post("/api/v1/payment/orders/{orderId}/mark-paid", s.handleMarkPaid(authSvc))
+		pr.Post("/api/v1/payment/orders/{orderId}/refund", s.handleRefund(authSvc))
+		pr.Post("/api/v1/payment/refunds/{refundId}/reconcile", s.handleReconcileRefund(authSvc))
+		pr.Get("/api/v1/payment/reconciliation", s.handleListReconciliation(authSvc))
+		pr.Get("/api/v1/payment/events", s.handleListEvents(authSvc))
 	})
+}
+
+func (s *Service) requireBillingAccess(w http.ResponseWriter, r *http.Request, authSvc *auth.Service, wsID uuid.UUID) (auth.Principal, bool) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	allowed, err := authSvc.CanAccessWorkspace(r.Context(), p, wsID, "billing:manage")
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return auth.Principal{}, false
+	}
+	if !allowed {
+		httpx.WriteError(w, http.StatusForbidden, "forbidden", "missing required workspace permission: billing:manage")
+		return auth.Principal{}, false
+	}
+	return p, true
+}
+
+func (s *Service) workspaceForTableID(w http.ResponseWriter, r *http.Request, query string, id uuid.UUID, notFoundMsg string) (uuid.UUID, bool) {
+	var wsID uuid.UUID
+	err := s.pool.QueryRow(r.Context(), query, id).Scan(&wsID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			httpx.WriteError(w, http.StatusNotFound, "not_found", notFoundMsg)
+			return uuid.Nil, false
+		}
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return uuid.Nil, false
+	}
+	return wsID, true
 }
 
 func (s *Service) handleListMethods(w http.ResponseWriter, r *http.Request) {
@@ -78,119 +104,141 @@ func (s *Service) handleListPackages(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"packages": pkgs})
 }
 
-func (s *Service) handleCreatePackage(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.PrincipalFromContext(r.Context())
-	var body struct {
-		WorkspaceID   string `json:"workspace_id"`
-		AppID         string `json:"app_id"`
-		Name          string `json:"name"`
-		CreditNanoUSD int64  `json:"credit_nano_usd"`
-		PriceMinor    int64  `json:"price_minor"`
-		Currency      string `json:"currency"`
-	}
-	if err := httpx.DecodeJSON(w, r, &body); err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
-		return
-	}
-	wsID, appID := p.WorkspaceID, p.AppID
-	if body.WorkspaceID != "" {
-		parsed, err := uuid.Parse(body.WorkspaceID)
+func (s *Service) handleCreatePackage(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		var body struct {
+			WorkspaceID   string `json:"workspace_id"`
+			AppID         string `json:"app_id"`
+			Name          string `json:"name"`
+			CreditNanoUSD int64  `json:"credit_nano_usd"`
+			PriceMinor    int64  `json:"price_minor"`
+			Currency      string `json:"currency"`
+		}
+		if err := httpx.DecodeJSON(w, r, &body); err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		wsID, err := auth.ResolveTargetWorkspace(r, p, body.WorkspaceID)
 		if err != nil {
 			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
 			return
 		}
-		wsID = parsed
-	}
-	if body.AppID != "" {
-		parsed, err := uuid.Parse(body.AppID)
-		if err != nil {
-			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid app_id")
+		if _, ok := s.requireBillingAccess(w, r, authSvc, wsID); !ok {
 			return
 		}
-		appID = parsed
-	}
-	pkg, err := s.CreatePackage(r.Context(), wsID, appID, body.Name, body.CreditNanoUSD, body.PriceMinor, body.Currency)
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "create_package_failed", err.Error())
-		return
-	}
-	httpx.WriteJSON(w, http.StatusCreated, pkg)
-}
-
-func (s *Service) handleListAccounts(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.PrincipalFromContext(r.Context())
-	wsID := p.WorkspaceID
-	if q := strings.TrimSpace(r.URL.Query().Get("workspace_id")); q != "" {
-		parsed, err := uuid.Parse(q)
+		appID := p.AppID
+		if body.AppID != "" {
+			parsed, err := uuid.Parse(body.AppID)
+			if err != nil {
+				httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid app_id")
+				return
+			}
+			var belongs bool
+			if err := s.pool.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM apps WHERE id = $1 AND workspace_id = $2)`, parsed, wsID).Scan(&belongs); err != nil || !belongs {
+				httpx.WriteError(w, http.StatusForbidden, "forbidden", "app belongs to another workspace")
+				return
+			}
+			appID = parsed
+		} else if wsID != p.WorkspaceID {
+			if err := s.pool.QueryRow(r.Context(), `SELECT id FROM apps WHERE workspace_id = $1 AND is_default = true`, wsID).Scan(&appID); err != nil {
+				httpx.WriteError(w, http.StatusNotFound, "not_found", "default app not found in workspace")
+				return
+			}
+		}
+		pkg, err := s.CreatePackage(r.Context(), wsID, appID, body.Name, body.CreditNanoUSD, body.PriceMinor, body.Currency)
 		if err != nil {
-			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
+			httpx.WriteError(w, http.StatusBadRequest, "create_package_failed", err.Error())
 			return
 		}
-		wsID = parsed
+		httpx.WriteJSON(w, http.StatusCreated, pkg)
 	}
-	accts, err := s.ListPaymentAccounts(r.Context(), wsID)
-	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"accounts": accts})
 }
 
-func (s *Service) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.PrincipalFromContext(r.Context())
-	var body struct {
-		WorkspaceID string         `json:"workspace_id"`
-		Provider    string         `json:"provider"`
-		Name        string         `json:"name"`
-		Config      map[string]any `json:"config"`
-	}
-	if err := httpx.DecodeJSON(w, r, &body); err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
-		return
-	}
-	wsID := p.WorkspaceID
-	if body.WorkspaceID != "" {
-		parsed, err := uuid.Parse(body.WorkspaceID)
+func (s *Service) handleListAccounts(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		wsID, err := auth.ResolveTargetWorkspace(r, p, r.URL.Query().Get("workspace_id"))
 		if err != nil {
 			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
 			return
 		}
-		wsID = parsed
-	}
-	acct, err := s.CreatePaymentAccount(r.Context(), wsID, body.Provider, body.Name, body.Config)
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "create_account_failed", err.Error())
-		return
-	}
-	httpx.WriteJSON(w, http.StatusCreated, acct)
-}
-
-func (s *Service) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.PrincipalFromContext(r.Context())
-	accountID, err := uuid.Parse(chi.URLParam(r, "accountId"))
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid accountId")
-		return
-	}
-	var body struct {
-		Name     *string        `json:"name"`
-		IsActive *bool          `json:"is_active"`
-		Config   map[string]any `json:"config"`
-	}
-	if err := httpx.DecodeJSON(w, r, &body); err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
-		return
-	}
-	acct, err := s.UpdatePaymentAccount(r.Context(), p.WorkspaceID, accountID, body.Name, body.IsActive, body.Config)
-	if err != nil {
-		if errors.Is(err, ErrAccountNotFound) {
-			httpx.WriteError(w, http.StatusNotFound, "not_found", err.Error())
+		if _, ok := s.requireBillingAccess(w, r, authSvc, wsID); !ok {
 			return
 		}
-		httpx.WriteError(w, http.StatusBadRequest, "update_account_failed", err.Error())
-		return
+		accts, err := s.ListPaymentAccounts(r.Context(), wsID)
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"accounts": accts})
 	}
-	httpx.WriteJSON(w, http.StatusOK, acct)
+}
+
+func (s *Service) handleCreateAccount(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		var body struct {
+			WorkspaceID string         `json:"workspace_id"`
+			Provider    string         `json:"provider"`
+			Name        string         `json:"name"`
+			Config      map[string]any `json:"config"`
+		}
+		if err := httpx.DecodeJSON(w, r, &body); err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		wsID, err := auth.ResolveTargetWorkspace(r, p, body.WorkspaceID)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
+			return
+		}
+		if _, ok := s.requireBillingAccess(w, r, authSvc, wsID); !ok {
+			return
+		}
+		acct, err := s.CreatePaymentAccount(r.Context(), wsID, body.Provider, body.Name, body.Config)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "create_account_failed", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusCreated, acct)
+	}
+}
+
+func (s *Service) handleUpdateAccount(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		accountID, err := uuid.Parse(chi.URLParam(r, "accountId"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid accountId")
+			return
+		}
+		wsID, ok := s.workspaceForTableID(w, r, `SELECT workspace_id FROM payment_accounts WHERE id = $1`, accountID, ErrAccountNotFound.Error())
+		if !ok {
+			return
+		}
+		if _, ok := s.requireBillingAccess(w, r, authSvc, wsID); !ok {
+			return
+		}
+		var body struct {
+			Name     *string        `json:"name"`
+			IsActive *bool          `json:"is_active"`
+			Config   map[string]any `json:"config"`
+		}
+		if err := httpx.DecodeJSON(w, r, &body); err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		acct, err := s.UpdatePaymentAccount(r.Context(), wsID, accountID, body.Name, body.IsActive, body.Config)
+		if err != nil {
+			if errors.Is(err, ErrAccountNotFound) {
+				httpx.WriteError(w, http.StatusNotFound, "not_found", err.Error())
+				return
+			}
+			httpx.WriteError(w, http.StatusBadRequest, "update_account_failed", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, acct)
+	}
 }
 
 func (s *Service) handleCreateOrder(w http.ResponseWriter, r *http.Request) {
@@ -288,35 +336,50 @@ func (s *Service) handleCheckout(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusCreated, res)
 }
 
-func (s *Service) handleGetOrder(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.PrincipalFromContext(r.Context())
-	orderID, err := uuid.Parse(chi.URLParam(r, "orderId"))
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid orderId")
-		return
-	}
-	var userFilter *uuid.UUID
-	if !p.HasSystemPermission("billing:manage") {
-		userFilter = &p.UserID
-	}
-	order, err := s.GetOrder(r.Context(), p.WorkspaceID, orderID, userFilter)
-	if err != nil {
-		if errors.Is(err, ErrOrderNotFound) {
-			httpx.WriteError(w, http.StatusNotFound, "not_found", err.Error())
+func (s *Service) handleGetOrder(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		orderID, err := uuid.Parse(chi.URLParam(r, "orderId"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid orderId")
 			return
 		}
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
-		return
+		orderWS, ok := s.workspaceForTableID(w, r, `SELECT workspace_id FROM recharge_orders WHERE id = $1`, orderID, ErrOrderNotFound.Error())
+		if !ok {
+			return
+		}
+		canBilling, err := authSvc.CanAccessWorkspace(r.Context(), p, orderWS, "billing:manage")
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		var userFilter *uuid.UUID
+		if !canBilling {
+			if orderWS != p.WorkspaceID {
+				httpx.WriteError(w, http.StatusForbidden, "forbidden", "order belongs to another workspace")
+				return
+			}
+			userFilter = &p.UserID
+		}
+		order, err := s.GetOrder(r.Context(), orderWS, orderID, userFilter)
+		if err != nil {
+			if errors.Is(err, ErrOrderNotFound) {
+				httpx.WriteError(w, http.StatusNotFound, "not_found", err.Error())
+				return
+			}
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		refunds, err := s.ListRefundsForOrder(r.Context(), orderWS, order.ID)
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{
+			"order":   order,
+			"refunds": refunds,
+		})
 	}
-	refunds, err := s.ListRefundsForOrder(r.Context(), p.WorkspaceID, order.ID)
-	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{
-		"order":   order,
-		"refunds": refunds,
-	})
 }
 
 func (s *Service) handleRetryPay(w http.ResponseWriter, r *http.Request) {
@@ -350,236 +413,324 @@ func (s *Service) handleRetryPay(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, res)
 }
 
-func (s *Service) handleSyncOrder(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.PrincipalFromContext(r.Context())
-	orderID, err := uuid.Parse(chi.URLParam(r, "orderId"))
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid orderId")
-		return
-	}
-	var userFilter *uuid.UUID
-	if !p.HasSystemPermission("billing:manage") {
-		userFilter = &p.UserID
-	}
-	order, err := s.SyncOrder(r.Context(), p.WorkspaceID, orderID, userFilter)
-	if err != nil {
-		if errors.Is(err, ErrOrderNotFound) {
-			httpx.WriteError(w, http.StatusNotFound, "not_found", err.Error())
+func (s *Service) handleSyncOrder(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		orderID, err := uuid.Parse(chi.URLParam(r, "orderId"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid orderId")
 			return
 		}
-		httpx.WriteError(w, http.StatusBadRequest, "sync_order_failed", err.Error())
-		return
+		orderWS, ok := s.workspaceForTableID(w, r, `SELECT workspace_id FROM recharge_orders WHERE id = $1`, orderID, ErrOrderNotFound.Error())
+		if !ok {
+			return
+		}
+		canBilling, err := authSvc.CanAccessWorkspace(r.Context(), p, orderWS, "billing:manage")
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		var userFilter *uuid.UUID
+		if !canBilling {
+			if orderWS != p.WorkspaceID {
+				httpx.WriteError(w, http.StatusForbidden, "forbidden", "order belongs to another workspace")
+				return
+			}
+			userFilter = &p.UserID
+		}
+		order, err := s.SyncOrder(r.Context(), orderWS, orderID, userFilter)
+		if err != nil {
+			if errors.Is(err, ErrOrderNotFound) {
+				httpx.WriteError(w, http.StatusNotFound, "not_found", err.Error())
+				return
+			}
+			httpx.WriteError(w, http.StatusBadRequest, "sync_order_failed", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"order": order})
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"order": order})
 }
 
-func (s *Service) handleCancelOrder(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.PrincipalFromContext(r.Context())
-	orderID, err := uuid.Parse(chi.URLParam(r, "orderId"))
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid orderId")
-		return
+func (s *Service) handleCancelOrder(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		orderID, err := uuid.Parse(chi.URLParam(r, "orderId"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid orderId")
+			return
+		}
+		orderWS, ok := s.workspaceForTableID(w, r, `SELECT workspace_id FROM recharge_orders WHERE id = $1`, orderID, ErrOrderNotFound.Error())
+		if !ok {
+			return
+		}
+		canBilling, err := authSvc.CanAccessWorkspace(r.Context(), p, orderWS, "billing:manage")
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		var userFilter *uuid.UUID
+		if !canBilling {
+			if orderWS != p.WorkspaceID {
+				httpx.WriteError(w, http.StatusForbidden, "forbidden", "order belongs to another workspace")
+				return
+			}
+			userFilter = &p.UserID
+		}
+		order, err := s.CancelOrder(r.Context(), orderWS, orderID, userFilter)
+		if err != nil {
+			switch {
+			case errors.Is(err, ErrOrderNotFound):
+				httpx.WriteError(w, http.StatusNotFound, "not_found", err.Error())
+			case errors.Is(err, ErrOrderAlreadyPaid):
+				httpx.WriteJSON(w, http.StatusConflict, map[string]any{
+					"error": map[string]string{
+						"code":    "order_already_paid",
+						"message": err.Error(),
+					},
+					"order": order,
+				})
+			default:
+				httpx.WriteError(w, http.StatusBadRequest, "cancel_order_failed", err.Error())
+			}
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"order": order})
 	}
-	var userFilter *uuid.UUID
-	if !p.HasSystemPermission("billing:manage") {
-		userFilter = &p.UserID
+}
+
+func (s *Service) handleListOrders(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		wsParam := strings.TrimSpace(r.URL.Query().Get("workspace_id"))
+		wsID, err := auth.ResolveTargetWorkspace(r, p, wsParam)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
+			return
+		}
+		canBilling, err := authSvc.CanAccessWorkspace(r.Context(), p, wsID, "billing:manage")
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		if wsParam != "" && !canBilling {
+			httpx.WriteError(w, http.StatusForbidden, "forbidden", "missing required workspace permission: billing:manage")
+			return
+		}
+
+		var (
+			appID  *uuid.UUID
+			userID *uuid.UUID
+		)
+		if canBilling {
+			if q := strings.TrimSpace(r.URL.Query().Get("app_id")); q != "" {
+				parsed, err := uuid.Parse(q)
+				if err != nil {
+					httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid app_id")
+					return
+				}
+				appID = &parsed
+			}
+		} else {
+			if wsID != p.WorkspaceID {
+				httpx.WriteError(w, http.StatusForbidden, "forbidden", "cannot list orders of another workspace")
+				return
+			}
+			appID = &p.AppID
+			userID = &p.UserID
+		}
+
+		orders, err := s.ListOrders(r.Context(), wsID, appID, userID)
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"orders": orders})
 	}
-	order, err := s.CancelOrder(r.Context(), p.WorkspaceID, orderID, userFilter)
-	if err != nil {
-		switch {
-		case errors.Is(err, ErrOrderNotFound):
-			httpx.WriteError(w, http.StatusNotFound, "not_found", err.Error())
-		case errors.Is(err, ErrOrderAlreadyPaid):
-			httpx.WriteJSON(w, http.StatusConflict, map[string]any{
-				"error": map[string]string{
-					"code":    "order_already_paid",
+}
+
+func (s *Service) handleMarkPaid(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		orderID, err := uuid.Parse(chi.URLParam(r, "orderId"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid orderId")
+			return
+		}
+		wsID, ok := s.workspaceForTableID(w, r, `SELECT workspace_id FROM recharge_orders WHERE id = $1`, orderID, ErrOrderNotFound.Error())
+		if !ok {
+			return
+		}
+		if _, ok := s.requireBillingAccess(w, r, authSvc, wsID); !ok {
+			return
+		}
+		var body struct {
+			ExpectedPriceMinor int64  `json:"expected_price_minor"`
+			ExpectedCurrency   string `json:"expected_currency"`
+		}
+		if err := httpx.DecodeJSON(w, r, &body); err != nil && !errors.Is(err, io.EOF) {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		order, err := s.markOrderPaidVerified(r.Context(), verifiedPaymentInput{
+			OrderID:          orderID,
+			WorkspaceID:      wsID,
+			Provider:         "manual",
+			ExpectedMinor:    body.ExpectedPriceMinor,
+			ExpectedCurrency: strings.ToUpper(strings.TrimSpace(body.ExpectedCurrency)),
+			Manual:           true,
+		})
+		if err != nil {
+			if errors.Is(err, ErrOrderNotFound) {
+				httpx.WriteError(w, http.StatusNotFound, "not_found", err.Error())
+				return
+			}
+			httpx.WriteError(w, http.StatusBadRequest, "mark_paid_failed", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, order)
+	}
+}
+
+func (s *Service) handleRefund(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		orderID, err := uuid.Parse(chi.URLParam(r, "orderId"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid orderId")
+			return
+		}
+		wsID, ok := s.workspaceForTableID(w, r, `SELECT workspace_id FROM recharge_orders WHERE id = $1`, orderID, ErrOrderNotFound.Error())
+		if !ok {
+			return
+		}
+		p, ok := s.requireBillingAccess(w, r, authSvc, wsID)
+		if !ok {
+			return
+		}
+		var body struct {
+			OperationKey string `json:"operation_key"`
+			AmountMinor  int64  `json:"amount_minor"`
+			Reason       string `json:"reason"`
+		}
+		if err := httpx.DecodeJSON(w, r, &body); err != nil && !errors.Is(err, io.EOF) {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		opKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+		if opKey == "" {
+			opKey = strings.TrimSpace(body.OperationKey)
+		}
+
+		order, refund, err := s.RefundOrderWithOptions(r.Context(), RefundOrderInput{
+			WorkspaceID:  wsID,
+			OrderID:      orderID,
+			ActorUserID:  &p.UserID,
+			OperationKey: opKey,
+			AmountMinor:  body.AmountMinor,
+			Reason:       body.Reason,
+		})
+		if err != nil {
+			switch {
+			case errors.Is(err, ErrRefundPending):
+				httpx.WriteJSON(w, http.StatusAccepted, map[string]any{
+					"pending": true,
+					"order":   order,
+					"refund":  refund,
 					"message": err.Error(),
-				},
-				"order": order,
-			})
-		default:
-			httpx.WriteError(w, http.StatusBadRequest, "cancel_order_failed", err.Error())
-		}
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"order": order})
-}
-
-func (s *Service) handleListOrders(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.PrincipalFromContext(r.Context())
-	var (
-		wsID   = p.WorkspaceID
-		appID  *uuid.UUID
-		userID *uuid.UUID
-	)
-	if p.HasSystemPermission("billing:manage") {
-		if q := strings.TrimSpace(r.URL.Query().Get("workspace_id")); q != "" {
-			parsed, err := uuid.Parse(q)
-			if err != nil {
-				httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
-				return
+				})
+			case errors.Is(err, ErrOrderNotFound):
+				httpx.WriteError(w, http.StatusNotFound, "not_found", err.Error())
+			case errors.Is(err, ErrRefundInProgress), errors.Is(err, ErrIdempotencyConflict):
+				httpx.WriteError(w, http.StatusConflict, "refund_conflict", err.Error())
+			default:
+				httpx.WriteError(w, http.StatusBadRequest, "refund_failed", err.Error())
 			}
-			wsID = parsed
-		}
-		if q := strings.TrimSpace(r.URL.Query().Get("app_id")); q != "" {
-			parsed, err := uuid.Parse(q)
-			if err != nil {
-				httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid app_id")
-				return
-			}
-			appID = &parsed
-		}
-	} else {
-		appID = &p.AppID
-		userID = &p.UserID
-	}
-
-	orders, err := s.ListOrders(r.Context(), wsID, appID, userID)
-	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"orders": orders})
-}
-
-func (s *Service) handleMarkPaid(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.PrincipalFromContext(r.Context())
-	orderID, err := uuid.Parse(chi.URLParam(r, "orderId"))
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid orderId")
-		return
-	}
-	var body struct {
-		ExpectedPriceMinor int64  `json:"expected_price_minor"`
-		ExpectedCurrency   string `json:"expected_currency"`
-	}
-	if err := httpx.DecodeJSON(w, r, &body); err != nil && !errors.Is(err, io.EOF) {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
-		return
-	}
-	order, err := s.markOrderPaidVerified(r.Context(), verifiedPaymentInput{
-		OrderID:          orderID,
-		WorkspaceID:      p.WorkspaceID,
-		Provider:         "manual",
-		ExpectedMinor:    body.ExpectedPriceMinor,
-		ExpectedCurrency: strings.ToUpper(strings.TrimSpace(body.ExpectedCurrency)),
-		Manual:           true,
-	})
-	if err != nil {
-		if errors.Is(err, ErrOrderNotFound) {
-			httpx.WriteError(w, http.StatusNotFound, "not_found", err.Error())
 			return
 		}
-		httpx.WriteError(w, http.StatusBadRequest, "mark_paid_failed", err.Error())
-		return
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{
+			"order":         order,
+			"refund":        refund,
+			"status":        order.Status,
+			"refund_status": order.RefundStatus,
+		})
 	}
-	httpx.WriteJSON(w, http.StatusOK, order)
 }
 
-func (s *Service) handleRefund(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.PrincipalFromContext(r.Context())
-	orderID, err := uuid.Parse(chi.URLParam(r, "orderId"))
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid orderId")
-		return
-	}
-	var body struct {
-		OperationKey string `json:"operation_key"`
-		AmountMinor  int64  `json:"amount_minor"`
-		Reason       string `json:"reason"`
-	}
-	if err := httpx.DecodeJSON(w, r, &body); err != nil && !errors.Is(err, io.EOF) {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
-		return
-	}
-	opKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
-	if opKey == "" {
-		opKey = strings.TrimSpace(body.OperationKey)
-	}
-
-	order, refund, err := s.RefundOrderWithOptions(r.Context(), RefundOrderInput{
-		WorkspaceID:  p.WorkspaceID,
-		OrderID:      orderID,
-		ActorUserID:  &p.UserID,
-		OperationKey: opKey,
-		AmountMinor:  body.AmountMinor,
-		Reason:       body.Reason,
-	})
-	if err != nil {
-		switch {
-		case errors.Is(err, ErrRefundPending):
-			httpx.WriteJSON(w, http.StatusAccepted, map[string]any{
-				"pending": true,
-				"order":   order,
-				"refund":  refund,
-				"message": err.Error(),
-			})
-		case errors.Is(err, ErrOrderNotFound):
-			httpx.WriteError(w, http.StatusNotFound, "not_found", err.Error())
-		case errors.Is(err, ErrRefundInProgress), errors.Is(err, ErrIdempotencyConflict):
-			httpx.WriteError(w, http.StatusConflict, "refund_conflict", err.Error())
-		default:
-			httpx.WriteError(w, http.StatusBadRequest, "refund_failed", err.Error())
+func (s *Service) handleReconcileRefund(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		refundID, err := uuid.Parse(chi.URLParam(r, "refundId"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid refundId")
+			return
 		}
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{
-		"order":         order,
-		"refund":        refund,
-		"status":        order.Status,
-		"refund_status": order.RefundStatus,
-	})
-}
-
-func (s *Service) handleReconcileRefund(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.PrincipalFromContext(r.Context())
-	refundID, err := uuid.Parse(chi.URLParam(r, "refundId"))
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid refundId")
-		return
-	}
-	order, refund, err := s.ReconcileRefund(r.Context(), p.WorkspaceID, refundID)
-	if err != nil {
-		switch {
-		case errors.Is(err, ErrRefundPending):
-			httpx.WriteJSON(w, http.StatusAccepted, map[string]any{
-				"pending": true,
-				"order":   order,
-				"refund":  refund,
-				"message": err.Error(),
-			})
-		case errors.Is(err, ErrRefundNotFound):
-			httpx.WriteError(w, http.StatusNotFound, "not_found", err.Error())
-		default:
-			httpx.WriteError(w, http.StatusBadRequest, "reconcile_failed", err.Error())
+		wsID, ok := s.workspaceForTableID(w, r, `SELECT workspace_id FROM payment_refunds WHERE id = $1`, refundID, ErrRefundNotFound.Error())
+		if !ok {
+			return
 		}
-		return
+		if _, ok := s.requireBillingAccess(w, r, authSvc, wsID); !ok {
+			return
+		}
+		order, refund, err := s.ReconcileRefund(r.Context(), wsID, refundID)
+		if err != nil {
+			switch {
+			case errors.Is(err, ErrRefundPending):
+				httpx.WriteJSON(w, http.StatusAccepted, map[string]any{
+					"pending": true,
+					"order":   order,
+					"refund":  refund,
+					"message": err.Error(),
+				})
+			case errors.Is(err, ErrRefundNotFound):
+				httpx.WriteError(w, http.StatusNotFound, "not_found", err.Error())
+			default:
+				httpx.WriteError(w, http.StatusBadRequest, "reconcile_failed", err.Error())
+			}
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{
+			"order":  order,
+			"refund": refund,
+		})
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{
-		"order":  order,
-		"refund": refund,
-	})
 }
 
-func (s *Service) handleListReconciliation(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.PrincipalFromContext(r.Context())
-	items, err := s.ListReconciliationItems(r.Context(), p.WorkspaceID)
-	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
-		return
+func (s *Service) handleListReconciliation(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		wsID, err := auth.ResolveTargetWorkspace(r, p, r.URL.Query().Get("workspace_id"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
+			return
+		}
+		if _, ok := s.requireBillingAccess(w, r, authSvc, wsID); !ok {
+			return
+		}
+		items, err := s.ListReconciliationItems(r.Context(), wsID)
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
-func (s *Service) handleListEvents(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.PrincipalFromContext(r.Context())
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	events, err := s.ListPaymentEvents(r.Context(), p.WorkspaceID, limit)
-	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
-		return
+func (s *Service) handleListEvents(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		wsID, err := auth.ResolveTargetWorkspace(r, p, r.URL.Query().Get("workspace_id"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
+			return
+		}
+		if _, ok := s.requireBillingAccess(w, r, authSvc, wsID); !ok {
+			return
+		}
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		events, err := s.ListPaymentEvents(r.Context(), wsID, limit)
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"events": events})
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"events": events})
 }
 
 func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {

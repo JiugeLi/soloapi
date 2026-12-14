@@ -172,9 +172,42 @@ func (s *Service) handleLogout(w http.ResponseWriter, r *http.Request) {
 func (s *Service) handleMe(w http.ResponseWriter, r *http.Request) {
 	p, _ := PrincipalFromContext(r.Context())
 	ws, _ := WorkspaceFromContext(r.Context())
+	memberships, err := s.ListUserMemberships(r.Context(), p.UserID)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+
+	activeRole := ""
+	activePerms := []string{}
+	if p.SystemRole == "owner" {
+		activeRole = WorkspaceRoleOwner
+		activePerms = WorkspaceRolePermissions(WorkspaceRoleOwner)
+	} else {
+		targetWS := ws.WorkspaceID
+		if targetWS == uuid.Nil {
+			targetWS = p.WorkspaceID
+		}
+		role, perms, ok, err := s.GetWorkspaceRole(r.Context(), p.UserID, targetWS)
+		if err == nil && ok {
+			activeRole = role
+			if len(perms) > 0 {
+				activePerms = perms
+			} else {
+				activePerms = WorkspaceRolePermissions(role)
+			}
+		} else if p.SystemRole == "admin" && p.WorkspaceID == targetWS {
+			activeRole = WorkspaceRoleAdmin
+			activePerms = append(activePerms, p.SystemPermissions...)
+		}
+	}
+
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
-		"user":      p,
-		"workspace": ws,
+		"user":                         p,
+		"workspace":                    ws,
+		"memberships":                  memberships,
+		"active_workspace_role":        activeRole,
+		"active_workspace_permissions": activePerms,
 	})
 }
 

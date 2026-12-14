@@ -25,524 +25,671 @@ func (s *Store) RegisterRoutes(r chi.Router, authSvc *auth.Service) {
 
 	r.Group(func(pr chi.Router) {
 		pr.Use(authSvc.RequireAuth)
-		pr.Use(auth.RequireSystemPermission("providers:manage"))
 
-		pr.Get("/api/v1/providers", s.handleListProviders)
-		pr.Post("/api/v1/providers", s.handleCreateProvider)
-		pr.Patch("/api/v1/providers/{providerId}", s.handleUpdateProvider)
-		pr.Post("/api/v1/providers/{providerId}/test", s.handleTestProvider)
-		pr.Delete("/api/v1/providers/{providerId}", s.handleDeleteProvider)
+		pr.Get("/api/v1/providers", s.handleListProviders(authSvc))
+		pr.Post("/api/v1/providers", s.handleCreateProvider(authSvc))
+		pr.Patch("/api/v1/providers/{providerId}", s.handleUpdateProvider(authSvc))
+		pr.Post("/api/v1/providers/{providerId}/test", s.handleTestProvider(authSvc))
+		pr.Delete("/api/v1/providers/{providerId}", s.handleDeleteProvider(authSvc))
 
-		pr.Get("/api/v1/capabilities", s.handleListCapabilities)
-		pr.Post("/api/v1/capabilities", s.handleCreateCapability)
-		pr.Post("/api/v1/capabilities/merge", s.handleMergeCapabilities)
-		pr.Patch("/api/v1/capabilities/{capabilityId}", s.handleUpdateCapability)
-		pr.Delete("/api/v1/capabilities/{capabilityId}", s.handleDeleteCapability)
+		pr.Get("/api/v1/capabilities", s.handleListCapabilities(authSvc))
+		pr.Post("/api/v1/capabilities", s.handleCreateCapability(authSvc))
+		pr.Post("/api/v1/capabilities/merge", s.handleMergeCapabilities(authSvc))
+		pr.Patch("/api/v1/capabilities/{capabilityId}", s.handleUpdateCapability(authSvc))
+		pr.Delete("/api/v1/capabilities/{capabilityId}", s.handleDeleteCapability(authSvc))
 
-		pr.Get("/api/v1/routes", s.handleListRoutes)
-		pr.Post("/api/v1/capabilities/{capabilityId}/routes", s.handleCreateRoute)
-		pr.Patch("/api/v1/routes/{routeId}", s.handleUpdateRoute)
-		pr.Delete("/api/v1/routes/{routeId}", s.handleDeleteRoute)
-		pr.Put("/api/v1/apps/{appId}/capabilities/{capabilityId}", s.handleSetAppBinding)
+		pr.Get("/api/v1/routes", s.handleListRoutes(authSvc))
+		pr.Post("/api/v1/capabilities/{capabilityId}/routes", s.handleCreateRoute(authSvc))
+		pr.Patch("/api/v1/routes/{routeId}", s.handleUpdateRoute(authSvc))
+		pr.Delete("/api/v1/routes/{routeId}", s.handleDeleteRoute(authSvc))
+		pr.Put("/api/v1/apps/{appId}/capabilities/{capabilityId}", s.handleSetAppBinding(authSvc))
 	})
 }
 
-func (s *Store) handleListProviders(w http.ResponseWriter, r *http.Request) {
+func (s *Store) requireProvidersAccess(w http.ResponseWriter, r *http.Request, authSvc *auth.Service, wsID uuid.UUID) (auth.Principal, bool) {
 	p, _ := auth.PrincipalFromContext(r.Context())
-	wsID := p.WorkspaceID
-	if q := strings.TrimSpace(r.URL.Query().Get("workspace_id")); q != "" {
-		parsed, err := uuid.Parse(q)
-		if err != nil {
-			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
-			return
-		}
-		wsID = parsed
-	}
-	items, err := s.ListProviders(r.Context(), wsID)
+	allowed, err := authSvc.CanAccessWorkspace(r.Context(), p, wsID, "providers:manage")
 	if err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
-		return
+		return auth.Principal{}, false
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"providers": items})
+	if !allowed {
+		httpx.WriteError(w, http.StatusForbidden, "forbidden", "missing required workspace permission: providers:manage")
+		return auth.Principal{}, false
+	}
+	return p, true
 }
 
-func (s *Store) handleCreateProvider(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.PrincipalFromContext(r.Context())
-	var body struct {
-		WorkspaceID string                    `json:"workspace_id"`
-		Slug        string                    `json:"slug"`
-		Name        string                    `json:"name"`
-		Protocol    string                    `json:"protocol"`
-		BaseURL     string                    `json:"base_url"`
-		APIKey      string                    `json:"api_key"`
-		Credentials []ProviderCredentialInput `json:"credentials"`
-		Config      map[string]any            `json:"config"`
-	}
-	if err := httpx.DecodeJSON(w, r, &body); err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
-		return
-	}
-	wsID := p.WorkspaceID
-	if body.WorkspaceID != "" {
-		parsed, err := uuid.Parse(body.WorkspaceID)
-		if err != nil {
-			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
-			return
-		}
-		wsID = parsed
-	}
-	item, err := s.CreateProvider(r.Context(), CreateProviderInput{
-		WorkspaceID: wsID,
-		Slug:        body.Slug,
-		Name:        body.Name,
-		Protocol:    body.Protocol,
-		BaseURL:     body.BaseURL,
-		APIKey:      body.APIKey,
-		Credentials: body.Credentials,
-		Config:      body.Config,
-	})
+func (s *Store) workspaceForTableID(w http.ResponseWriter, r *http.Request, query string, id uuid.UUID, notFoundMsg string) (uuid.UUID, bool) {
+	var wsID uuid.UUID
+	err := s.pool.QueryRow(r.Context(), query, id).Scan(&wsID)
 	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "create_provider_failed", err.Error())
-		return
-	}
-	httpx.WriteJSON(w, http.StatusCreated, item)
-}
-
-func (s *Store) handleListCapabilities(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.PrincipalFromContext(r.Context())
-	wsID := p.WorkspaceID
-	if q := strings.TrimSpace(r.URL.Query().Get("workspace_id")); q != "" {
-		parsed, err := uuid.Parse(q)
-		if err != nil {
-			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
-			return
+		if errors.Is(err, pgx.ErrNoRows) {
+			httpx.WriteError(w, http.StatusNotFound, "not_found", notFoundMsg)
+			return uuid.Nil, false
 		}
-		wsID = parsed
-	}
-	items, err := s.ListCapabilities(r.Context(), wsID, r.URL.Query().Get("kind"))
-	if err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
-		return
+		return uuid.Nil, false
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"capabilities": items})
+	return wsID, true
 }
 
-func (s *Store) handleCreateCapability(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.PrincipalFromContext(r.Context())
-	var body struct {
-		WorkspaceID            string         `json:"workspace_id"`
-		Kind                   string         `json:"kind"`
-		Slug                   string         `json:"slug"`
-		Name                   string         `json:"name"`
-		Description            string         `json:"description"`
-		PricingUnit            string         `json:"pricing_unit"`
-		InputPriceNanoUSD      int64          `json:"input_price_nano_usd"`
-		OutputPriceNanoUSD     int64          `json:"output_price_nano_usd"`
-		CacheReadPriceNanoUSD  int64          `json:"cache_read_price_nano_usd"`
-		CacheWritePriceNanoUSD int64          `json:"cache_write_price_nano_usd"`
-		UnitPriceNanoUSD       int64          `json:"unit_price_nano_usd"`
-		ProcurementNanoUSD     int64          `json:"procurement_nano_usd"`
-		RoutingStrategy        string         `json:"routing_strategy"`
-		SoloAutoTier           *int           `json:"solo_auto_tier"`
-		SoloAutoTiers          []int          `json:"solo_auto_tiers"`
-		Metadata               map[string]any `json:"metadata"`
-	}
-	if err := httpx.DecodeJSON(w, r, &body); err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
-		return
-	}
-	wsID := p.WorkspaceID
-	if body.WorkspaceID != "" {
-		parsed, err := uuid.Parse(body.WorkspaceID)
+func (s *Store) handleListProviders(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		wsID, err := auth.ResolveTargetWorkspace(r, p, r.URL.Query().Get("workspace_id"))
 		if err != nil {
 			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
 			return
 		}
-		wsID = parsed
-	}
-	item, err := s.CreateCapability(r.Context(), CreateCapabilityInput{
-		WorkspaceID:            wsID,
-		Kind:                   body.Kind,
-		Slug:                   body.Slug,
-		Name:                   body.Name,
-		Description:            body.Description,
-		PricingUnit:            body.PricingUnit,
-		InputPriceNanoUSD:      body.InputPriceNanoUSD,
-		OutputPriceNanoUSD:     body.OutputPriceNanoUSD,
-		CacheReadPriceNanoUSD:  body.CacheReadPriceNanoUSD,
-		CacheWritePriceNanoUSD: body.CacheWritePriceNanoUSD,
-		UnitPriceNanoUSD:       body.UnitPriceNanoUSD,
-		ProcurementNanoUSD:     body.ProcurementNanoUSD,
-		RoutingStrategy:        body.RoutingStrategy,
-		SoloAutoTier:           body.SoloAutoTier,
-		SoloAutoTiers:          body.SoloAutoTiers,
-		Metadata:               body.Metadata,
-	})
-	if err != nil {
-		if errors.Is(err, ErrInvalidKind) {
-			httpx.WriteError(w, http.StatusBadRequest, "invalid_kind", err.Error())
+		if _, ok := s.requireProvidersAccess(w, r, authSvc, wsID); !ok {
 			return
 		}
-		httpx.WriteError(w, http.StatusBadRequest, "create_capability_failed", err.Error())
-		return
-	}
-	httpx.WriteJSON(w, http.StatusCreated, item)
-}
-
-func (s *Store) handleCreateRoute(w http.ResponseWriter, r *http.Request) {
-	capID, err := uuid.Parse(chi.URLParam(r, "capabilityId"))
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid capabilityId")
-		return
-	}
-	var body struct {
-		ProviderID                   string `json:"provider_id"`
-		UpstreamModel                string `json:"upstream_model"`
-		UpstreamPath                 string `json:"upstream_path"`
-		UpstreamProtocol             string `json:"upstream_protocol"`
-		ProcurementInputNanoUSD      int64  `json:"procurement_input_nano_usd"`
-		ProcurementOutputNanoUSD     int64  `json:"procurement_output_nano_usd"`
-		ProcurementCacheReadNanoUSD  int64  `json:"procurement_cache_read_nano_usd"`
-		ProcurementCacheWriteNanoUSD int64  `json:"procurement_cache_write_nano_usd"`
-		Priority                     int    `json:"priority"`
-		Weight                       int    `json:"weight"`
-	}
-	if err := httpx.DecodeJSON(w, r, &body); err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
-		return
-	}
-	provID, err := uuid.Parse(body.ProviderID)
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid provider_id")
-		return
-	}
-	id, err := s.CreateRouteWithOptions(r.Context(), CreateRouteInput{
-		CapabilityID:                 capID,
-		ProviderID:                   provID,
-		UpstreamModel:                body.UpstreamModel,
-		UpstreamPath:                 body.UpstreamPath,
-		UpstreamProtocol:             body.UpstreamProtocol,
-		ProcurementInputNanoUSD:      body.ProcurementInputNanoUSD,
-		ProcurementOutputNanoUSD:     body.ProcurementOutputNanoUSD,
-		ProcurementCacheReadNanoUSD:  body.ProcurementCacheReadNanoUSD,
-		ProcurementCacheWriteNanoUSD: body.ProcurementCacheWriteNanoUSD,
-		Priority:                     body.Priority,
-		Weight:                       body.Weight,
-	})
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "create_route_failed", err.Error())
-		return
-	}
-	httpx.WriteJSON(w, http.StatusCreated, map[string]any{"id": id})
-}
-
-func (s *Store) handleUpdateRoute(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.PrincipalFromContext(r.Context())
-	routeID, err := uuid.Parse(chi.URLParam(r, "routeId"))
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid routeId")
-		return
-	}
-	var body struct {
-		CapabilityID                 *string `json:"capability_id"`
-		UpstreamModel                *string `json:"upstream_model"`
-		UpstreamPath                 *string `json:"upstream_path"`
-		UpstreamProtocol             *string `json:"upstream_protocol"`
-		ProcurementInputNanoUSD      *int64  `json:"procurement_input_nano_usd"`
-		ProcurementOutputNanoUSD     *int64  `json:"procurement_output_nano_usd"`
-		ProcurementCacheReadNanoUSD  *int64  `json:"procurement_cache_read_nano_usd"`
-		ProcurementCacheWriteNanoUSD *int64  `json:"procurement_cache_write_nano_usd"`
-		Priority                     *int    `json:"priority"`
-		Weight                       *int    `json:"weight"`
-		IsEnabled                    *bool   `json:"is_enabled"`
-	}
-	if err := httpx.DecodeJSON(w, r, &body); err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
-		return
-	}
-	var capIDPtr *uuid.UUID
-	if body.CapabilityID != nil && strings.TrimSpace(*body.CapabilityID) != "" {
-		parsed, err := uuid.Parse(strings.TrimSpace(*body.CapabilityID))
+		items, err := s.ListProviders(r.Context(), wsID)
 		if err != nil {
-			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid capability_id")
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
 			return
 		}
-		capIDPtr = &parsed
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"providers": items})
 	}
-	if err := s.UpdateRoute(r.Context(), p.WorkspaceID, routeID, UpdateRouteInput{
-		CapabilityID:                 capIDPtr,
-		UpstreamModel:                body.UpstreamModel,
-		UpstreamPath:                 body.UpstreamPath,
-		UpstreamProtocol:             body.UpstreamProtocol,
-		ProcurementInputNanoUSD:      body.ProcurementInputNanoUSD,
-		ProcurementOutputNanoUSD:     body.ProcurementOutputNanoUSD,
-		ProcurementCacheReadNanoUSD:  body.ProcurementCacheReadNanoUSD,
-		ProcurementCacheWriteNanoUSD: body.ProcurementCacheWriteNanoUSD,
-		Priority:                     body.Priority,
-		Weight:                       body.Weight,
-		IsEnabled:                    body.IsEnabled,
-	}); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			httpx.WriteError(w, http.StatusNotFound, "not_found", "route not found")
+}
+
+func (s *Store) handleCreateProvider(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		var body struct {
+			WorkspaceID string                    `json:"workspace_id"`
+			Slug        string                    `json:"slug"`
+			Name        string                    `json:"name"`
+			Protocol    string                    `json:"protocol"`
+			BaseURL     string                    `json:"base_url"`
+			APIKey      string                    `json:"api_key"`
+			Credentials []ProviderCredentialInput `json:"credentials"`
+			Config      map[string]any            `json:"config"`
+		}
+		if err := httpx.DecodeJSON(w, r, &body); err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
 			return
 		}
-		httpx.WriteError(w, http.StatusBadRequest, "update_route_failed", err.Error())
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func (s *Store) handleDeleteRoute(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.PrincipalFromContext(r.Context())
-	routeID, err := uuid.Parse(chi.URLParam(r, "routeId"))
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid routeId")
-		return
-	}
-	if err := s.DeleteRoute(r.Context(), p.WorkspaceID, routeID); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			httpx.WriteError(w, http.StatusNotFound, "not_found", "route not found")
+		wsID, err := auth.ResolveTargetWorkspace(r, p, body.WorkspaceID)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
 			return
 		}
-		httpx.WriteError(w, http.StatusInternalServerError, "delete_route_failed", err.Error())
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func (s *Store) handleSetAppBinding(w http.ResponseWriter, r *http.Request) {
-	appID, err := uuid.Parse(chi.URLParam(r, "appId"))
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid appId")
-		return
-	}
-	capID, err := uuid.Parse(chi.URLParam(r, "capabilityId"))
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid capabilityId")
-		return
-	}
-	var body struct {
-		IsAllowed bool `json:"is_allowed"`
-		RPMLimit  *int `json:"rpm_limit"`
-	}
-	if err := httpx.DecodeJSON(w, r, &body); err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
-		return
-	}
-	if err := s.SetAppBinding(r.Context(), appID, capID, body.IsAllowed, body.RPMLimit); err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "binding_failed", err.Error())
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func (s *Store) handleTestProvider(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.PrincipalFromContext(r.Context())
-	provID, err := uuid.Parse(chi.URLParam(r, "providerId"))
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid providerId")
-		return
-	}
-	res, err := s.TestProvider(r.Context(), p.WorkspaceID, provID)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			httpx.WriteError(w, http.StatusNotFound, "not_found", "provider not found")
+		if _, ok := s.requireProvidersAccess(w, r, authSvc, wsID); !ok {
 			return
 		}
-		httpx.WriteError(w, http.StatusInternalServerError, "test_failed", err.Error())
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, res)
-}
-
-func (s *Store) handleDeleteProvider(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.PrincipalFromContext(r.Context())
-	provID, err := uuid.Parse(chi.URLParam(r, "providerId"))
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid providerId")
-		return
-	}
-	if err := s.DeleteProvider(r.Context(), p.WorkspaceID, provID); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			httpx.WriteError(w, http.StatusNotFound, "not_found", "provider not found")
+		item, err := s.CreateProvider(r.Context(), CreateProviderInput{
+			WorkspaceID: wsID,
+			Slug:        body.Slug,
+			Name:        body.Name,
+			Protocol:    body.Protocol,
+			BaseURL:     body.BaseURL,
+			APIKey:      body.APIKey,
+			Credentials: body.Credentials,
+			Config:      body.Config,
+		})
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "create_provider_failed", err.Error())
 			return
 		}
-		httpx.WriteError(w, http.StatusInternalServerError, "delete_failed", err.Error())
-		return
+		httpx.WriteJSON(w, http.StatusCreated, item)
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Store) handleDeleteCapability(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.PrincipalFromContext(r.Context())
-	capID, err := uuid.Parse(chi.URLParam(r, "capabilityId"))
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid capabilityId")
-		return
-	}
-	if err := s.DeleteCapability(r.Context(), p.WorkspaceID, capID); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			httpx.WriteError(w, http.StatusNotFound, "not_found", "capability not found")
+func (s *Store) handleListCapabilities(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		wsID, err := auth.ResolveTargetWorkspace(r, p, r.URL.Query().Get("workspace_id"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
 			return
 		}
-		httpx.WriteError(w, http.StatusInternalServerError, "delete_failed", err.Error())
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func (s *Store) handleMergeCapabilities(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.PrincipalFromContext(r.Context())
-	var body struct {
-		SourceCapabilityID string `json:"source_capability_id"`
-		TargetCapabilityID string `json:"target_capability_id"`
-	}
-	if err := httpx.DecodeJSON(w, r, &body); err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
-		return
-	}
-	srcID, err := uuid.Parse(body.SourceCapabilityID)
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid source_capability_id")
-		return
-	}
-	tgtID, err := uuid.Parse(body.TargetCapabilityID)
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid target_capability_id")
-		return
-	}
-	moved, err := s.MergeCapabilities(r.Context(), p.WorkspaceID, srcID, tgtID)
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "merge_failed", err.Error())
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "moved_routes": moved})
-}
-
-func (s *Store) handleListRoutes(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.PrincipalFromContext(r.Context())
-	items, err := s.ListRoutes(r.Context(), p.WorkspaceID)
-	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"routes": items})
-}
-
-func (s *Store) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.PrincipalFromContext(r.Context())
-	provID, err := uuid.Parse(chi.URLParam(r, "providerId"))
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid providerId")
-		return
-	}
-	var body struct {
-		Slug                *string                   `json:"slug"`
-		Name                *string                   `json:"name"`
-		BaseURL             *string                   `json:"base_url"`
-		IsEnabled           *bool                     `json:"is_enabled"`
-		APIKey              *string                   `json:"api_key"`
-		AddCredentials      []ProviderCredentialInput `json:"add_credentials"`
-		RemoveCredentialIDs []uuid.UUID               `json:"remove_credential_ids"`
-	}
-	if err := httpx.DecodeJSON(w, r, &body); err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
-		return
-	}
-	item, err := s.UpdateProvider(r.Context(), p.WorkspaceID, provID, UpdateProviderInput{
-		Slug:                body.Slug,
-		Name:                body.Name,
-		BaseURL:             body.BaseURL,
-		IsEnabled:           body.IsEnabled,
-		APIKey:              body.APIKey,
-		AddCredentials:      body.AddCredentials,
-		RemoveCredentialIDs: body.RemoveCredentialIDs,
-	})
-	if err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "providers_workspace_id_slug_key" {
-			httpx.WriteError(w, http.StatusConflict, "provider_slug_conflict", "this supplier slug is already in use")
+		if _, ok := s.requireProvidersAccess(w, r, authSvc, wsID); !ok {
 			return
 		}
-		if errors.Is(err, pgx.ErrNoRows) {
-			httpx.WriteError(w, http.StatusNotFound, "not_found", "provider not found")
+		items, err := s.ListCapabilities(r.Context(), wsID, r.URL.Query().Get("kind"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
 			return
 		}
-		httpx.WriteError(w, http.StatusBadRequest, "update_provider_failed", err.Error())
-		return
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"capabilities": items})
 	}
-	httpx.WriteJSON(w, http.StatusOK, item)
 }
 
-func (s *Store) handleUpdateCapability(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.PrincipalFromContext(r.Context())
-	capID, err := uuid.Parse(chi.URLParam(r, "capabilityId"))
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid capabilityId")
-		return
-	}
-	rawBytes, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
-		return
-	}
-	var rawMap map[string]json.RawMessage
-	if err := json.Unmarshal(rawBytes, &rawMap); err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
-		return
-	}
-	var body struct {
-		Slug                   *string `json:"slug"`
-		Name                   *string `json:"name"`
-		Description            *string `json:"description"`
-		InputPriceNanoUSD      *int64  `json:"input_price_nano_usd"`
-		OutputPriceNanoUSD     *int64  `json:"output_price_nano_usd"`
-		CacheReadPriceNanoUSD  *int64  `json:"cache_read_price_nano_usd"`
-		CacheWritePriceNanoUSD *int64  `json:"cache_write_price_nano_usd"`
-		UnitPriceNanoUSD       *int64  `json:"unit_price_nano_usd"`
-		ProcurementNanoUSD     *int64  `json:"procurement_nano_usd"`
-		RoutingStrategy        *string `json:"routing_strategy"`
-		SoloAutoTier           *int    `json:"solo_auto_tier"`
-		SoloAutoTiers          []int   `json:"solo_auto_tiers"`
-		IsEnabled              *bool   `json:"is_enabled"`
-	}
-	if err := json.Unmarshal(rawBytes, &body); err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
-		return
-	}
-
-	clearTier := false
-	if rawTier, has := rawMap["solo_auto_tier"]; has && string(rawTier) == "null" {
-		clearTier = true
-	}
-	_, setTiers := rawMap["solo_auto_tiers"]
-
-	item, err := s.UpdateCapability(r.Context(), p.WorkspaceID, capID, UpdateCapabilityInput{
-		Slug:                   body.Slug,
-		Name:                   body.Name,
-		Description:            body.Description,
-		InputPriceNanoUSD:      body.InputPriceNanoUSD,
-		OutputPriceNanoUSD:     body.OutputPriceNanoUSD,
-		CacheReadPriceNanoUSD:  body.CacheReadPriceNanoUSD,
-		CacheWritePriceNanoUSD: body.CacheWritePriceNanoUSD,
-		UnitPriceNanoUSD:       body.UnitPriceNanoUSD,
-		ProcurementNanoUSD:     body.ProcurementNanoUSD,
-		RoutingStrategy:        body.RoutingStrategy,
-		SoloAutoTier:           body.SoloAutoTier,
-		ClearSoloAutoTier:      clearTier,
-		SoloAutoTiers:          body.SoloAutoTiers,
-		SetSoloAutoTiers:       setTiers,
-		IsEnabled:              body.IsEnabled,
-	})
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			httpx.WriteError(w, http.StatusNotFound, "not_found", "capability not found")
+func (s *Store) handleCreateCapability(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		var body struct {
+			WorkspaceID            string         `json:"workspace_id"`
+			Kind                   string         `json:"kind"`
+			Slug                   string         `json:"slug"`
+			Name                   string         `json:"name"`
+			Description            string         `json:"description"`
+			PricingUnit            string         `json:"pricing_unit"`
+			InputPriceNanoUSD      int64          `json:"input_price_nano_usd"`
+			OutputPriceNanoUSD     int64          `json:"output_price_nano_usd"`
+			CacheReadPriceNanoUSD  int64          `json:"cache_read_price_nano_usd"`
+			CacheWritePriceNanoUSD int64          `json:"cache_write_price_nano_usd"`
+			UnitPriceNanoUSD       int64          `json:"unit_price_nano_usd"`
+			ProcurementNanoUSD     int64          `json:"procurement_nano_usd"`
+			RoutingStrategy        string         `json:"routing_strategy"`
+			SoloAutoTier           *int           `json:"solo_auto_tier"`
+			SoloAutoTiers          []int          `json:"solo_auto_tiers"`
+			Metadata               map[string]any `json:"metadata"`
+		}
+		if err := httpx.DecodeJSON(w, r, &body); err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
 			return
 		}
-		httpx.WriteError(w, http.StatusBadRequest, "update_capability_failed", err.Error())
-		return
+		wsID, err := auth.ResolveTargetWorkspace(r, p, body.WorkspaceID)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
+			return
+		}
+		if _, ok := s.requireProvidersAccess(w, r, authSvc, wsID); !ok {
+			return
+		}
+		item, err := s.CreateCapability(r.Context(), CreateCapabilityInput{
+			WorkspaceID:            wsID,
+			Kind:                   body.Kind,
+			Slug:                   body.Slug,
+			Name:                   body.Name,
+			Description:            body.Description,
+			PricingUnit:            body.PricingUnit,
+			InputPriceNanoUSD:      body.InputPriceNanoUSD,
+			OutputPriceNanoUSD:     body.OutputPriceNanoUSD,
+			CacheReadPriceNanoUSD:  body.CacheReadPriceNanoUSD,
+			CacheWritePriceNanoUSD: body.CacheWritePriceNanoUSD,
+			UnitPriceNanoUSD:       body.UnitPriceNanoUSD,
+			ProcurementNanoUSD:     body.ProcurementNanoUSD,
+			RoutingStrategy:        body.RoutingStrategy,
+			SoloAutoTier:           body.SoloAutoTier,
+			SoloAutoTiers:          body.SoloAutoTiers,
+			Metadata:               body.Metadata,
+		})
+		if err != nil {
+			if errors.Is(err, ErrInvalidKind) {
+				httpx.WriteError(w, http.StatusBadRequest, "invalid_kind", err.Error())
+				return
+			}
+			httpx.WriteError(w, http.StatusBadRequest, "create_capability_failed", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusCreated, item)
 	}
-	httpx.WriteJSON(w, http.StatusOK, item)
+}
+
+func (s *Store) handleCreateRoute(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		capID, err := uuid.Parse(chi.URLParam(r, "capabilityId"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid capabilityId")
+			return
+		}
+		wsID, ok := s.workspaceForTableID(w, r, `SELECT workspace_id FROM capabilities WHERE id = $1`, capID, "capability not found")
+		if !ok {
+			return
+		}
+		if _, ok := s.requireProvidersAccess(w, r, authSvc, wsID); !ok {
+			return
+		}
+		var body struct {
+			ProviderID                   string `json:"provider_id"`
+			UpstreamModel                string `json:"upstream_model"`
+			UpstreamPath                 string `json:"upstream_path"`
+			UpstreamProtocol             string `json:"upstream_protocol"`
+			ProcurementInputNanoUSD      int64  `json:"procurement_input_nano_usd"`
+			ProcurementOutputNanoUSD     int64  `json:"procurement_output_nano_usd"`
+			ProcurementCacheReadNanoUSD  int64  `json:"procurement_cache_read_nano_usd"`
+			ProcurementCacheWriteNanoUSD int64  `json:"procurement_cache_write_nano_usd"`
+			Priority                     int    `json:"priority"`
+			Weight                       int    `json:"weight"`
+		}
+		if err := httpx.DecodeJSON(w, r, &body); err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		provID, err := uuid.Parse(body.ProviderID)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid provider_id")
+			return
+		}
+		provWS, ok := s.workspaceForTableID(w, r, `SELECT workspace_id FROM providers WHERE id = $1`, provID, "provider not found")
+		if !ok {
+			return
+		}
+		if provWS != wsID {
+			httpx.WriteError(w, http.StatusForbidden, "forbidden", "provider belongs to another workspace")
+			return
+		}
+		id, err := s.CreateRouteWithOptions(r.Context(), CreateRouteInput{
+			CapabilityID:                 capID,
+			ProviderID:                   provID,
+			UpstreamModel:                body.UpstreamModel,
+			UpstreamPath:                 body.UpstreamPath,
+			UpstreamProtocol:             body.UpstreamProtocol,
+			ProcurementInputNanoUSD:      body.ProcurementInputNanoUSD,
+			ProcurementOutputNanoUSD:     body.ProcurementOutputNanoUSD,
+			ProcurementCacheReadNanoUSD:  body.ProcurementCacheReadNanoUSD,
+			ProcurementCacheWriteNanoUSD: body.ProcurementCacheWriteNanoUSD,
+			Priority:                     body.Priority,
+			Weight:                       body.Weight,
+		})
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "create_route_failed", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusCreated, map[string]any{"id": id})
+	}
+}
+
+func (s *Store) handleUpdateRoute(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		routeID, err := uuid.Parse(chi.URLParam(r, "routeId"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid routeId")
+			return
+		}
+		wsID, ok := s.workspaceForTableID(w, r, `SELECT c.workspace_id FROM capability_routes r JOIN capabilities c ON c.id = r.capability_id WHERE r.id = $1`, routeID, "route not found")
+		if !ok {
+			return
+		}
+		if _, ok := s.requireProvidersAccess(w, r, authSvc, wsID); !ok {
+			return
+		}
+		var body struct {
+			CapabilityID                 *string `json:"capability_id"`
+			UpstreamModel                *string `json:"upstream_model"`
+			UpstreamPath                 *string `json:"upstream_path"`
+			UpstreamProtocol             *string `json:"upstream_protocol"`
+			ProcurementInputNanoUSD      *int64  `json:"procurement_input_nano_usd"`
+			ProcurementOutputNanoUSD     *int64  `json:"procurement_output_nano_usd"`
+			ProcurementCacheReadNanoUSD  *int64  `json:"procurement_cache_read_nano_usd"`
+			ProcurementCacheWriteNanoUSD *int64  `json:"procurement_cache_write_nano_usd"`
+			Priority                     *int    `json:"priority"`
+			Weight                       *int    `json:"weight"`
+			IsEnabled                    *bool   `json:"is_enabled"`
+		}
+		if err := httpx.DecodeJSON(w, r, &body); err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		var capIDPtr *uuid.UUID
+		if body.CapabilityID != nil && strings.TrimSpace(*body.CapabilityID) != "" {
+			parsed, err := uuid.Parse(strings.TrimSpace(*body.CapabilityID))
+			if err != nil {
+				httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid capability_id")
+				return
+			}
+			capIDPtr = &parsed
+		}
+		if err := s.UpdateRoute(r.Context(), wsID, routeID, UpdateRouteInput{
+			CapabilityID:                 capIDPtr,
+			UpstreamModel:                body.UpstreamModel,
+			UpstreamPath:                 body.UpstreamPath,
+			UpstreamProtocol:             body.UpstreamProtocol,
+			ProcurementInputNanoUSD:      body.ProcurementInputNanoUSD,
+			ProcurementOutputNanoUSD:     body.ProcurementOutputNanoUSD,
+			ProcurementCacheReadNanoUSD:  body.ProcurementCacheReadNanoUSD,
+			ProcurementCacheWriteNanoUSD: body.ProcurementCacheWriteNanoUSD,
+			Priority:                     body.Priority,
+			Weight:                       body.Weight,
+			IsEnabled:                    body.IsEnabled,
+		}); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				httpx.WriteError(w, http.StatusNotFound, "not_found", "route not found")
+				return
+			}
+			httpx.WriteError(w, http.StatusBadRequest, "update_route_failed", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}
+}
+
+func (s *Store) handleDeleteRoute(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		routeID, err := uuid.Parse(chi.URLParam(r, "routeId"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid routeId")
+			return
+		}
+		wsID, ok := s.workspaceForTableID(w, r, `SELECT c.workspace_id FROM capability_routes r JOIN capabilities c ON c.id = r.capability_id WHERE r.id = $1`, routeID, "route not found")
+		if !ok {
+			return
+		}
+		if _, ok := s.requireProvidersAccess(w, r, authSvc, wsID); !ok {
+			return
+		}
+		if err := s.DeleteRoute(r.Context(), wsID, routeID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				httpx.WriteError(w, http.StatusNotFound, "not_found", "route not found")
+				return
+			}
+			httpx.WriteError(w, http.StatusInternalServerError, "delete_route_failed", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}
+}
+
+func (s *Store) handleSetAppBinding(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		appID, err := uuid.Parse(chi.URLParam(r, "appId"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid appId")
+			return
+		}
+		capID, err := uuid.Parse(chi.URLParam(r, "capabilityId"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid capabilityId")
+			return
+		}
+		wsID, ok := s.workspaceForTableID(w, r, `SELECT workspace_id FROM apps WHERE id = $1`, appID, "app not found")
+		if !ok {
+			return
+		}
+		if _, ok := s.requireProvidersAccess(w, r, authSvc, wsID); !ok {
+			return
+		}
+		capWS, ok := s.workspaceForTableID(w, r, `SELECT workspace_id FROM capabilities WHERE id = $1`, capID, "capability not found")
+		if !ok {
+			return
+		}
+		if capWS != wsID {
+			httpx.WriteError(w, http.StatusForbidden, "forbidden", "capability belongs to another workspace")
+			return
+		}
+		var body struct {
+			IsAllowed bool `json:"is_allowed"`
+			RPMLimit  *int `json:"rpm_limit"`
+		}
+		if err := httpx.DecodeJSON(w, r, &body); err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		if err := s.SetAppBinding(r.Context(), appID, capID, body.IsAllowed, body.RPMLimit); err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "binding_failed", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}
+}
+
+func (s *Store) handleTestProvider(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		provID, err := uuid.Parse(chi.URLParam(r, "providerId"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid providerId")
+			return
+		}
+		wsID, ok := s.workspaceForTableID(w, r, `SELECT workspace_id FROM providers WHERE id = $1`, provID, "provider not found")
+		if !ok {
+			return
+		}
+		if _, ok := s.requireProvidersAccess(w, r, authSvc, wsID); !ok {
+			return
+		}
+		res, err := s.TestProvider(r.Context(), wsID, provID)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				httpx.WriteError(w, http.StatusNotFound, "not_found", "provider not found")
+				return
+			}
+			httpx.WriteError(w, http.StatusInternalServerError, "test_failed", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, res)
+	}
+}
+
+func (s *Store) handleDeleteProvider(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		provID, err := uuid.Parse(chi.URLParam(r, "providerId"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid providerId")
+			return
+		}
+		wsID, ok := s.workspaceForTableID(w, r, `SELECT workspace_id FROM providers WHERE id = $1`, provID, "provider not found")
+		if !ok {
+			return
+		}
+		if _, ok := s.requireProvidersAccess(w, r, authSvc, wsID); !ok {
+			return
+		}
+		if err := s.DeleteProvider(r.Context(), wsID, provID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				httpx.WriteError(w, http.StatusNotFound, "not_found", "provider not found")
+				return
+			}
+			httpx.WriteError(w, http.StatusInternalServerError, "delete_failed", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}
+}
+
+func (s *Store) handleDeleteCapability(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		capID, err := uuid.Parse(chi.URLParam(r, "capabilityId"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid capabilityId")
+			return
+		}
+		wsID, ok := s.workspaceForTableID(w, r, `SELECT workspace_id FROM capabilities WHERE id = $1`, capID, "capability not found")
+		if !ok {
+			return
+		}
+		if _, ok := s.requireProvidersAccess(w, r, authSvc, wsID); !ok {
+			return
+		}
+		if err := s.DeleteCapability(r.Context(), wsID, capID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				httpx.WriteError(w, http.StatusNotFound, "not_found", "capability not found")
+				return
+			}
+			httpx.WriteError(w, http.StatusInternalServerError, "delete_failed", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}
+}
+
+func (s *Store) handleMergeCapabilities(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			SourceCapabilityID string `json:"source_capability_id"`
+			TargetCapabilityID string `json:"target_capability_id"`
+		}
+		if err := httpx.DecodeJSON(w, r, &body); err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		srcID, err := uuid.Parse(body.SourceCapabilityID)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid source_capability_id")
+			return
+		}
+		tgtID, err := uuid.Parse(body.TargetCapabilityID)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid target_capability_id")
+			return
+		}
+		wsID, ok := s.workspaceForTableID(w, r, `SELECT workspace_id FROM capabilities WHERE id = $1`, srcID, "source capability not found")
+		if !ok {
+			return
+		}
+		if _, ok := s.requireProvidersAccess(w, r, authSvc, wsID); !ok {
+			return
+		}
+		tgtWS, ok := s.workspaceForTableID(w, r, `SELECT workspace_id FROM capabilities WHERE id = $1`, tgtID, "target capability not found")
+		if !ok {
+			return
+		}
+		if tgtWS != wsID {
+			httpx.WriteError(w, http.StatusForbidden, "forbidden", "capabilities belong to different workspaces")
+			return
+		}
+		moved, err := s.MergeCapabilities(r.Context(), wsID, srcID, tgtID)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "merge_failed", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "moved_routes": moved})
+	}
+}
+
+func (s *Store) handleListRoutes(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		wsID, err := auth.ResolveTargetWorkspace(r, p, r.URL.Query().Get("workspace_id"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
+			return
+		}
+		if _, ok := s.requireProvidersAccess(w, r, authSvc, wsID); !ok {
+			return
+		}
+		items, err := s.ListRoutes(r.Context(), wsID)
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"routes": items})
+	}
+}
+
+func (s *Store) handleUpdateProvider(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		provID, err := uuid.Parse(chi.URLParam(r, "providerId"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid providerId")
+			return
+		}
+		wsID, ok := s.workspaceForTableID(w, r, `SELECT workspace_id FROM providers WHERE id = $1`, provID, "provider not found")
+		if !ok {
+			return
+		}
+		if _, ok := s.requireProvidersAccess(w, r, authSvc, wsID); !ok {
+			return
+		}
+		var body struct {
+			Slug                *string                   `json:"slug"`
+			Name                *string                   `json:"name"`
+			BaseURL             *string                   `json:"base_url"`
+			IsEnabled           *bool                     `json:"is_enabled"`
+			APIKey              *string                   `json:"api_key"`
+			AddCredentials      []ProviderCredentialInput `json:"add_credentials"`
+			RemoveCredentialIDs []uuid.UUID               `json:"remove_credential_ids"`
+		}
+		if err := httpx.DecodeJSON(w, r, &body); err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		item, err := s.UpdateProvider(r.Context(), wsID, provID, UpdateProviderInput{
+			Slug:                body.Slug,
+			Name:                body.Name,
+			BaseURL:             body.BaseURL,
+			IsEnabled:           body.IsEnabled,
+			APIKey:              body.APIKey,
+			AddCredentials:      body.AddCredentials,
+			RemoveCredentialIDs: body.RemoveCredentialIDs,
+		})
+		if err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "providers_workspace_id_slug_key" {
+				httpx.WriteError(w, http.StatusConflict, "provider_slug_conflict", "this supplier slug is already in use")
+				return
+			}
+			if errors.Is(err, pgx.ErrNoRows) {
+				httpx.WriteError(w, http.StatusNotFound, "not_found", "provider not found")
+				return
+			}
+			httpx.WriteError(w, http.StatusBadRequest, "update_provider_failed", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, item)
+	}
+}
+
+func (s *Store) handleUpdateCapability(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		capID, err := uuid.Parse(chi.URLParam(r, "capabilityId"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid capabilityId")
+			return
+		}
+		wsID, ok := s.workspaceForTableID(w, r, `SELECT workspace_id FROM capabilities WHERE id = $1`, capID, "capability not found")
+		if !ok {
+			return
+		}
+		if _, ok := s.requireProvidersAccess(w, r, authSvc, wsID); !ok {
+			return
+		}
+		rawBytes, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		var rawMap map[string]json.RawMessage
+		if err := json.Unmarshal(rawBytes, &rawMap); err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		var body struct {
+			Slug                   *string `json:"slug"`
+			Name                   *string `json:"name"`
+			Description            *string `json:"description"`
+			InputPriceNanoUSD      *int64  `json:"input_price_nano_usd"`
+			OutputPriceNanoUSD     *int64  `json:"output_price_nano_usd"`
+			CacheReadPriceNanoUSD  *int64  `json:"cache_read_price_nano_usd"`
+			CacheWritePriceNanoUSD *int64  `json:"cache_write_price_nano_usd"`
+			UnitPriceNanoUSD       *int64  `json:"unit_price_nano_usd"`
+			ProcurementNanoUSD     *int64  `json:"procurement_nano_usd"`
+			RoutingStrategy        *string `json:"routing_strategy"`
+			SoloAutoTier           *int    `json:"solo_auto_tier"`
+			SoloAutoTiers          []int   `json:"solo_auto_tiers"`
+			IsEnabled              *bool   `json:"is_enabled"`
+		}
+		if err := json.Unmarshal(rawBytes, &body); err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+
+		clearTier := false
+		if rawTier, has := rawMap["solo_auto_tier"]; has && string(rawTier) == "null" {
+			clearTier = true
+		}
+		_, setTiers := rawMap["solo_auto_tiers"]
+
+		item, err := s.UpdateCapability(r.Context(), wsID, capID, UpdateCapabilityInput{
+			Slug:                   body.Slug,
+			Name:                   body.Name,
+			Description:            body.Description,
+			InputPriceNanoUSD:      body.InputPriceNanoUSD,
+			OutputPriceNanoUSD:     body.OutputPriceNanoUSD,
+			CacheReadPriceNanoUSD:  body.CacheReadPriceNanoUSD,
+			CacheWritePriceNanoUSD: body.CacheWritePriceNanoUSD,
+			UnitPriceNanoUSD:       body.UnitPriceNanoUSD,
+			ProcurementNanoUSD:     body.ProcurementNanoUSD,
+			RoutingStrategy:        body.RoutingStrategy,
+			SoloAutoTier:           body.SoloAutoTier,
+			ClearSoloAutoTier:      clearTier,
+			SoloAutoTiers:          body.SoloAutoTiers,
+			SetSoloAutoTiers:       setTiers,
+			IsEnabled:              body.IsEnabled,
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				httpx.WriteError(w, http.StatusNotFound, "not_found", "capability not found")
+				return
+			}
+			httpx.WriteError(w, http.StatusBadRequest, "update_capability_failed", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, item)
+	}
 }
 
 func (s *Store) handlePortalCapabilities(w http.ResponseWriter, r *http.Request) {

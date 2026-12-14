@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import type { Principal, PortalContext } from '~/composables/useSoloApi'
 
-const { api, hasPermission, logout } = useSoloApi()
+const { api, hasPermission, canAccessAdmin, refreshAuth, workspaceSlug, setWorkspaceSlug, memberships, activeWorkspaceRole, logout } = useSoloApi()
 const { t, isZh, toggleLocale } = useI18nText()
 const route = useRoute()
 const router = useRouter()
 
 const user = ref<Principal | null>(null)
 const workspace = ref<PortalContext | null>(null)
+const accessibleWorkspaces = ref<Array<{ id: string; slug: string; name: string }>>([])
 const sidebarOpen = ref(false)
 
 const navGroups = computed(() => {
@@ -66,14 +67,55 @@ function isActive(to: string) {
   return route.path.startsWith(to)
 }
 
+async function loadShellWorkspaces(meUser: Principal) {
+  try {
+    if (meUser.system_role === 'owner' || hasPermission(meUser, 'workspaces:manage')) {
+      const res = await api<{ workspaces: Array<{ id: string; slug: string; name: string }> }>('/api/v1/workspaces')
+      if (res.workspaces?.length) {
+        accessibleWorkspaces.value = res.workspaces
+        return
+      }
+    }
+  } catch {
+    // fallback to user's memberships list
+  }
+  if (memberships.value.length) {
+    accessibleWorkspaces.value = memberships.value.map(m => ({
+      id: m.workspace_id,
+      slug: m.workspace_slug,
+      name: m.workspace_name,
+    }))
+  } else if (workspace.value) {
+    accessibleWorkspaces.value = [{
+      id: workspace.value.workspace_id,
+      slug: workspace.value.slug,
+      name: workspace.value.name,
+    }]
+  }
+}
+
+async function handleSwitchWorkspace(newSlug: string) {
+  setWorkspaceSlug(newSlug)
+  const me = await refreshAuth()
+  user.value = me.user
+  workspace.value = me.workspace
+  await loadShellWorkspaces(me.user)
+  await router.replace(route.fullPath)
+}
+
 onMounted(async () => {
   try {
-    const me = await api<{ user: Principal; workspace: PortalContext }>('/api/v1/auth/me')
+    const me = await refreshAuth()
     user.value = me.user
     workspace.value = me.workspace
-    if (me.user.system_role !== 'owner' && me.user.system_role !== 'admin') {
+    if (!canAccessAdmin(me.user)) {
       await router.replace('/')
+      return
     }
+    if (!workspaceSlug.value && me.workspace?.slug) {
+      setWorkspaceSlug(me.workspace.slug)
+    }
+    await loadShellWorkspaces(me.user)
   } catch {
     await router.replace('/login')
   }
@@ -154,6 +196,17 @@ async function handleLogout() {
         <div class="flex items-center gap-3">
           <UButton class="lg:hidden" icon="i-lucide-menu" variant="ghost" color="neutral" size="sm" @click="sidebarOpen = true" />
           <div class="flex items-center gap-2">
+            <select
+              v-if="accessibleWorkspaces.length > 1"
+              :value="workspace?.slug || workspaceSlug"
+              class="console-select text-xs py-1 px-2"
+              data-testid="workspace-switcher"
+              @change="handleSwitchWorkspace(($event.target as HTMLSelectElement).value)"
+            >
+              <option v-for="ws in accessibleWorkspaces" :key="ws.id" :value="ws.slug">
+                {{ ws.name }} ({{ ws.slug }})
+              </option>
+            </select>
             <UBadge color="primary" variant="subtle" size="sm">
               {{ workspace?.is_default ? (isZh ? '主域名默认空间' : 'Default Workspace') : workspace?.slug }}
             </UBadge>
@@ -171,7 +224,7 @@ async function handleLogout() {
             </div>
             <div class="hidden sm:block text-left leading-tight">
               <div class="text-xs font-medium text-slate-800">{{ user?.display_name || user?.email }}</div>
-              <div class="text-[10px] text-slate-400 uppercase">{{ user?.system_role }}</div>
+              <div class="text-[10px] text-slate-400 uppercase">{{ activeWorkspaceRole || user?.system_role }}</div>
             </div>
             <UButton size="xs" variant="ghost" color="error" icon="i-lucide-log-out" @click="handleLogout" />
           </div>
