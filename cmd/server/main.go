@@ -51,6 +51,11 @@ func main() {
 
 	authSvc := auth.NewService(pool)
 	ledger := billing.NewLedger(pool)
+	recoveryDone := make(chan struct{})
+	go func() {
+		defer close(recoveryDone)
+		ledger.RunHoldRecovery(ctx)
+	}()
 	accountHandler := account.NewHandler(pool)
 	runtimeHandler := account.NewRuntimeHandler(pool, authSvc, ledger)
 	capStore := capability.NewStore(pool, cfg.MasterEncryptionKey)
@@ -105,6 +110,7 @@ func main() {
 		slog.Error("graceful shutdown failed", "error", err)
 	}
 	analyticsWriter.Close(shutdownCtx)
+	<-recoveryDone
 }
 
 func corsMiddleware(next http.Handler) http.Handler {

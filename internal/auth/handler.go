@@ -265,6 +265,10 @@ func (s *Service) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
+	if body.DailyLimitNanoUSD != nil && *body.DailyLimitNanoUSD < 0 {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "daily_limit_nano_usd must be non-negative")
+		return
+	}
 	if body.Name == "" {
 		body.Name = "default-key"
 	}

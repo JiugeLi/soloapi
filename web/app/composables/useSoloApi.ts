@@ -85,9 +85,9 @@ export function useSoloApi() {
     return user.system_role === 'admin' && Array.isArray(user.system_permissions) && user.system_permissions.includes(perm)
   }
 
-  function formatNanoUSD(nano: number | undefined | null): string {
+  function formatNanoUSD(nano: number | undefined | null, precision = 4): string {
     const val = Number(nano || 0) / 1_000_000_000
-    return `$${val.toFixed(4)}`
+    return `$${val.toFixed(precision)}`
   }
 
   async function logout() {

@@ -56,10 +56,10 @@ async function submit() {
       <div class="flex items-center justify-between">
         <div class="flex items-center gap-2.5">
           <div class="w-9 h-9 rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white flex items-center justify-center font-bold shadow-sm">
-            M
+            S
           </div>
           <div>
-            <div class="font-bold text-slate-900">{{ portal?.solomux_config?.brand_name || 'SoloMux' }}</div>
+            <div class="font-bold text-slate-900">{{ (portal?.solomux_config?.brand_name && portal.solomux_config.brand_name !== 'SoloMux') ? portal.solomux_config.brand_name : 'SoloAPI' }}</div>
             <div class="text-xs text-slate-500">{{ portal?.name || 'Workspace' }}</div>
           </div>
         </div>

@@ -76,10 +76,10 @@ async function handleLogout() {
     <aside class="hidden lg:flex fixed inset-y-0 left-0 z-20 w-[224px] flex-col border-r border-slate-200/80 bg-white shadow-sm">
       <div class="h-14 px-4 flex items-center gap-2.5 border-b border-slate-100">
         <div class="w-8 h-8 rounded-lg bg-gradient-to-br from-blue-600 to-indigo-600 text-white flex items-center justify-center font-bold text-sm shadow-sm">
-          M
+          S
         </div>
         <div class="min-w-0">
-          <div class="font-semibold text-sm text-slate-900 truncate">{{ workspace?.solomux_config?.brand_name || 'SoloMux' }}</div>
+          <div class="font-semibold text-sm text-slate-900 truncate">{{ (workspace?.solomux_config?.brand_name && workspace.solomux_config.brand_name !== 'SoloMux') ? workspace.solomux_config.brand_name : 'SoloAPI' }}</div>
           <div class="text-[11px] text-slate-400 truncate">{{ workspace?.name || 'Workspace' }}</div>
         </div>
       </div>
@@ -112,7 +112,7 @@ async function handleLogout() {
     </aside>
 
     <!-- Mobile Slideover -->
-    <USlideover v-model:open="sidebarOpen" side="left" :title="workspace?.solomux_config?.brand_name || 'SoloMux'">
+    <USlideover v-model:open="sidebarOpen" side="left" :title="(workspace?.solomux_config?.brand_name && workspace.solomux_config.brand_name !== 'SoloMux') ? workspace.solomux_config.brand_name : 'SoloAPI'">
       <template #body>
         <nav class="space-y-4">
           <div v-for="group in navGroups" :key="group.key" class="space-y-1">
@@ -137,7 +137,7 @@ async function handleLogout() {
       <header class="sticky top-0 z-10 h-14 bg-white/90 backdrop-blur border-b border-slate-200/80 px-4 sm:px-6 flex items-center justify-between">
         <div class="flex items-center gap-3">
           <UButton class="lg:hidden" icon="i-lucide-menu" variant="ghost" color="neutral" size="sm" @click="sidebarOpen = true" />
-          <UBadge color="primary" variant="subtle" size="sm">{{ workspace?.name || 'SoloMux' }}</UBadge>
+          <UBadge color="primary" variant="subtle" size="sm">{{ workspace?.name || 'SoloAPI' }}</UBadge>
           <span v-if="workspace?.solomux_config?.announcement" class="hidden md:inline text-xs text-slate-500 truncate max-w-md">
             {{ workspace.solomux_config.announcement }}
           </span>

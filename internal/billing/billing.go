@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -23,7 +24,9 @@ var (
 	ErrInsufficientBalance = errors.New("insufficient wallet balance")
 	ErrHoldNotFound        = errors.New("wallet hold not found")
 	ErrHoldNotActive       = errors.New("wallet hold is not active")
+	ErrHoldKeyConflict     = errors.New("idempotency key belongs to another hold")
 	ErrBudgetExceeded      = errors.New("task hold budget exceeded")
+	ErrDailyLimitExceeded  = errors.New("API key daily spend limit exceeded")
 	ErrInvalidAmount       = errors.New("amount must be positive")
 	ErrRedeemInvalid       = errors.New("redemption code is invalid, expired, or exhausted")
 )
@@ -38,49 +41,51 @@ const (
 
 // Wallet represents a user's authoritative balance inside a specific workspace+app.
 type Wallet struct {
-	ID              uuid.UUID `json:"id"`
-	WorkspaceID     uuid.UUID `json:"workspace_id"`
-	AppID           uuid.UUID `json:"app_id"`
-	UserID          uuid.UUID `json:"user_id"`
-	BalanceNanoUSD  int64     `json:"balance_nano_usd"`
-	ReservedNanoUSD int64     `json:"reserved_nano_usd"`
-	AvailableNanoUSD int64    `json:"available_nano_usd"`
-	UpdatedAt       time.Time `json:"updated_at"`
+	ID               uuid.UUID `json:"id"`
+	WorkspaceID      uuid.UUID `json:"workspace_id"`
+	AppID            uuid.UUID `json:"app_id"`
+	UserID           uuid.UUID `json:"user_id"`
+	BalanceNanoUSD   int64     `json:"balance_nano_usd"`
+	ReservedNanoUSD  int64     `json:"reserved_nano_usd"`
+	AvailableNanoUSD int64     `json:"available_nano_usd"`
+	UpdatedAt        time.Time `json:"updated_at"`
 }
 
 // LedgerEntry is an immutable append-only accounting record.
 type LedgerEntry struct {
-	ID                   uuid.UUID       `json:"id"`
-	WalletID             uuid.UUID       `json:"wallet_id"`
-	WorkspaceID          uuid.UUID       `json:"workspace_id"`
-	AppID                uuid.UUID       `json:"app_id"`
-	UserID               uuid.UUID       `json:"user_id"`
-	EntryType            string          `json:"entry_type"`
-	AmountNanoUSD        int64           `json:"amount_nano_usd"`
-	BalanceAfterNanoUSD  int64           `json:"balance_after_nano_usd"`
-	IdempotencyKey       string          `json:"idempotency_key"`
-	ReferenceType        string          `json:"reference_type"`
-	ReferenceID          string          `json:"reference_id"`
-	Metadata             json.RawMessage `json:"metadata"`
-	CreatedAt            time.Time       `json:"created_at"`
+	ID                  uuid.UUID       `json:"id"`
+	WalletID            uuid.UUID       `json:"wallet_id"`
+	WorkspaceID         uuid.UUID       `json:"workspace_id"`
+	AppID               uuid.UUID       `json:"app_id"`
+	UserID              uuid.UUID       `json:"user_id"`
+	EntryType           string          `json:"entry_type"`
+	AmountNanoUSD       int64           `json:"amount_nano_usd"`
+	BalanceAfterNanoUSD int64           `json:"balance_after_nano_usd"`
+	IdempotencyKey      string          `json:"idempotency_key"`
+	ReferenceType       string          `json:"reference_type"`
+	ReferenceID         string          `json:"reference_id"`
+	Metadata            json.RawMessage `json:"metadata"`
+	CreatedAt           time.Time       `json:"created_at"`
 }
 
 // WalletHold represents a request or task budget reservation.
 type WalletHold struct {
-	ID              uuid.UUID `json:"id"`
-	WalletID        uuid.UUID `json:"wallet_id"`
-	WorkspaceID     uuid.UUID `json:"workspace_id"`
-	AppID           uuid.UUID `json:"app_id"`
-	UserID          uuid.UUID `json:"user_id"`
-	HoldType        HoldType  `json:"hold_type"`
-	IdempotencyKey  string    `json:"idempotency_key"`
-	ReservedNanoUSD int64     `json:"reserved_nano_usd"`
-	ConsumedNanoUSD int64     `json:"consumed_nano_usd"`
-	ActualNanoUSD   int64     `json:"actual_nano_usd"`
-	Status          string    `json:"status"`
-	ExpiresAt       time.Time `json:"expires_at"`
+	APIKeyID        *uuid.UUID `json:"api_key_id,omitempty"`
+	pendingCharge   *int64
+	ID              uuid.UUID  `json:"id"`
+	WalletID        uuid.UUID  `json:"wallet_id"`
+	WorkspaceID     uuid.UUID  `json:"workspace_id"`
+	AppID           uuid.UUID  `json:"app_id"`
+	UserID          uuid.UUID  `json:"user_id"`
+	HoldType        HoldType   `json:"hold_type"`
+	IdempotencyKey  string     `json:"idempotency_key"`
+	ReservedNanoUSD int64      `json:"reserved_nano_usd"`
+	ConsumedNanoUSD int64      `json:"consumed_nano_usd"`
+	ActualNanoUSD   int64      `json:"actual_nano_usd"`
+	Status          string     `json:"status"`
+	ExpiresAt       time.Time  `json:"expires_at"`
 	SettledAt       *time.Time `json:"settled_at,omitempty"`
-	CreatedAt       time.Time `json:"created_at"`
+	CreatedAt       time.Time  `json:"created_at"`
 }
 
 // Ledger encapsulates all atomic PostgreSQL wallet and ledger operations.
@@ -246,13 +251,14 @@ func creditInTx(ctx context.Context, tx pgx.Tx, walletID uuid.UUID, in CreditInp
 
 // ReserveInput specifies a pre-authorization hold for a single request or a task budget.
 type ReserveInput struct {
-	WorkspaceID     uuid.UUID
-	AppID           uuid.UUID
-	UserID          uuid.UUID
-	HoldType        HoldType
-	AmountNanoUSD   int64
-	IdempotencyKey  string
-	TTL             time.Duration
+	APIKeyID       uuid.UUID
+	WorkspaceID    uuid.UUID
+	AppID          uuid.UUID
+	UserID         uuid.UUID
+	HoldType       HoldType
+	AmountNanoUSD  int64
+	IdempotencyKey string
+	TTL            time.Duration
 }
 
 // Reserve atomically locks the wallet row, checks available balance, and creates a hold.
@@ -270,15 +276,35 @@ func (l *Ledger) Reserve(ctx context.Context, in ReserveInput) (WalletHold, erro
 		if in.HoldType == HoldTask {
 			in.TTL = 30 * time.Minute
 		} else {
-			in.TTL = 5 * time.Minute
+			in.TTL = requestHoldTTL
 		}
 	}
 
 	var hold WalletHold
 	err := db.WithTx(ctx, l.pool, func(tx pgx.Tx) error {
-		// Fast idempotency check
-		existing, err := scanHoldByKey(ctx, tx, in.IdempotencyKey)
+		walletID, err := EnsureWalletTx(ctx, tx, in.WorkspaceID, in.AppID, in.UserID)
+		if err != nil {
+			return err
+		}
+
+		var balance, reserved int64
+		var createdAt time.Time
+		if err := tx.QueryRow(ctx, `
+			SELECT balance_nano_usd, reserved_nano_usd, clock_timestamp()
+			FROM wallets WHERE id = $1 FOR UPDATE
+		`, walletID).Scan(&balance, &reserved, &createdAt); err != nil {
+			return fmt.Errorf("lock wallet for reserve: %w", err)
+		}
+
+		var keyID *uuid.UUID
+		if in.APIKeyID != uuid.Nil {
+			keyID = &in.APIKeyID
+		}
+		existing, err := scanWalletHold(tx.QueryRow(ctx, `SELECT `+walletHoldColumns+` FROM wallet_holds WHERE idempotency_key = $1`, in.IdempotencyKey))
 		if err == nil {
+			if existing.WalletID != walletID || existing.HoldType != in.HoldType || existing.ReservedNanoUSD != in.AmountNanoUSD || !sameAPIKey(existing.APIKeyID, keyID) {
+				return ErrHoldKeyConflict
+			}
 			hold = existing
 			return nil
 		}
@@ -286,21 +312,18 @@ func (l *Ledger) Reserve(ctx context.Context, in ReserveInput) (WalletHold, erro
 			return err
 		}
 
-		walletID, err := EnsureWalletTx(ctx, tx, in.WorkspaceID, in.AppID, in.UserID)
-		if err != nil {
-			return err
-		}
-
-		var balance, reserved int64
-		if err := tx.QueryRow(ctx, `
-			SELECT balance_nano_usd, reserved_nano_usd
-			FROM wallets WHERE id = $1 FOR UPDATE
-		`, walletID).Scan(&balance, &reserved); err != nil {
-			return fmt.Errorf("lock wallet for reserve: %w", err)
-		}
-
-		if balance-reserved < in.AmountNanoUSD {
+		if balance <= reserved || balance-reserved < in.AmountNanoUSD {
 			return ErrInsufficientBalance
+		}
+
+		if keyID != nil {
+			remaining, err := remainingKeySpend(ctx, tx, *keyID, walletID, createdAt, uuid.Nil)
+			if err != nil {
+				return err
+			}
+			if in.AmountNanoUSD > remaining {
+				return ErrDailyLimitExceeded
+			}
 		}
 
 		if _, err := tx.Exec(ctx, `
@@ -311,23 +334,15 @@ func (l *Ledger) Reserve(ctx context.Context, in ReserveInput) (WalletHold, erro
 			return fmt.Errorf("increment reserved_nano_usd: %w", err)
 		}
 
-		holdID := uuid.New()
-		expiresAt := time.Now().UTC().Add(in.TTL)
-		err = tx.QueryRow(ctx, `
+		hold, err = scanWalletHold(tx.QueryRow(ctx, `
 			INSERT INTO wallet_holds (
 				id, wallet_id, workspace_id, app_id, user_id,
-				hold_type, idempotency_key, reserved_nano_usd, status, expires_at
-			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'active',$9)
-			RETURNING id, wallet_id, workspace_id, app_id, user_id,
-				hold_type, idempotency_key, reserved_nano_usd, consumed_nano_usd,
-				actual_nano_usd, status, expires_at, settled_at, created_at
-		`, holdID, walletID, in.WorkspaceID, in.AppID, in.UserID,
-			string(in.HoldType), in.IdempotencyKey, in.AmountNanoUSD, expiresAt,
-		).Scan(
-			&hold.ID, &hold.WalletID, &hold.WorkspaceID, &hold.AppID, &hold.UserID,
-			&hold.HoldType, &hold.IdempotencyKey, &hold.ReservedNanoUSD, &hold.ConsumedNanoUSD,
-			&hold.ActualNanoUSD, &hold.Status, &hold.ExpiresAt, &hold.SettledAt, &hold.CreatedAt,
-		)
+				hold_type, idempotency_key, reserved_nano_usd, status, expires_at, api_key_id, created_at
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'active',$9,$10,$11)
+			RETURNING `+walletHoldColumns,
+			uuid.New(), walletID, in.WorkspaceID, in.AppID, in.UserID, string(in.HoldType),
+			in.IdempotencyKey, in.AmountNanoUSD, createdAt.Add(in.TTL), keyID, createdAt,
+		))
 		if err != nil {
 			return fmt.Errorf("insert wallet_hold: %w", err)
 		}
@@ -360,16 +375,11 @@ func (l *Ledger) ConsumeTaskHold(ctx context.Context, in ConsumeTaskHoldInput) (
 
 	var hold WalletHold
 	err = db.WithTx(ctx, l.pool, func(tx pgx.Tx) error {
-		err := tx.QueryRow(ctx, `
-			SELECT id, wallet_id, workspace_id, app_id, user_id,
-				hold_type, idempotency_key, reserved_nano_usd, consumed_nano_usd,
-				actual_nano_usd, status, expires_at, settled_at, created_at
-			FROM wallet_holds WHERE id = $1 FOR UPDATE
-		`, in.HoldID).Scan(
-			&hold.ID, &hold.WalletID, &hold.WorkspaceID, &hold.AppID, &hold.UserID,
-			&hold.HoldType, &hold.IdempotencyKey, &hold.ReservedNanoUSD, &hold.ConsumedNanoUSD,
-			&hold.ActualNanoUSD, &hold.Status, &hold.ExpiresAt, &hold.SettledAt, &hold.CreatedAt,
-		)
+		hold, err = scanWalletHold(tx.QueryRow(ctx, `
+			SELECT `+walletHoldColumns+` FROM wallet_holds
+			WHERE id = $1 AND expires_at > clock_timestamp()
+			FOR UPDATE
+		`, in.HoldID))
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrHoldNotFound
@@ -379,7 +389,7 @@ func (l *Ledger) ConsumeTaskHold(ctx context.Context, in ConsumeTaskHoldInput) (
 		if hold.Status != "active" || hold.HoldType != HoldTask {
 			return ErrHoldNotActive
 		}
-		if hold.ConsumedNanoUSD+in.ChargeNanoUSD > hold.ReservedNanoUSD {
+		if in.ChargeNanoUSD > hold.ReservedNanoUSD-hold.ConsumedNanoUSD {
 			return ErrBudgetExceeded
 		}
 
@@ -412,146 +422,131 @@ func (l *Ledger) ConsumeTaskHold(ctx context.Context, in ConsumeTaskHoldInput) (
 // SettleHold finalizes an active hold, releases reserved funds, and debits actualNanoUSD
 // (or consumed_nano_usd when actualNanoUSD < 0 for task holds). Idempotent once settled.
 func (l *Ledger) SettleHold(ctx context.Context, holdID uuid.UUID, actualNanoUSD int64, idempotencyKey string) (WalletHold, error) {
-	if strings.TrimSpace(idempotencyKey) == "" {
-		idempotencyKey = "settle:" + holdID.String()
-	}
-
 	var hold WalletHold
 	err := db.WithTx(ctx, l.pool, func(tx pgx.Tx) error {
-		err := tx.QueryRow(ctx, `
-			SELECT id, wallet_id, workspace_id, app_id, user_id,
-				hold_type, idempotency_key, reserved_nano_usd, consumed_nano_usd,
-				actual_nano_usd, status, expires_at, settled_at, created_at
-			FROM wallet_holds WHERE id = $1 FOR UPDATE
-		`, holdID).Scan(
-			&hold.ID, &hold.WalletID, &hold.WorkspaceID, &hold.AppID, &hold.UserID,
-			&hold.HoldType, &hold.IdempotencyKey, &hold.ReservedNanoUSD, &hold.ConsumedNanoUSD,
-			&hold.ActualNanoUSD, &hold.Status, &hold.ExpiresAt, &hold.SettledAt, &hold.CreatedAt,
-		)
+		var err error
+		hold, err = lockWalletHold(ctx, tx, holdID)
 		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return ErrHoldNotFound
-			}
-			return fmt.Errorf("lock hold for settle: %w", err)
+			return err
 		}
-
-		if hold.Status == "settled" {
-			return nil
-		}
-		if hold.Status != "active" && hold.Status != "settling" {
-			return ErrHoldNotActive
-		}
-
-		charge := actualNanoUSD
-		if charge < 0 {
-			charge = hold.ConsumedNanoUSD
-		}
-
-		var balance, reserved int64
-		if err := tx.QueryRow(ctx, `
-			SELECT balance_nano_usd, reserved_nano_usd
-			FROM wallets WHERE id = $1 FOR UPDATE
-		`, hold.WalletID).Scan(&balance, &reserved); err != nil {
-			return fmt.Errorf("lock wallet for settle: %w", err)
-		}
-
-		// Cap debit at non-negative balance if actual exceeded reserve, or allow exact debit when within reserve.
-		if charge > balance {
-			charge = balance
-		}
-		if charge < 0 {
-			charge = 0
-		}
-
-		newBalance := balance - charge
-		newReserved := reserved - hold.ReservedNanoUSD
-		if newReserved < 0 {
-			newReserved = 0
-		}
-
-		if _, err := tx.Exec(ctx, `
-			UPDATE wallets
-			SET balance_nano_usd = $2, reserved_nano_usd = $3, updated_at = NOW()
-			WHERE id = $1
-		`, hold.WalletID, newBalance, newReserved); err != nil {
-			return fmt.Errorf("update wallet on settle: %w", err)
-		}
-
-		if charge > 0 {
-			if _, err := tx.Exec(ctx, `
-				INSERT INTO ledger_entries (
-					id, wallet_id, workspace_id, app_id, user_id,
-					entry_type, amount_nano_usd, balance_after_nano_usd,
-					idempotency_key, reference_type, reference_id, metadata
-				) VALUES ($1,$2,$3,$4,$5,'settle',$6,$7,$8,'wallet_hold',$9,'{}'::jsonb)
-				ON CONFLICT (idempotency_key) DO NOTHING
-			`, uuid.New(), hold.WalletID, hold.WorkspaceID, hold.AppID, hold.UserID,
-				-charge, newBalance, idempotencyKey, hold.ID.String(),
-			); err != nil {
-				return fmt.Errorf("insert settle ledger entry: %w", err)
-			}
-		}
-
-		if err := tx.QueryRow(ctx, `
-			UPDATE wallet_holds
-			SET status = 'settled', actual_nano_usd = $2, settled_at = NOW(), updated_at = NOW()
-			WHERE id = $1
-			RETURNING actual_nano_usd, status, settled_at
-		`, hold.ID, charge).Scan(&hold.ActualNanoUSD, &hold.Status, &hold.SettledAt); err != nil {
-			return fmt.Errorf("mark hold settled: %w", err)
-		}
-		return nil
+		return settleHoldTx(ctx, tx, &hold, actualNanoUSD, idempotencyKey)
 	})
 	return hold, err
+}
+
+func settleHoldTx(ctx context.Context, tx pgx.Tx, hold *WalletHold, charge int64, idempotencyKey string) error {
+	if hold.Status == "settled" {
+		return nil
+	}
+	if hold.Status != "active" && hold.Status != "settling" {
+		return ErrHoldNotActive
+	}
+	if strings.TrimSpace(idempotencyKey) == "" {
+		idempotencyKey = "settle:" + hold.ID.String()
+	}
+	if hold.pendingCharge != nil {
+		charge = *hold.pendingCharge
+	} else if charge < 0 {
+		charge = hold.ConsumedNanoUSD
+	}
+
+	var balance, reserved int64
+	if err := tx.QueryRow(ctx, `
+		SELECT balance_nano_usd, reserved_nano_usd
+		FROM wallets WHERE id = $1 FOR UPDATE
+	`, hold.WalletID).Scan(&balance, &reserved); err != nil {
+		return fmt.Errorf("lock wallet for settle: %w", err)
+	}
+
+	newReserved := max(0, reserved-hold.ReservedNanoUSD)
+	// A request may use unreserved balance to cover an overage. Funds
+	// pledged to other holds stay available for those holds to settle.
+	if balance <= newReserved {
+		charge = 0
+	} else {
+		charge = max(0, min(charge, balance-newReserved))
+	}
+	if hold.APIKeyID != nil && charge > 0 {
+		remaining, err := remainingKeySpend(ctx, tx, *hold.APIKeyID, hold.WalletID, hold.CreatedAt, hold.ID)
+		if err != nil {
+			return err
+		}
+		charge = min(charge, remaining)
+	}
+	newBalance := balance - charge
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE wallets
+		SET balance_nano_usd = $2, reserved_nano_usd = $3, updated_at = NOW()
+		WHERE id = $1
+	`, hold.WalletID, newBalance, newReserved); err != nil {
+		return fmt.Errorf("update wallet on settle: %w", err)
+	}
+
+	if charge > 0 {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO ledger_entries (
+				id, wallet_id, workspace_id, app_id, user_id,
+				entry_type, amount_nano_usd, balance_after_nano_usd,
+				idempotency_key, reference_type, reference_id, metadata
+			) VALUES ($1,$2,$3,$4,$5,'settle',$6,$7,$8,'wallet_hold',$9,'{}'::jsonb)
+		`, uuid.New(), hold.WalletID, hold.WorkspaceID, hold.AppID, hold.UserID,
+			-charge, newBalance, idempotencyKey, hold.ID.String(),
+		); err != nil {
+			return fmt.Errorf("insert settle ledger entry: %w", err)
+		}
+	}
+
+	if err := tx.QueryRow(ctx, `
+		UPDATE wallet_holds
+		SET status = 'settled', pending_charge_nano_usd = NULL, actual_nano_usd = $2, settled_at = NOW(), updated_at = NOW()
+		WHERE id = $1
+		RETURNING actual_nano_usd, status, settled_at
+	`, hold.ID, charge).Scan(&hold.ActualNanoUSD, &hold.Status, &hold.SettledAt); err != nil {
+		return fmt.Errorf("mark hold settled: %w", err)
+	}
+	return nil
 }
 
 // ReleaseHold cancels an active hold and returns reserved funds to the wallet. Idempotent.
 func (l *Ledger) ReleaseHold(ctx context.Context, holdID uuid.UUID) (WalletHold, error) {
 	var hold WalletHold
 	err := db.WithTx(ctx, l.pool, func(tx pgx.Tx) error {
-		err := tx.QueryRow(ctx, `
-			SELECT id, wallet_id, workspace_id, app_id, user_id,
-				hold_type, idempotency_key, reserved_nano_usd, consumed_nano_usd,
-				actual_nano_usd, status, expires_at, settled_at, created_at
-			FROM wallet_holds WHERE id = $1 FOR UPDATE
-		`, holdID).Scan(
-			&hold.ID, &hold.WalletID, &hold.WorkspaceID, &hold.AppID, &hold.UserID,
-			&hold.HoldType, &hold.IdempotencyKey, &hold.ReservedNanoUSD, &hold.ConsumedNanoUSD,
-			&hold.ActualNanoUSD, &hold.Status, &hold.ExpiresAt, &hold.SettledAt, &hold.CreatedAt,
-		)
+		var err error
+		hold, err = lockWalletHold(ctx, tx, holdID)
 		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return ErrHoldNotFound
-			}
-			return fmt.Errorf("lock hold for release: %w", err)
+			return err
 		}
-
-		if hold.Status == "released" {
-			return nil
-		}
-		if hold.Status != "active" && hold.Status != "settling" {
-			return ErrHoldNotActive
-		}
-
-		if _, err := tx.Exec(ctx, `
-			UPDATE wallets
-			SET reserved_nano_usd = GREATEST(0, reserved_nano_usd - $2), updated_at = NOW()
-			WHERE id = $1
-		`, hold.WalletID, hold.ReservedNanoUSD); err != nil {
-			return fmt.Errorf("release wallet reserve: %w", err)
-		}
-
-		if err := tx.QueryRow(ctx, `
-			UPDATE wallet_holds
-			SET status = 'released', settled_at = NOW(), updated_at = NOW()
-			WHERE id = $1
-			RETURNING status, settled_at
-		`, hold.ID).Scan(&hold.Status, &hold.SettledAt); err != nil {
-			return fmt.Errorf("mark hold released: %w", err)
-		}
-		return nil
+		return releaseHoldTx(ctx, tx, &hold)
 	})
 	return hold, err
+}
+
+func releaseHoldTx(ctx context.Context, tx pgx.Tx, hold *WalletHold) error {
+	if hold.Status == "released" {
+		return nil
+	}
+	if hold.pendingCharge != nil || (hold.Status != "active" && hold.Status != "settling") {
+		return ErrHoldNotActive
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE wallets
+		SET reserved_nano_usd = GREATEST(0, reserved_nano_usd - $2), updated_at = NOW()
+		WHERE id = $1
+	`, hold.WalletID, hold.ReservedNanoUSD); err != nil {
+		return fmt.Errorf("release wallet reserve: %w", err)
+	}
+
+	if err := tx.QueryRow(ctx, `
+		UPDATE wallet_holds
+		SET status = 'released', settled_at = NOW(), updated_at = NOW()
+		WHERE id = $1
+		RETURNING status, settled_at
+	`, hold.ID).Scan(&hold.Status, &hold.SettledAt); err != nil {
+		return fmt.Errorf("mark hold released: %w", err)
+	}
+	return nil
 }
 
 // CreateRedemptionCode creates a new single-use or multi-use redemption code and returns its plaintext code once.
@@ -713,19 +708,66 @@ func (l *Ledger) ReconcileWallet(ctx context.Context, walletID uuid.UUID) error 
 	return nil
 }
 
-func scanHoldByKey(ctx context.Context, tx pgx.Tx, key string) (WalletHold, error) {
+const walletHoldColumns = `id, wallet_id, workspace_id, app_id, user_id,
+	hold_type, idempotency_key, reserved_nano_usd, consumed_nano_usd,
+	actual_nano_usd, status, expires_at, settled_at, created_at, api_key_id, pending_charge_nano_usd`
+
+func scanWalletHold(row pgx.Row) (WalletHold, error) {
 	var hold WalletHold
-	err := tx.QueryRow(ctx, `
-		SELECT id, wallet_id, workspace_id, app_id, user_id,
-			hold_type, idempotency_key, reserved_nano_usd, consumed_nano_usd,
-			actual_nano_usd, status, expires_at, settled_at, created_at
-		FROM wallet_holds WHERE idempotency_key = $1
-	`, key).Scan(
+	err := row.Scan(
 		&hold.ID, &hold.WalletID, &hold.WorkspaceID, &hold.AppID, &hold.UserID,
 		&hold.HoldType, &hold.IdempotencyKey, &hold.ReservedNanoUSD, &hold.ConsumedNanoUSD,
 		&hold.ActualNanoUSD, &hold.Status, &hold.ExpiresAt, &hold.SettledAt, &hold.CreatedAt,
+		&hold.APIKeyID, &hold.pendingCharge,
 	)
 	return hold, err
+}
+
+func lockWalletHold(ctx context.Context, tx pgx.Tx, holdID uuid.UUID) (WalletHold, error) {
+	hold, err := scanWalletHold(tx.QueryRow(ctx, `SELECT `+walletHoldColumns+` FROM wallet_holds WHERE id = $1 FOR UPDATE`, holdID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return WalletHold{}, ErrHoldNotFound
+	}
+	return hold, err
+}
+
+func sameAPIKey(a, b *uuid.UUID) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+// remainingKeySpend counts reservations and actual debits on their UTC reservation day.
+// The caller must own the wallet lock, including when calculating a settlement overage.
+func remainingKeySpend(ctx context.Context, tx pgx.Tx, keyID, walletID uuid.UUID, createdAt time.Time, settlingID uuid.UUID) (int64, error) {
+	var limit *int64
+	if err := tx.QueryRow(ctx, `
+		SELECT k.daily_limit_nano_usd
+		FROM api_keys k JOIN wallets w ON (w.workspace_id, w.app_id, w.user_id) = (k.workspace_id, k.app_id, k.user_id)
+		WHERE k.id = $1 AND w.id = $2
+	`, keyID, walletID).Scan(&limit); err != nil {
+		return 0, fmt.Errorf("load wallet API key limit: %w", err)
+	}
+	if limit == nil {
+		return math.MaxInt64, nil
+	}
+	if *limit <= 0 {
+		return 0, nil
+	}
+
+	day := createdAt.UTC().Truncate(24 * time.Hour)
+	var remaining int64
+	err := tx.QueryRow(ctx, `
+		SELECT GREATEST(0, $5::bigint - COALESCE(SUM(CASE status
+			WHEN 'settled' THEN actual_nano_usd
+			ELSE reserved_nano_usd
+		END), 0))::bigint
+		FROM wallet_holds
+		WHERE api_key_id = $1 AND created_at >= $2 AND created_at < $3 AND id <> $4
+		  AND status IN ('active','settling','settled')
+	`, keyID, day, day.Add(24*time.Hour), settlingID, *limit).Scan(&remaining)
+	return remaining, err
 }
 
 func marshalMetadata(m map[string]any) ([]byte, error) {

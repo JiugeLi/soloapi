@@ -1,0 +1,11 @@
+.git
+.env
+.env.*
+bin
+web/node_modules
+web/.nuxt
+web/.output
+web/.nitro
+web/dist
+web/.env
+web/.env.*

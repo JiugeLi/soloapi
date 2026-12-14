@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/hmac"
@@ -11,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"strconv"
@@ -19,12 +19,14 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/JiugeLi/soloapi/internal/analytics"
 	"github.com/JiugeLi/soloapi/internal/auth"
 	"github.com/JiugeLi/soloapi/internal/billing"
 	"github.com/JiugeLi/soloapi/internal/capability"
+	"github.com/JiugeLi/soloapi/internal/gateway/protocol"
 	"github.com/JiugeLi/soloapi/internal/httpx"
 )
 
@@ -49,6 +51,8 @@ type Handler struct {
 	ledger        *billing.Ledger
 	logger        *analytics.Writer
 	limiter       *RateLimiter
+	metrics       *RouteMetricsTracker
+	negCache      *ProtocolNegativeCache
 	client        *http.Client
 	signingSecret []byte
 }
@@ -71,6 +75,8 @@ func NewHandler(pool *pgxpool.Pool, store *capability.Store, ledger *billing.Led
 		ledger:        ledger,
 		logger:        logger,
 		limiter:       NewRateLimiter(),
+		metrics:       NewRouteMetricsTracker(),
+		negCache:      NewProtocolNegativeCache(),
 		client:        &http.Client{Transport: transport},
 		signingSecret: signingSecret,
 	}
@@ -82,6 +88,7 @@ func (h *Handler) RegisterRoutes(r chi.Router, authSvc *auth.Service) {
 		ar.Use(authSvc.RequireAuth)
 		ar.Use(auth.RequireSystemPermission("providers:manage"))
 		ar.Post("/api/v1/router/simulate", h.handleRouterSimulate)
+		ar.Get("/api/v1/router/metrics", h.handleRouterMetrics)
 	})
 
 	r.Group(func(gr chi.Router) {
@@ -89,6 +96,7 @@ func (h *Handler) RegisterRoutes(r chi.Router, authSvc *auth.Service) {
 
 		gr.Get("/v1/models", h.handleListModels)
 		gr.Post("/v1/chat/completions", h.handleChatCompletions)
+		gr.Post("/v1/responses", h.handleOpenAIResponses)
 		gr.Post("/v1/messages", h.handleAnthropicMessages)
 
 		gr.Post("/v1/tools/{slug}/invoke", h.handleInvokeKind("tool"))
@@ -98,6 +106,12 @@ func (h *Handler) RegisterRoutes(r chi.Router, authSvc *auth.Service) {
 
 		gr.Post("/v1/tasks", h.handleCreateTask)
 		gr.Post("/v1/tasks/{taskId}/complete", h.handleCompleteTask)
+	})
+}
+
+func (h *Handler) handleRouterMetrics(w http.ResponseWriter, r *http.Request) {
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{
+		"metrics": h.metrics.Snapshot(),
 	})
 }
 
@@ -139,23 +153,25 @@ func (h *Handler) handleListModels(w http.ResponseWriter, r *http.Request) {
 	}
 
 	type modelCard struct {
-		ID      string `json:"id"`
-		Object  string `json:"object"`
-		OwnedBy string `json:"owned_by"`
-		Tier    *int   `json:"solo_auto_tier,omitempty"`
+		ID            string `json:"id"`
+		Object        string `json:"object"`
+		OwnedBy       string `json:"owned_by"`
+		Tier          *int   `json:"solo_auto_tier,omitempty"`
+		SoloAutoTiers []int  `json:"solo_auto_tiers,omitempty"`
 	}
 
 	data := make([]modelCard, 0, len(models)+1)
 	hasTiered := false
 	for _, m := range models {
-		if m.SoloAutoTier != nil {
+		if len(m.SoloAutoTiers) > 0 || m.SoloAutoTier != nil {
 			hasTiered = true
 		}
 		data = append(data, modelCard{
-			ID:      m.Slug,
-			Object:  "model",
-			OwnedBy: "soloapi",
-			Tier:    m.SoloAutoTier,
+			ID:            m.Slug,
+			Object:        "model",
+			OwnedBy:       "soloapi",
+			Tier:          m.SoloAutoTier,
+			SoloAutoTiers: m.SoloAutoTiers,
 		})
 	}
 	if hasTiered {
@@ -174,72 +190,111 @@ func (h *Handler) handleListModels(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFromContext(r.Context())
-	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "failed to read request body")
-		return
-	}
-	var payload map[string]any
-	if err := json.Unmarshal(rawBody, &payload); err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
-		return
-	}
-
-	requestedModel, _ := payload["model"].(string)
-	if strings.TrimSpace(requestedModel) == "" {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "model is required")
+	payload, requestedModel, ok := h.readModelJSONPayload(w, r)
+	if !ok {
 		return
 	}
 
 	resolvedSlug := requestedModel
 	var autoReason string
 	if requestedModel == "solo-auto" {
-		models, err := h.store.ListSoloAutoModels(r.Context(), p.WorkspaceID, p.AppID)
-		if err != nil {
-			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
-			return
-		}
 		msgs, _ := payload["messages"].([]any)
 		tools, _ := payload["tools"].([]any)
-		tier, reason := ClassifyComplexity(msgs, len(tools) > 0)
-		chosen, ok := SelectSoloAutoModel(models, tier)
-		if !ok {
-			httpx.WriteError(w, http.StatusServiceUnavailable, "no_models", "no solo-auto tiered models available")
+		var resolved bool
+		resolvedSlug, autoReason, resolved = h.resolveSoloAuto(w, r.Context(), p, msgs, len(tools) > 0)
+		if !resolved {
 			return
 		}
-		resolvedSlug = chosen.Slug
-		autoReason = reason
 	}
 
 	isStream, _ := payload["stream"].(bool)
-	if isStream {
-		if _, exists := payload["stream_options"]; !exists {
-			payload["stream_options"] = map[string]any{"include_usage": true}
+	h.dispatchModel(w, r, p, "model", resolvedSlug, payload, isStream, protocol.ProtocolOpenAIChat, autoReason)
+}
+
+func (h *Handler) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	payload, requestedModel, ok := h.readModelJSONPayload(w, r)
+	if !ok {
+		return
+	}
+
+	resolvedSlug := requestedModel
+	var autoReason string
+	if requestedModel == "solo-auto" {
+		var msgs []any
+		switch inp := payload["input"].(type) {
+		case string:
+			msgs = []any{map[string]any{"role": "user", "content": inp}}
+		case []any:
+			msgs = inp
+		}
+		tools, _ := payload["tools"].([]any)
+		var resolved bool
+		resolvedSlug, autoReason, resolved = h.resolveSoloAuto(w, r.Context(), p, msgs, len(tools) > 0)
+		if !resolved {
+			return
 		}
 	}
 
-	h.dispatchModel(w, r, p, "model", resolvedSlug, payload, isStream, false, autoReason)
+	isStream, _ := payload["stream"].(bool)
+	h.dispatchModel(w, r, p, "model", resolvedSlug, payload, isStream, protocol.ProtocolOpenAIResponses, autoReason)
 }
 
 func (h *Handler) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFromContext(r.Context())
+	payload, requestedModel, ok := h.readModelJSONPayload(w, r)
+	if !ok {
+		return
+	}
+
+	resolvedSlug := requestedModel
+	var autoReason string
+	if requestedModel == "solo-auto" {
+		msgs, _ := payload["messages"].([]any)
+		tools, _ := payload["tools"].([]any)
+		var resolved bool
+		resolvedSlug, autoReason, resolved = h.resolveSoloAuto(w, r.Context(), p, msgs, len(tools) > 0)
+		if !resolved {
+			return
+		}
+	}
+
+	isStream, _ := payload["stream"].(bool)
+	h.dispatchModel(w, r, p, "model", resolvedSlug, payload, isStream, protocol.ProtocolAnthropicMessages, autoReason)
+}
+
+func (h *Handler) readModelJSONPayload(w http.ResponseWriter, r *http.Request) (map[string]any, string, bool) {
 	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
 	if err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "failed to read request body")
-		return
+		return nil, "", false
 	}
 	var payload map[string]any
 	if err := json.Unmarshal(rawBody, &payload); err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
-		return
+		return nil, "", false
 	}
 	requestedModel, _ := payload["model"].(string)
 	if strings.TrimSpace(requestedModel) == "" {
 		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "model is required")
-		return
+		return nil, "", false
 	}
-	isStream, _ := payload["stream"].(bool)
-	h.dispatchModel(w, r, p, "model", requestedModel, payload, isStream, true, "")
+	return payload, requestedModel, true
+}
+
+func (h *Handler) resolveSoloAuto(w http.ResponseWriter, ctx context.Context, p auth.Principal, msgs []any, hasTools bool) (string, string, bool) {
+	models, err := h.store.ListSoloAutoModels(ctx, p.WorkspaceID, p.AppID)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return "", "", false
+	}
+	tier, reason := ClassifyComplexity(msgs, hasTools)
+	chosen, ok := SelectSoloAutoModel(models, tier)
+	if !ok {
+		httpx.WriteError(w, http.StatusServiceUnavailable, "no_models", "no solo-auto tiered models available")
+		return "", "", false
+	}
+	return chosen.Slug, reason, true
 }
 
 func (h *Handler) handleInvokeKind(kind string) http.HandlerFunc {
@@ -266,7 +321,7 @@ func (h *Handler) handleInvokeKind(kind string) http.HandlerFunc {
 				return
 			}
 			isStream, _ := payload["stream"].(bool)
-			h.dispatchModel(w, r, p, "model", slug, payload, isStream, false, "")
+			h.dispatchModel(w, r, p, "model", slug, payload, isStream, protocol.ProtocolOpenAIChat, "")
 			return
 		}
 
@@ -294,6 +349,7 @@ func (h *Handler) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	}
 
 	hold, err := h.ledger.Reserve(r.Context(), billing.ReserveInput{
+		APIKeyID:       p.APIKeyID,
 		WorkspaceID:    p.WorkspaceID,
 		AppID:          p.AppID,
 		UserID:         p.UserID,
@@ -303,11 +359,9 @@ func (h *Handler) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		TTL:            ttl,
 	})
 	if err != nil {
-		if errors.Is(err, billing.ErrInsufficientBalance) {
-			httpx.WriteError(w, http.StatusPaymentRequired, "insufficient_balance", err.Error())
-			return
+		if !writeReserveBudgetError(w, err) {
+			httpx.WriteError(w, http.StatusBadRequest, "task_reserve_failed", err.Error())
 		}
-		httpx.WriteError(w, http.StatusBadRequest, "task_reserve_failed", err.Error())
 		return
 	}
 	httpx.WriteJSON(w, http.StatusCreated, map[string]any{
@@ -347,7 +401,8 @@ func (h *Handler) dispatchModel(
 	p auth.Principal,
 	kind, slug string,
 	payload map[string]any,
-	isStream, isAnthropic bool,
+	isStream bool,
+	clientProto protocol.Protocol,
 	autoReason string,
 ) {
 	start := time.Now()
@@ -363,11 +418,16 @@ func (h *Handler) dispatchModel(
 		return
 	}
 
-	taskID, hasTask, err := h.validateTaskHeader(r.Context(), p, r.Header.Get("X-SoloAPI-Task-Id"))
+	minimumCharge := target.Capability.UnitPriceNanoUSD
+	if hasTokenPricing(target.Capability) {
+		minimumCharge = 1
+	}
+	taskID, err := h.validateTaskHeader(r.Context(), p, r.Header.Get("X-SoloAPI-Task-Id"), minimumCharge)
 	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_task", err.Error())
+		writeTaskError(w, err)
 		return
 	}
+	hasTask := taskID != uuid.Nil
 
 	var hold billing.WalletHold
 	if !hasTask {
@@ -376,84 +436,108 @@ func (h *Handler) dispatchModel(
 			reserveAmt = defaultModelReserveNanoUSD
 		}
 		hold, err = h.ledger.Reserve(r.Context(), billing.ReserveInput{
+			APIKeyID:       p.APIKeyID,
 			WorkspaceID:    p.WorkspaceID,
 			AppID:          p.AppID,
 			UserID:         p.UserID,
 			HoldType:       billing.HoldRequest,
 			AmountNanoUSD:  reserveAmt,
-			IdempotencyKey: "reserve:" + reqID,
+			IdempotencyKey: "reserve:" + uuid.NewString(),
 		})
 		if err != nil {
-			if errors.Is(err, billing.ErrInsufficientBalance) {
-				httpx.WriteError(w, http.StatusPaymentRequired, "insufficient_balance", err.Error())
-				return
+			if !writeReserveBudgetError(w, err) {
+				httpx.WriteError(w, http.StatusInternalServerError, "reserve_failed", err.Error())
 			}
-			httpx.WriteError(w, http.StatusInternalServerError, "reserve_failed", err.Error())
 			return
 		}
+		stopLease := h.ledger.KeepRequestHoldAlive(r.Context(), hold.ID)
+		defer stopLease()
 	}
 
+	ordered := OrderCandidates(target.Candidates, target.Capability.RoutingStrategy, clientProto, h.metrics, h.negCache)
+
 	var (
-		resp     *http.Response
-		usedCand capability.RouteCandidate
-		lastErr  error
+		resp         *http.Response
+		usedCand     capability.RouteCandidate
+		usedProto    protocol.Protocol
+		attemptStart time.Time
+		lastErr      error
 	)
 
-	for _, cand := range target.Candidates {
-		upstreamPayload := cloneMap(payload)
-		if cand.UpstreamModel != "" {
-			upstreamPayload["model"] = cand.UpstreamModel
-		} else {
-			upstreamPayload["model"] = slug
+	doAttempt := func(cand capability.RouteCandidate, upProto protocol.Protocol, upModel string) (*http.Response, error) {
+		bodyBytes, err := protocol.TranslateRequest(clientProto, upProto, payload, upModel)
+		if err != nil {
+			return nil, err
 		}
-		bodyBytes, _ := json.Marshal(upstreamPayload)
-
-		path := cand.UpstreamPath
-		if path == "" {
-			if isAnthropic {
-				path = "/v1/messages"
-			} else {
-				path = "/v1/chat/completions"
+		targetURL := protocol.ResolveEndpointURL(cand.BaseURL, cand.UpstreamPath, upProto)
+		return h.store.WithModelCredentials(r.Context(), cand, func(apiKey string) (*http.Response, error) {
+			req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL, bytes.NewReader(bodyBytes))
+			if err != nil {
+				return nil, err
 			}
-		}
-		targetURL := cand.BaseURL + ensureLeadingSlash(path)
-		req, reqErr := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL, bytes.NewReader(bodyBytes))
-		if reqErr != nil {
-			lastErr = reqErr
-			continue
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Request-Id", reqID)
-		if cand.APIKey != "" {
-			if isAnthropic || cand.Protocol == "anthropic" {
-				req.Header.Set("x-api-key", cand.APIKey)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Request-Id", reqID)
+			if upProto == protocol.ProtocolAnthropicMessages {
 				req.Header.Set("anthropic-version", "2023-06-01")
-			} else {
-				req.Header.Set("Authorization", "Bearer "+cand.APIKey)
+				if apiKey != "" {
+					req.Header.Set("x-api-key", apiKey)
+				}
+			} else if apiKey != "" {
+				req.Header.Set("Authorization", "Bearer "+apiKey)
 			}
-		}
+			resp, err := h.client.Do(req)
+			if err == nil && isUnavailableUpstreamModel(resp) {
+				_ = resp.Body.Close()
+				return nil, capability.ErrUpstreamModelUnavailable
+			}
+			return resp, err
+		})
+	}
 
-		upResp, doErr := h.client.Do(req)
+	for _, cand := range ordered {
+		upModel := cand.UpstreamModel
+		if upModel == "" {
+			upModel = slug
+		}
+		upProto := cand.EffectiveProtocol
+		attemptStart = time.Now()
+		upResp, doErr := doAttempt(cand.RouteCandidate, upProto, upModel)
+
+		// Runtime adaptive protocol fallback: if auto-selected /v1/responses returns 404/405/501
+		// (or an unsupported-endpoint 400), cache negative entry and retry this candidate via /v1/chat/completions.
+		if doErr == nil && upProto == protocol.ProtocolOpenAIResponses && (cand.UpstreamProtocol == "" || cand.UpstreamProtocol == "auto") && isUnsupportedResponsesEndpoint(upResp) {
+			_ = upResp.Body.Close()
+			h.negCache.MarkUnsupported(cand.ProviderID, cand.UpstreamModel, protocol.ProtocolOpenAIResponses)
+			upProto = protocol.ProtocolOpenAIChat
+			attemptStart = time.Now()
+			upResp, doErr = doAttempt(cand.RouteCandidate, upProto, upModel)
+		}
 		if doErr != nil {
 			lastErr = doErr
-			h.store.MarkProviderCooldown(context.Background(), cand.ProviderID, defaultCooldownDuration)
+			h.metrics.Record(cand.RouteID, int(time.Since(attemptStart).Milliseconds()), true)
+			if !errors.Is(doErr, capability.ErrProviderCredentialsUnavailable) && r.Context().Err() == nil {
+				h.store.MarkProviderCooldown(context.Background(), cand.ProviderID, defaultCooldownDuration)
+			}
 			continue
 		}
-		if upResp.StatusCode >= 500 {
+
+		if upResp.StatusCode >= 500 || upResp.StatusCode == http.StatusTooManyRequests {
 			_, _ = io.Copy(io.Discard, io.LimitReader(upResp.Body, 4096))
 			_ = upResp.Body.Close()
 			lastErr = fmt.Errorf("upstream %s returned HTTP %d", cand.ProviderSlug, upResp.StatusCode)
+			h.metrics.Record(cand.RouteID, int(time.Since(attemptStart).Milliseconds()), true)
 			h.store.MarkProviderCooldown(context.Background(), cand.ProviderID, defaultCooldownDuration)
 			continue
 		}
 		resp = upResp
-		usedCand = cand
+		usedCand = cand.RouteCandidate
+		usedProto = upProto
 		break
 	}
 
 	if resp == nil {
 		if !hasTask {
-			_, _ = h.ledger.ReleaseHold(context.Background(), hold.ID)
+			h.releaseRequestHold(reqID, hold.ID)
 		}
 		msg := "all upstream providers failed"
 		if lastErr != nil {
@@ -465,43 +549,120 @@ func (h *Handler) dispatchModel(
 	}
 	defer resp.Body.Close()
 
-	ttfbMS := int(time.Since(start).Milliseconds())
+	ttfbMS := int(time.Since(attemptStart).Milliseconds())
+	h.metrics.Record(usedCand.RouteID, ttfbMS, resp.StatusCode >= 400)
+
+	w.Header().Set("X-Request-Id", reqID)
+	w.Header().Set("X-SoloAPI-Provider", usedCand.ProviderSlug)
+	w.Header().Set("X-SoloAPI-Upstream-Protocol", string(usedProto))
+	w.Header().Set("X-SoloAPI-Routing-Strategy", target.Capability.RoutingStrategy)
 	if autoReason != "" {
 		w.Header().Set("X-SoloAPI-Route-Model", slug)
 		w.Header().Set("X-SoloAPI-Auto-Reason", autoReason)
 	}
-	w.Header().Set("X-Request-Id", reqID)
 
-	if isStream && resp.StatusCode < 400 && strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
-		inTok, outTok := h.streamSSE(w, resp)
-		h.finalizeBillingAndLog(p, reqID, taskID, hasTask, hold.ID, target.Capability, usedCand.ProviderSlug, resp.StatusCode, start, ttfbMS, inTok, outTok, "")
+	if isStream && resp.StatusCode < 400 && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		w.Header().Add("Trailer", "X-SoloAPI-Stream-Error")
+		usage, streamErr := protocol.BridgeSSE(w, resp.StatusCode, resp.Body, usedProto, clientProto, slug)
+		billingErr := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, target.Capability, usedCand, resp.StatusCode, start, ttfbMS, usage, true, streamErr)
+		switch {
+		case billingErr != nil:
+			_, code := gatewayResultError(billingErr)
+			w.Header().Set("X-SoloAPI-Stream-Error", code)
+		case streamErr != nil:
+			w.Header().Set("X-SoloAPI-Stream-Error", "upstream_stream_incomplete")
+		}
 		return
 	}
 
 	respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if readErr != nil {
 		if !hasTask {
-			_, _ = h.ledger.ReleaseHold(context.Background(), hold.ID)
+			h.releaseRequestHold(reqID, hold.ID)
 		}
 		h.enqueueLog(p, reqID, taskID, target.Capability, usedCand.ProviderSlug, http.StatusBadGateway, start, ttfbMS, 0, 0, 0, 0, readErr.Error())
 		httpx.WriteError(w, http.StatusBadGateway, "upstream_read_error", readErr.Error())
 		return
 	}
 
-	inTok, outTok := extractJSONUsage(respBytes, isAnthropic)
-	if resp.StatusCode >= 400 {
-		inTok, outTok = 0, 0
+	var usage protocol.Usage
+	outBytes := respBytes
+	if resp.StatusCode < 400 {
+		translated, u, err := protocol.TranslateResponse(usedProto, clientProto, respBytes, slug)
+		if err == nil {
+			outBytes = translated
+			usage = u
+		} else {
+			usage = protocol.ExtractUsageOnly(respBytes, usedProto)
+		}
 	}
 
-	if ct := resp.Header.Get("Content-Type"); ct != "" {
+	if err := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, target.Capability, usedCand, resp.StatusCode, start, ttfbMS, usage, true, nil); err != nil {
+		writeGatewayResultError(w, err)
+		return
+	}
+
+	if usedProto != clientProto && resp.StatusCode < 400 {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	} else if ct := resp.Header.Get("Content-Type"); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	} else {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	}
 	w.WriteHeader(resp.StatusCode)
-	_, _ = w.Write(respBytes)
+	_, _ = w.Write(outBytes)
 
-	h.finalizeBillingAndLog(p, reqID, taskID, hasTask, hold.ID, target.Capability, usedCand.ProviderSlug, resp.StatusCode, start, ttfbMS, inTok, outTok, "")
+}
+
+func peekUpstreamError(resp *http.Response) []byte {
+	prefix, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	resp.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(prefix), resp.Body), resp.Body}
+	return prefix
+}
+
+func isUnavailableUpstreamModel(resp *http.Response) bool {
+	switch resp.StatusCode {
+	case http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound, http.StatusUnprocessableEntity:
+	default:
+		return false
+	}
+
+	var body struct {
+		Error struct {
+			Code    string `json:"code"`
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(peekUpstreamError(resp), &body); err != nil {
+		return false
+	}
+	for _, reason := range []string{body.Error.Code, body.Error.Type} {
+		switch strings.ToLower(reason) {
+		case "model_not_found", "model_not_available", "model_not_supported", "unsupported_model", "model_access_denied":
+			return true
+		case "not_found_error":
+			return strings.HasPrefix(strings.ToLower(strings.TrimSpace(body.Error.Message)), "model:")
+		}
+	}
+	return false
+}
+
+func isUnsupportedResponsesEndpoint(resp *http.Response) bool {
+	switch resp.StatusCode {
+	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		return true
+	case http.StatusBadRequest:
+		message := strings.ToLower(string(peekUpstreamError(resp)))
+		return strings.Contains(message, "unknown path") ||
+			strings.Contains(message, "unrecognized request url") ||
+			strings.Contains(message, "unsupported endpoint")
+	default:
+		return false
+	}
 }
 
 func (h *Handler) dispatchNonModel(w http.ResponseWriter, r *http.Request, p auth.Principal, target capability.ResolvedTarget, rawBody []byte) {
@@ -522,30 +683,36 @@ func (h *Handler) dispatchNonModel(w http.ResponseWriter, r *http.Request, p aut
 		}
 	}
 
-	taskID, hasTask, err := h.validateTaskHeader(r.Context(), p, r.Header.Get("X-SoloAPI-Task-Id"))
+	var minimumCharge int64
+	if isBillable {
+		minimumCharge = target.Capability.UnitPriceNanoUSD
+	}
+	taskID, err := h.validateTaskHeader(r.Context(), p, r.Header.Get("X-SoloAPI-Task-Id"), minimumCharge)
 	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_task", err.Error())
+		writeTaskError(w, err)
 		return
 	}
+	hasTask := taskID != uuid.Nil
 
 	var hold billing.WalletHold
 	if isBillable && !hasTask && target.Capability.UnitPriceNanoUSD > 0 {
 		hold, err = h.ledger.Reserve(r.Context(), billing.ReserveInput{
+			APIKeyID:       p.APIKeyID,
 			WorkspaceID:    p.WorkspaceID,
 			AppID:          p.AppID,
 			UserID:         p.UserID,
 			HoldType:       billing.HoldRequest,
 			AmountNanoUSD:  target.Capability.UnitPriceNanoUSD,
-			IdempotencyKey: "reserve:" + reqID,
+			IdempotencyKey: "reserve:" + uuid.NewString(),
 		})
 		if err != nil {
-			if errors.Is(err, billing.ErrInsufficientBalance) {
-				httpx.WriteError(w, http.StatusPaymentRequired, "insufficient_balance", err.Error())
-				return
+			if !writeReserveBudgetError(w, err) {
+				httpx.WriteError(w, http.StatusInternalServerError, "reserve_failed", err.Error())
 			}
-			httpx.WriteError(w, http.StatusInternalServerError, "reserve_failed", err.Error())
 			return
 		}
+		stopLease := h.ledger.KeepRequestHoldAlive(r.Context(), hold.ID)
+		defer stopLease()
 	}
 
 	var (
@@ -562,8 +729,8 @@ func (h *Handler) dispatchNonModel(w http.ResponseWriter, r *http.Request, p aut
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-SoloAPI-Request-Id", reqID)
-		if cand.APIKey != "" {
-			req.Header.Set("Authorization", "Bearer "+cand.APIKey)
+		if key := cand.PrimaryAPIKey(); key != "" {
+			req.Header.Set("Authorization", "Bearer "+key)
 		}
 		if target.Capability.Kind == "tool" {
 			ts := strconv.FormatInt(time.Now().Unix(), 10)
@@ -594,7 +761,7 @@ func (h *Handler) dispatchNonModel(w http.ResponseWriter, r *http.Request, p aut
 
 	if resp == nil {
 		if hold.ID != uuid.Nil {
-			_, _ = h.ledger.ReleaseHold(context.Background(), hold.ID)
+			h.releaseRequestHold(reqID, hold.ID)
 		}
 		msg := "all upstream providers failed"
 		if lastErr != nil {
@@ -610,9 +777,15 @@ func (h *Handler) dispatchNonModel(w http.ResponseWriter, r *http.Request, p aut
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
 		if hold.ID != uuid.Nil {
-			_, _ = h.ledger.ReleaseHold(context.Background(), hold.ID)
+			h.releaseRequestHold(reqID, hold.ID)
 		}
 		httpx.WriteError(w, http.StatusBadGateway, "upstream_read_error", err.Error())
+		return
+	}
+
+	w.Header().Set("X-Request-Id", reqID)
+	if err := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, target.Capability, usedCand, resp.StatusCode, start, ttfbMS, protocol.Usage{}, isBillable, nil); err != nil {
+		writeGatewayResultError(w, err)
 		return
 	}
 
@@ -622,113 +795,181 @@ func (h *Handler) dispatchNonModel(w http.ResponseWriter, r *http.Request, p aut
 	if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
 		w.Header().Set("Mcp-Session-Id", sid)
 	}
-	w.Header().Set("X-Request-Id", reqID)
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(respBytes)
 
-	var charge, cost int64
-	if isBillable && resp.StatusCode < 400 {
-		charge = target.Capability.UnitPriceNanoUSD
-		cost = target.Capability.ProcurementNanoUSD
-	}
+}
 
-	if hasTask && isBillable && charge > 0 {
-		_, _ = h.ledger.ConsumeTaskHold(context.Background(), billing.ConsumeTaskHoldInput{
-			HoldID:         taskID,
-			CapabilityKind: target.Capability.Kind,
-			CapabilitySlug: target.Capability.Slug,
-			RequestID:      reqID,
-			ChargeNanoUSD:  charge,
-			CostNanoUSD:    cost,
-		})
-	} else if hold.ID != uuid.Nil {
-		_, _ = h.ledger.SettleHold(context.Background(), hold.ID, charge, "settle:"+reqID)
+func calcTokenAmountNanoUSD(u protocol.Usage, inPrice, outPrice, cacheReadPrice, cacheWritePrice int64) int64 {
+	var cacheReadTok, cacheWriteTok int
+	if cacheReadPrice > 0 {
+		cacheReadTok = min(u.CacheReadTokens, u.InputTokens)
 	}
+	remainingIn := max(0, u.InputTokens-cacheReadTok)
+	if cacheWritePrice > 0 {
+		cacheWriteTok = min(u.CacheCreationTokens, remainingIn)
+	}
+	nonCachedIn := max(0, remainingIn-cacheWriteTok)
+	return (int64(nonCachedIn)*inPrice +
+		int64(cacheReadTok)*cacheReadPrice +
+		int64(cacheWriteTok)*cacheWritePrice +
+		int64(u.OutputTokens)*outPrice) / 1_000_000
+}
 
-	h.enqueueLog(p, reqID, taskID, target.Capability, usedCand.ProviderSlug, resp.StatusCode, start, ttfbMS, 0, 0, charge, cost, "")
+var errMissingUsage = errors.New("upstream did not report token usage")
+
+func hasTokenPricing(capItem capability.Capability) bool {
+	return capItem.InputPriceNanoUSD > 0 || capItem.OutputPriceNanoUSD > 0 ||
+		capItem.CacheReadPriceNanoUSD > 0 || capItem.CacheWritePriceNanoUSD > 0
 }
 
 func (h *Handler) finalizeBillingAndLog(
 	p auth.Principal,
 	reqID string,
-	taskID uuid.UUID,
-	hasTask bool,
-	holdID uuid.UUID,
+	taskID, holdID uuid.UUID,
 	capItem capability.Capability,
-	providerSlug string,
+	usedCand capability.RouteCandidate,
 	statusCode int,
 	start time.Time,
 	ttfbMS int,
-	inTok, outTok int,
-	errMsg string,
-) {
-	var chargeNano, costNano int64
-	if statusCode < 400 {
-		if capItem.InputPriceNanoUSD > 0 || capItem.OutputPriceNanoUSD > 0 {
-			// Prices are nano-USD per 1,000,000 tokens.
-			chargeNano = (int64(inTok)*capItem.InputPriceNanoUSD + int64(outTok)*capItem.OutputPriceNanoUSD) / 1_000_000
-		} else if capItem.UnitPriceNanoUSD > 0 {
-			chargeNano = capItem.UnitPriceNanoUSD
-		}
-		if capItem.ProcurementNanoUSD > 0 {
-			costNano = (int64(inTok+outTok) * capItem.ProcurementNanoUSD) / 1_000_000
-		}
-	}
-
-	bg := context.Background()
-	if hasTask {
-		if statusCode < 400 && chargeNano > 0 {
-			_, _ = h.ledger.ConsumeTaskHold(bg, billing.ConsumeTaskHoldInput{
-				HoldID:         taskID,
-				CapabilityKind: capItem.Kind,
-				CapabilitySlug: capItem.Slug,
-				RequestID:      reqID,
-				ChargeNanoUSD:  chargeNano,
-				CostNanoUSD:    costNano,
-				Units:          map[string]any{"input_tokens": inTok, "output_tokens": outTok},
-			})
-		}
-	} else if holdID != uuid.Nil {
-		_, _ = h.ledger.SettleHold(bg, holdID, chargeNano, "settle:"+reqID)
-	}
-
-	h.enqueueLog(p, reqID, taskID, capItem, providerSlug, statusCode, start, ttfbMS, inTok, outTok, chargeNano, costNano, errMsg)
-}
-
-func (h *Handler) streamSSE(w http.ResponseWriter, resp *http.Response) (inTok, outTok int) {
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.WriteHeader(resp.StatusCode)
-
-	flusher, canFlush := w.(http.Flusher)
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if bytes.HasPrefix(line, []byte("data: ")) {
-			data := bytes.TrimSpace(line[6:])
-			if len(data) > 0 && !bytes.Equal(data, []byte("[DONE]")) {
-				in, out := extractStreamChunkUsage(data)
-				if in > 0 {
-					inTok = in
+	usage protocol.Usage,
+	billable bool,
+	streamErr error,
+) error {
+	inTok, outTok := usage.InputTokens, usage.OutputTokens
+	var charge, cost int64
+	var usageErr error
+	if billable && statusCode < 400 {
+		if capItem.Kind != "model" {
+			charge = capItem.UnitPriceNanoUSD
+			cost = capItem.ProcurementNanoUSD
+		} else {
+			if hasTokenPricing(capItem) {
+				if !usage.Reported {
+					usageErr = errMissingUsage
 				}
-				if out > 0 {
-					outTok = out
-				}
+				charge = calcTokenAmountNanoUSD(usage, capItem.InputPriceNanoUSD, capItem.OutputPriceNanoUSD, capItem.CacheReadPriceNanoUSD, capItem.CacheWritePriceNanoUSD)
+			} else if streamErr == nil {
+				charge = capItem.UnitPriceNanoUSD
+			}
+			if usedCand.ProcurementInputNanoUSD > 0 || usedCand.ProcurementOutputNanoUSD > 0 || usedCand.ProcurementCacheReadNanoUSD > 0 || usedCand.ProcurementCacheWriteNanoUSD > 0 {
+				cost = calcTokenAmountNanoUSD(usage, usedCand.ProcurementInputNanoUSD, usedCand.ProcurementOutputNanoUSD, usedCand.ProcurementCacheReadNanoUSD, usedCand.ProcurementCacheWriteNanoUSD)
+			} else if capItem.ProcurementNanoUSD > 0 {
+				cost = (int64(inTok+outTok) * capItem.ProcurementNanoUSD) / 1_000_000
 			}
 		}
-		_, _ = w.Write(line)
-		_, _ = w.Write([]byte("\n"))
-		if len(line) == 0 && canFlush {
-			flusher.Flush()
+	}
+
+	actual, err := h.settleCharge(reqID, taskID, holdID, capItem, usage, charge, cost)
+	var logErrors []error
+	if streamErr != nil {
+		logErrors = append(logErrors, fmt.Errorf("upstream stream incomplete: %w", streamErr))
+	}
+	if usageErr != nil {
+		logErrors = append(logErrors, usageErr)
+	}
+	if err != nil {
+		logErrors = append(logErrors, fmt.Errorf("billing settlement: %w", err))
+		slog.Error("gateway billing settlement failed", "request_id", reqID, "task_id", taskID, "hold_id", holdID, "error", err)
+	} else if actual < charge {
+		logErrors = append(logErrors, fmt.Errorf("charge capped at %d of %d nano-USD", actual, charge))
+	}
+	resultErr := errors.Join(err, usageErr)
+	if resultErr != nil && streamErr == nil {
+		statusCode, _ = gatewayResultError(resultErr)
+	}
+	var message string
+	if logErr := errors.Join(logErrors...); logErr != nil {
+		message = logErr.Error()
+	}
+	h.enqueueLog(p, reqID, taskID, capItem, usedCand.ProviderSlug, statusCode, start, ttfbMS, inTok, outTok, actual, cost, message)
+	return resultErr
+}
+
+func (h *Handler) settleCharge(reqID string, taskID, holdID uuid.UUID, capItem capability.Capability, usage protocol.Usage, charge, cost int64) (int64, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if taskID != uuid.Nil && charge > 0 {
+		var units map[string]any
+		if capItem.Kind == "model" {
+			units = map[string]any{
+				"input_tokens":          usage.InputTokens,
+				"output_tokens":         usage.OutputTokens,
+				"cache_read_tokens":     usage.CacheReadTokens,
+				"cache_creation_tokens": usage.CacheCreationTokens,
+			}
 		}
+		_, err := h.ledger.ConsumeTaskHold(ctx, billing.ConsumeTaskHoldInput{
+			HoldID:         taskID,
+			CapabilityKind: capItem.Kind,
+			CapabilitySlug: capItem.Slug,
+			RequestID:      reqID,
+			ChargeNanoUSD:  charge,
+			CostNanoUSD:    cost,
+			Units:          units,
+		})
+		if err != nil {
+			return 0, err
+		}
+		return charge, nil
 	}
-	if canFlush {
-		flusher.Flush()
+	if holdID == uuid.Nil {
+		return 0, nil
 	}
-	return inTok, outTok
+
+	settled, err := h.ledger.SettleRequestHold(ctx, holdID, charge)
+	if err != nil && !errors.Is(err, billing.ErrHoldNotActive) && !errors.Is(err, billing.ErrHoldNotFound) && ctx.Err() == nil {
+		// Retrying a request settlement is safe even if the first commit succeeded.
+		settled, err = h.ledger.SettleRequestHold(ctx, holdID, charge)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return settled.ActualNanoUSD, nil
+}
+
+func (h *Handler) releaseRequestHold(reqID string, holdID uuid.UUID) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := h.ledger.ReleaseHold(ctx, holdID); err != nil {
+		slog.Error("gateway hold release failed", "request_id", reqID, "hold_id", holdID, "error", err)
+	}
+}
+
+func writeReserveBudgetError(w http.ResponseWriter, err error) bool {
+	switch {
+	case errors.Is(err, billing.ErrDailyLimitExceeded):
+		httpx.WriteError(w, http.StatusPaymentRequired, "daily_limit_exceeded", err.Error())
+	case errors.Is(err, billing.ErrInsufficientBalance):
+		httpx.WriteError(w, http.StatusPaymentRequired, "insufficient_balance", err.Error())
+	default:
+		return false
+	}
+	return true
+}
+
+func gatewayResultError(err error) (int, string) {
+	switch {
+	case errors.Is(err, billing.ErrBudgetExceeded), errors.Is(err, billing.ErrHoldNotActive):
+		return http.StatusPaymentRequired, "task_budget_unavailable"
+	case errors.Is(err, errMissingUsage):
+		return http.StatusBadGateway, "upstream_usage_missing"
+	default:
+		return http.StatusInternalServerError, "settlement_failed"
+	}
+}
+
+func writeGatewayResultError(w http.ResponseWriter, err error) {
+	status, code := gatewayResultError(err)
+	httpx.WriteError(w, status, code, http.StatusText(status))
+}
+
+func writeTaskError(w http.ResponseWriter, err error) {
+	if errors.Is(err, billing.ErrBudgetExceeded) {
+		writeGatewayResultError(w, err)
+		return
+	}
+	httpx.WriteError(w, http.StatusBadRequest, "invalid_task", err.Error())
 }
 
 func (h *Handler) checkRateLimits(w http.ResponseWriter, p auth.Principal, target capability.ResolvedTarget) bool {
@@ -743,27 +984,32 @@ func (h *Handler) checkRateLimits(w http.ResponseWriter, p auth.Principal, targe
 	return true
 }
 
-func (h *Handler) validateTaskHeader(ctx context.Context, p auth.Principal, raw string) (uuid.UUID, bool, error) {
+func (h *Handler) validateTaskHeader(ctx context.Context, p auth.Principal, raw string, minimumCharge int64) (uuid.UUID, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return uuid.Nil, false, nil
+		return uuid.Nil, nil
 	}
 	id, err := uuid.Parse(raw)
 	if err != nil {
-		return uuid.Nil, false, errors.New("invalid X-SoloAPI-Task-Id")
+		return uuid.Nil, errors.New("invalid X-SoloAPI-Task-Id")
 	}
-	var valid bool
+	var remaining int64
 	err = h.pool.QueryRow(ctx, `
-		SELECT EXISTS(
-			SELECT 1 FROM wallet_holds
-			WHERE id = $1 AND workspace_id = $2 AND app_id = $3 AND user_id = $4
-			  AND hold_type = 'task' AND status = 'active'
-		)
-	`, id, p.WorkspaceID, p.AppID, p.UserID).Scan(&valid)
-	if err != nil || !valid {
-		return uuid.Nil, false, errors.New("active task hold not found")
+		SELECT reserved_nano_usd - consumed_nano_usd FROM wallet_holds
+		WHERE id = $1 AND workspace_id = $2 AND app_id = $3 AND user_id = $4
+		  AND hold_type = 'task' AND status = 'active' AND expires_at > clock_timestamp()
+		  AND (NOT $5::boolean OR api_key_id = $6)
+	`, id, p.WorkspaceID, p.AppID, p.UserID, p.DailyLimitNanoUSD != nil, p.APIKeyID).Scan(&remaining)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return uuid.Nil, errors.New("active task hold not found")
 	}
-	return id, true, nil
+	if err != nil {
+		return uuid.Nil, err
+	}
+	if remaining < minimumCharge {
+		return uuid.Nil, billing.ErrBudgetExceeded
+	}
+	return id, nil
 }
 
 func (h *Handler) enqueueLog(
@@ -821,53 +1067,6 @@ func (h *Handler) writeCapabilityError(w http.ResponseWriter, err error) {
 	}
 }
 
-func extractJSONUsage(body []byte, isAnthropic bool) (inTok, outTok int) {
-	var parsed struct {
-		Usage *struct {
-			PromptTokens     int `json:"prompt_tokens"`
-			CompletionTokens int `json:"completion_tokens"`
-			InputTokens      int `json:"input_tokens"`
-			OutputTokens     int `json:"output_tokens"`
-		} `json:"usage"`
-	}
-	if json.Unmarshal(body, &parsed) != nil || parsed.Usage == nil {
-		return 0, 0
-	}
-	if isAnthropic || parsed.Usage.InputTokens > 0 || parsed.Usage.OutputTokens > 0 {
-		return parsed.Usage.InputTokens, parsed.Usage.OutputTokens
-	}
-	return parsed.Usage.PromptTokens, parsed.Usage.CompletionTokens
-}
-
-func extractStreamChunkUsage(data []byte) (inTok, outTok int) {
-	var chunk struct {
-		Usage *struct {
-			PromptTokens     int `json:"prompt_tokens"`
-			CompletionTokens int `json:"completion_tokens"`
-			InputTokens      int `json:"input_tokens"`
-			OutputTokens     int `json:"output_tokens"`
-		} `json:"usage"`
-		Message *struct {
-			Usage *struct {
-				InputTokens  int `json:"input_tokens"`
-				OutputTokens int `json:"output_tokens"`
-			} `json:"usage"`
-		} `json:"message"`
-	}
-	if json.Unmarshal(data, &chunk) != nil {
-		return 0, 0
-	}
-	if chunk.Usage != nil {
-		inTok = max(chunk.Usage.PromptTokens, chunk.Usage.InputTokens)
-		outTok = max(chunk.Usage.CompletionTokens, chunk.Usage.OutputTokens)
-	}
-	if chunk.Message != nil && chunk.Message.Usage != nil {
-		inTok = max(inTok, chunk.Message.Usage.InputTokens)
-		outTok = max(outTok, chunk.Message.Usage.OutputTokens)
-	}
-	return inTok, outTok
-}
-
 func signPayload(secret []byte, timestamp string, body []byte) string {
 	mac := hmac.New(sha256.New, secret)
 	mac.Write([]byte(timestamp))
@@ -891,12 +1090,4 @@ func ensureLeadingSlash(p string) string {
 		return p
 	}
 	return "/" + p
-}
-
-func cloneMap(src map[string]any) map[string]any {
-	dst := make(map[string]any, len(src))
-	for k, v := range src {
-		dst[k] = v
-	}
-	return dst
 }

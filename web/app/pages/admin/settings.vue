@@ -10,7 +10,7 @@ const workspace = ref<PortalContext | null>(null)
 const form = reactive({
   name: '',
   custom_domain: '',
-  brand_name: 'SoloMux',
+  brand_name: 'SoloAPI',
   announcement: '',
   default_model: 'solo-auto',
 })
@@ -24,7 +24,7 @@ onMounted(async () => {
     workspace.value = me.workspace
     form.name = me.workspace.name || ''
     form.custom_domain = me.workspace.custom_domain || ''
-    form.brand_name = me.workspace.solomux_config?.brand_name || 'SoloMux'
+    form.brand_name = (me.workspace.solomux_config?.brand_name && me.workspace.solomux_config.brand_name !== 'SoloMux') ? me.workspace.solomux_config.brand_name : 'SoloAPI'
     form.announcement = me.workspace.solomux_config?.announcement || ''
     form.default_model = me.workspace.solomux_config?.default_model || 'solo-auto'
   } catch (e: any) {
@@ -50,7 +50,7 @@ async function save() {
         },
       }),
     })
-    notice.value = isZh.value ? '网关与 SoloMux 门户设置已保存' : 'Settings saved'
+    notice.value = isZh.value ? '网关与 SoloAPI 门户设置已保存' : 'Settings saved'
   } catch (e: any) {
     errorMsg.value = e.message
   } finally {
@@ -62,9 +62,9 @@ async function save() {
 <template>
   <div class="space-y-6 max-w-3xl">
     <div>
-      <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '网关与门户设置' : 'Gateway & SoloMux Settings' }}</h1>
+      <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '网关与门户设置' : 'Gateway & Portal Settings' }}</h1>
       <p class="text-sm text-slate-500 mt-0.5">
-        {{ isZh ? '配置当前 Workspace 的 SoloMux 用户门户品牌、默认推荐模型、自定义域名与公告' : 'Configure current Workspace SoloMux portal branding and custom domain.' }}
+        {{ isZh ? '配置当前 Workspace 的 SoloAPI 用户门户品牌、默认推荐模型、自定义域名与公告' : 'Configure current Workspace SoloAPI portal branding and custom domain.' }}
       </p>
     </div>
 
@@ -76,7 +76,7 @@ async function save() {
         <UFormField :label="isZh ? '空间名称' : 'Workspace Name'">
           <UInput v-model="form.name" required class="w-full" />
         </UFormField>
-        <UFormField :label="isZh ? 'SoloMux 门户品牌名称' : 'SoloMux Brand Name'">
+        <UFormField :label="isZh ? '门户品牌名称' : 'Portal Brand Name'">
           <UInput v-model="form.brand_name" required class="w-full" />
         </UFormField>
         <UFormField :label="isZh ? '绑定访问域名（留空则默认空间继续服务主域名）' : 'Custom Domain'">
@@ -85,8 +85,8 @@ async function save() {
         <UFormField :label="isZh ? '门户默认推荐模型' : 'Default Recommended Model'">
           <UInput v-model="form.default_model" placeholder="solo-auto" class="w-full" />
         </UFormField>
-        <UFormField :label="isZh ? 'SoloMux 用户公告（展示于用户门户顶部）' : 'Portal Announcement'">
-          <UTextarea v-model="form.announcement" :rows="3" :placeholder="isZh ? '例如：欢迎使用 SoloMux，推荐使用 model: solo-auto 自动选择性价比最优模型。' : 'Optional announcement banner...'" class="w-full" />
+        <UFormField :label="isZh ? '用户门户公告（展示于门户顶部）' : 'Portal Announcement'">
+          <UTextarea v-model="form.announcement" :rows="3" :placeholder="isZh ? '例如：欢迎使用 SoloAPI，推荐使用 model: solo-auto 自动选择性价比最优模型。' : 'Optional announcement banner...'" class="w-full" />
         </UFormField>
         <UButton type="submit" :loading="saving" icon="i-lucide-save">
           {{ isZh ? '保存设置' : 'Save Settings' }}

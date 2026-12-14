@@ -1,20 +1,51 @@
 <script setup lang="ts">
+import type { UseKeyOption } from '~/components/UseModelDialog.vue'
+
 definePageMeta({ layout: 'portal' })
 
 const { api, formatNanoUSD } = useSoloApi()
 const { isZh } = useI18nText()
 
 const caps = ref<any[]>([])
+const apiKeys = ref<any[]>([])
 const hasSoloAuto = ref(false)
 const searchQuery = ref('')
+const copiedSlug = ref('')
+
+// UseModelDialog state
 const useOpen = ref(false)
 const activeSlug = ref('solo-auto')
-const codeTab = ref<'curl' | 'python' | 'js'>('curl')
+const activeKind = ref('model')
 
 onMounted(async () => {
-  const res = await api<{ capabilities: any[]; has_solo_auto: boolean }>('/api/v1/portal/capabilities')
-  caps.value = res.capabilities || []
-  hasSoloAuto.value = res.has_solo_auto
+  const [cRes, kRes] = await Promise.all([
+    api<{ capabilities: any[]; has_solo_auto: boolean }>('/api/v1/portal/capabilities'),
+    api<{ api_keys: any[] }>('/api/v1/api-keys').catch(() => ({ api_keys: [] })),
+  ])
+  caps.value = cRes.capabilities || []
+  hasSoloAuto.value = cRes.has_solo_auto
+  apiKeys.value = kRes.api_keys || []
+})
+
+const keyOptions = computed<UseKeyOption[]>(() =>
+  apiKeys.value
+    .filter(k => k.is_active !== false)
+    .map(k => ({
+      id: k.id,
+      name: k.name,
+      key_prefix: k.key_prefix,
+    })),
+)
+
+const modelOptions = computed(() => {
+  const list: Array<{ slug: string; name?: string; kind?: string }> = []
+  if (hasSoloAuto.value) {
+    list.push({ slug: 'solo-auto', name: isZh.value ? '智能路由推荐' : 'Smart Router', kind: 'model' })
+  }
+  for (const c of caps.value) {
+    list.push({ slug: c.slug, name: c.name, kind: c.kind })
+  }
+  return list
 })
 
 const filtered = computed(() => {
@@ -23,93 +54,138 @@ const filtered = computed(() => {
   return caps.value.filter(c => c.slug.toLowerCase().includes(q) || c.name.toLowerCase().includes(q))
 })
 
-function openSnippet(slug: string) {
+function openUse(slug: string, kind = 'model') {
   activeSlug.value = slug
+  activeKind.value = kind
   useOpen.value = true
 }
 
-const snippet = computed(() => {
-  const origin = import.meta.client ? window.location.origin : 'http://127.0.0.1:8080'
-  if (codeTab.value === 'python') {
-    return `from openai import OpenAI\nclient = OpenAI(base_url="${origin}/v1", api_key="sk-solo-YOUR_KEY")\nresp = client.chat.completions.create(model="${activeSlug.value}", messages=[{"role":"user","content":"Hello"}])\nprint(resp.choices[0].message.content)`
+async function copySlug(slug: string) {
+  try {
+    await navigator.clipboard.writeText(slug)
+    copiedSlug.value = slug
+    setTimeout(() => {
+      if (copiedSlug.value === slug) copiedSlug.value = ''
+    }, 1500)
+  } catch {
+    // ignore clipboard errors
   }
-  if (codeTab.value === 'js') {
-    return `await fetch("${origin}/v1/chat/completions", {\n  method: "POST",\n  headers: { "Authorization": "Bearer sk-solo-YOUR_KEY", "Content-Type": "application/json" },\n  body: JSON.stringify({ model: "${activeSlug.value}", messages: [{ role: "user", content: "Hello" }] })\n});`
-  }
-  return `curl ${origin}/v1/chat/completions \\\n  -H "Authorization: Bearer sk-solo-YOUR_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${activeSlug.value}","messages":[{"role":"user","content":"Hello"}]}'`
-})
+}
 </script>
 
 <template>
   <div class="space-y-6">
+    <!-- Header -->
     <div class="flex flex-wrap items-center justify-between gap-4">
       <div>
         <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '可用模型与能力目录' : 'Models & Capabilities' }}</h1>
         <p class="text-sm text-slate-500 mt-0.5">
-          {{ isZh ? '查看当前空间开放的模型、Tool、MCP、Agent 及其公开资费' : 'Browse available models, tools, MCP servers, and published pricing.' }}
+          {{ isZh ? '浏览当前开放的模型、Tool、MCP、Agent 与资费，点击「使用」获取多协议接入代码' : 'Browse available models, capabilities, tariffs, and multi-protocol setup.' }}
         </p>
       </div>
       <UInput v-model="searchQuery" icon="i-lucide-search" :placeholder="isZh ? '搜索模型名称...' : 'Search models...'" class="w-64" />
     </div>
 
-    <UCard v-if="hasSoloAuto" class="border-blue-200 bg-blue-50/40">
+    <!-- solo-auto Featured Banner (user-friendly, no internal T0-T3 jargon) -->
+    <div
+      v-if="hasSoloAuto"
+      class="rounded-2xl border border-blue-200/80 bg-gradient-to-r from-blue-50/90 via-indigo-50/50 to-white p-5 shadow-xs"
+    >
       <div class="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <div class="flex items-center gap-2">
-            <span class="font-mono font-bold text-blue-700">solo-auto</span>
-            <UBadge color="primary" size="xs">{{ isZh ? '智能路由推荐' : 'Smart Router' }}</UBadge>
+        <div class="flex items-start gap-3.5">
+          <div class="w-10 h-10 rounded-xl bg-blue-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+            <UIcon name="i-lucide-sparkles" class="w-5 h-5" />
           </div>
-          <p class="text-xs text-slate-600 mt-1">
-            {{ isZh ? '根据请求复杂度自动路由至 T0–T3 档位最合适模型，兼顾速度与成本。' : 'Automatically selects the best T0-T3 model per request complexity.' }}
-          </p>
-        </div>
-        <UButton size="sm" icon="i-lucide-code" @click="openSnippet('solo-auto')">
-          {{ isZh ? '查看接入代码' : 'Code Snippet' }}
-        </UButton>
-      </div>
-    </UCard>
-
-    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-      <UCard v-for="c in filtered" :key="c.id">
-        <div class="flex items-start justify-between gap-2">
           <div>
             <div class="flex items-center gap-2">
-              <UBadge size="xs" color="neutral">{{ c.kind }}</UBadge>
-              <span class="font-mono font-semibold text-sm text-slate-900">{{ c.slug }}</span>
+              <span class="font-mono font-bold text-base text-slate-900">solo-auto</span>
+              <UBadge color="primary" variant="subtle" size="xs">{{ isZh ? '智能路由推荐' : 'Smart Router' }}</UBadge>
             </div>
-            <div class="text-xs text-slate-500 mt-1">{{ c.name }}</div>
-          </div>
-          <UBadge v-if="c.solo_auto_tier !== null && c.solo_auto_tier !== undefined" size="xs" color="primary">
-            T{{ c.solo_auto_tier }}
-          </UBadge>
-        </div>
-
-        <div class="mt-4 text-xs text-slate-600">
-          <div v-if="c.kind === 'model'">
-            {{ isZh ? '输入' : 'In' }}: {{ formatNanoUSD(c.input_price_nano_usd) }}/1M · {{ isZh ? '输出' : 'Out' }}: {{ formatNanoUSD(c.output_price_nano_usd) }}/1M
-          </div>
-          <div v-else>
-            {{ formatNanoUSD(c.unit_price_nano_usd) }} / {{ c.pricing_unit }}
+            <p class="text-xs text-slate-600 mt-1">
+              {{ isZh ? '根据每次请求的任务复杂度自动匹配最优模型，兼顾响应速度与性价比。' : 'Automatically selects the optimal model per request to balance speed and cost.' }}
+            </p>
           </div>
         </div>
-
-        <UButton size="xs" variant="soft" block class="mt-4" icon="i-lucide-code" @click="openSnippet(c.slug)">
-          {{ isZh ? '接入示例' : 'View Code' }}
+        <UButton size="sm" icon="i-lucide-code-2" @click="openUse('solo-auto', 'model')">
+          {{ isZh ? '使用 / 接入' : 'Use Model' }}
         </UButton>
-      </UCard>
+      </div>
     </div>
 
-    <UModal v-model:open="useOpen" :title="`${isZh ? '接入示例' : 'Integration'}: ${activeSlug}`">
-      <template #body>
-        <div class="space-y-3">
-          <div class="flex gap-1.5">
-            <UButton size="xs" :variant="codeTab === 'curl' ? 'solid' : 'outline'" color="neutral" @click="codeTab = 'curl'">cURL</UButton>
-            <UButton size="xs" :variant="codeTab === 'python' ? 'solid' : 'outline'" color="neutral" @click="codeTab = 'python'">Python</UButton>
-            <UButton size="xs" :variant="codeTab === 'js' ? 'solid' : 'outline'" color="neutral" @click="codeTab = 'js'">Node.js</UButton>
+    <!-- Equal-Height Model Cards -->
+    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+      <div
+        v-for="c in filtered"
+        :key="c.id"
+        class="flex flex-col justify-between rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs hover:border-blue-300/80 hover:shadow-sm transition-all"
+      >
+        <div>
+          <!-- Card Title & Kind -->
+          <div class="flex items-start justify-between gap-2">
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center gap-1.5">
+                <span class="font-mono font-semibold text-[15px] text-slate-900 truncate">{{ c.slug }}</span>
+                <button
+                  type="button"
+                  class="text-slate-400 hover:text-slate-700 p-0.5 rounded transition-colors cursor-pointer shrink-0"
+                  :title="isZh ? '复制模型 ID' : 'Copy model ID'"
+                  @click="copySlug(c.slug)"
+                >
+                  <UIcon :name="copiedSlug === c.slug ? 'i-lucide-check' : 'i-lucide-copy'" class="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div v-if="c.name && c.name !== c.slug" class="text-xs text-slate-500 mt-0.5 truncate">{{ c.name }}</div>
+            </div>
+            <UBadge size="xs" color="neutral" variant="subtle" class="shrink-0 uppercase">{{ c.kind }}</UBadge>
           </div>
-          <pre class="bg-slate-900 text-slate-100 text-xs p-3 rounded-lg overflow-x-auto whitespace-pre-wrap">{{ snippet }}</pre>
+
+          <!-- Pricing Box -->
+          <div class="mt-4 rounded-xl bg-slate-50/90 border border-slate-100 px-3 py-2.5 text-xs">
+            <template v-if="c.kind === 'model'">
+              <div class="grid grid-cols-2 gap-x-3 gap-y-1.5">
+                <div class="flex items-center justify-between">
+                  <span class="text-slate-500">{{ isZh ? '输入' : 'Input' }}</span>
+                  <span class="font-mono font-medium text-slate-800">{{ formatNanoUSD(c.input_price_nano_usd) }}/1M</span>
+                </div>
+                <div class="flex items-center justify-between">
+                  <span class="text-slate-500">{{ isZh ? '输出' : 'Output' }}</span>
+                  <span class="font-mono font-medium text-slate-800">{{ formatNanoUSD(c.output_price_nano_usd) }}/1M</span>
+                </div>
+                <template v-if="c.cache_read_price_nano_usd || c.cache_write_price_nano_usd">
+                  <div class="flex items-center justify-between pt-1 border-t border-slate-200/70">
+                    <span class="text-slate-400">{{ isZh ? '缓存读' : 'Cache R' }}</span>
+                    <span class="font-mono text-slate-600">{{ formatNanoUSD(c.cache_read_price_nano_usd) }}/1M</span>
+                  </div>
+                  <div class="flex items-center justify-between pt-1 border-t border-slate-200/70">
+                    <span class="text-slate-400">{{ isZh ? '缓存写' : 'Cache W' }}</span>
+                    <span class="font-mono text-slate-600">{{ formatNanoUSD(c.cache_write_price_nano_usd) }}/1M</span>
+                  </div>
+                </template>
+              </div>
+            </template>
+            <div v-else class="flex items-center justify-between">
+              <span class="text-slate-500">{{ isZh ? '按次计费' : 'Unit Price' }}</span>
+              <span class="font-mono font-medium text-slate-800">{{ formatNanoUSD(c.unit_price_nano_usd) }} / {{ c.pricing_unit }}</span>
+            </div>
+          </div>
         </div>
-      </template>
-    </UModal>
+
+        <UButton size="sm" variant="soft" color="primary" block class="mt-4" icon="i-lucide-code-2" @click="openUse(c.slug, c.kind)">
+          {{ isZh ? '使用' : 'Use' }}
+        </UButton>
+      </div>
+    </div>
+
+    <div v-if="!filtered.length" class="rounded-2xl border border-dashed border-slate-200 py-12 text-center text-sm text-slate-400">
+      {{ isZh ? '暂无匹配的可用模型或能力' : 'No matching capabilities found.' }}
+    </div>
+
+    <UseModelDialog
+      v-model:open="useOpen"
+      :model-id="activeSlug"
+      :kind="activeKind"
+      :models="modelOptions"
+      :keys="keyOptions"
+    />
   </div>
 </template>

@@ -32,7 +32,7 @@ onMounted(async () => {
     <div>
       <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '账户总览' : 'Dashboard' }}</h1>
       <p class="text-sm text-slate-500 mt-0.5">
-        {{ isZh ? '欢迎使用 SoloMux 统一 AI 网关，支持 OpenAI / Anthropic / MCP / Tool 及 model: "solo-auto"' : 'Welcome to SoloMux unified AI capability gateway.' }}
+        {{ isZh ? '欢迎使用 SoloAPI 统一 AI 网关，支持 OpenAI / Responses / Anthropic / MCP / Tool 及 model: "solo-auto"' : 'Welcome to SoloAPI unified AI capability gateway.' }}
       </p>
     </div>
 

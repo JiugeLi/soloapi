@@ -3,9 +3,12 @@ definePageMeta({ layout: 'admin' })
 
 const { api, formatNanoUSD } = useSoloApi()
 const { isZh } = useI18nText()
+const route = useRoute()
+const workspaceId = computed(() => typeof route.query.workspace_id === 'string' ? route.query.workspace_id : '')
 
 const logs = ref<any[]>([])
 const loading = ref(false)
+const loadError = ref('')
 const searchQuery = ref('')
 const kindFilter = ref<'all' | 'model' | 'tool' | 'mcp' | 'agent'>('all')
 const statusFilter = ref<'all' | 'success' | 'error'>('all')
@@ -13,18 +16,36 @@ const providerFilter = ref('')
 
 const detailsOpen = ref(false)
 const selectedLog = ref<any>(null)
+let activeLoad: AbortController | undefined
 
 async function load() {
+  activeLoad?.abort()
+  const controller = new AbortController()
+  activeLoad = controller
   loading.value = true
+  loadError.value = ''
   try {
-    const res = await api<{ logs: any[] }>('/api/v1/request-logs?limit=200')
-    logs.value = res.logs || []
+    const query = new URLSearchParams({ limit: '200' })
+    if (workspaceId.value) query.set('workspace_id', workspaceId.value)
+    const res = await api<{ logs: any[] }>(`/api/v1/request-logs?${query}`, { signal: controller.signal })
+    if (!controller.signal.aborted) logs.value = res.logs || []
+  } catch (error) {
+    if (!controller.signal.aborted) loadError.value = error instanceof Error ? error.message : String(error)
   } finally {
-    loading.value = false
+    if (activeLoad === controller) loading.value = false
   }
 }
 
-onMounted(load)
+onMounted(() => {
+  watch(workspaceId, () => {
+    logs.value = []
+    detailsOpen.value = false
+    void load()
+  }, { immediate: true })
+})
+onBeforeUnmount(() => activeLoad?.abort())
+
+const formatLogAmount = (amount: number) => formatNanoUSD(amount, 9)
 
 const filtered = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
@@ -74,6 +95,13 @@ function openDetails(l: any) {
       </UButton>
     </div>
 
+    <UAlert
+      v-if="loadError"
+      color="error"
+      :title="isZh ? '请求日志加载失败' : 'Could not load request logs'"
+      :description="loadError"
+    />
+
     <!-- 5 KPI Cards -->
     <div class="grid grid-cols-2 lg:grid-cols-5 gap-4">
       <UCard>
@@ -86,12 +114,12 @@ function openDetails(l: any) {
       </UCard>
       <UCard>
         <div class="text-xs text-slate-500">{{ isZh ? '用户扣费总额' : 'Total Charged' }}</div>
-        <div class="text-xl font-bold text-slate-900 mt-1">{{ formatNanoUSD(stats.chargeNano) }}</div>
+        <div class="text-xl font-bold text-slate-900 mt-1">{{ formatLogAmount(stats.chargeNano) }}</div>
       </UCard>
       <UCard>
         <div class="text-xs text-slate-500">{{ isZh ? '上游成本 / 净毛利' : 'Cost / Profit' }}</div>
         <div class="text-sm font-semibold text-slate-800 mt-1.5">
-          {{ formatNanoUSD(stats.costNano) }} / <span class="text-emerald-600">{{ formatNanoUSD(stats.profitNano) }}</span>
+          {{ formatLogAmount(stats.costNano) }} / <span class="text-emerald-600">{{ formatLogAmount(stats.profitNano) }}</span>
         </div>
       </UCard>
       <UCard>
@@ -144,17 +172,29 @@ function openDetails(l: any) {
               @click="openDetails(l)"
             >
               <td class="px-4 py-3 text-xs text-slate-500 whitespace-nowrap">{{ new Date(l.created_at).toLocaleString() }}</td>
-              <td class="px-4 py-3 font-mono text-xs font-medium">{{ l.capability_kind }}:{{ l.capability_slug }}</td>
+              <td class="px-4 py-3 font-mono text-xs">
+                <div class="font-medium">{{ l.capability_kind }}:{{ l.capability_slug }}</div>
+                <div class="max-w-52 truncate text-slate-500" :title="l.request_id">{{ l.request_id }}</div>
+              </td>
               <td class="px-4 py-3 text-xs">{{ l.provider_slug || '-' }}</td>
               <td class="px-4 py-3"><UBadge :color="l.status_code < 400 ? 'success' : 'error'" size="xs">{{ l.status_code }}</UBadge></td>
               <td class="px-4 py-3 text-xs">{{ l.input_tokens }} / {{ l.output_tokens }}</td>
-              <td class="px-4 py-3 font-medium text-xs">{{ formatNanoUSD(l.charge_nano_usd) }}</td>
-              <td class="px-4 py-3 text-emerald-600 font-medium text-xs">{{ formatNanoUSD(l.profit_nano_usd) }}</td>
+              <td class="px-4 py-3 font-medium text-xs">{{ formatLogAmount(l.charge_nano_usd) }}</td>
+              <td class="px-4 py-3 text-emerald-600 font-medium text-xs">{{ formatLogAmount(l.profit_nano_usd) }}</td>
               <td class="px-4 py-3 text-xs text-slate-500">{{ l.ttfb_ms }}ms / {{ l.latency_ms }}ms</td>
             </tr>
-            <tr v-if="!filtered.length">
+            <tr v-if="loading && !logs.length">
               <td colspan="8" class="px-4 py-10 text-center text-slate-400">
-                {{ isZh ? '暂无符合条件的请求记录' : 'No matching request logs.' }}
+                {{ isZh ? '正在加载请求日志…' : 'Loading request logs…' }}
+              </td>
+            </tr>
+            <tr v-else-if="!loading && !loadError && !filtered.length">
+              <td colspan="8" class="px-4 py-10 text-center text-slate-400">
+                {{
+                  logs.length
+                    ? (isZh ? '暂无符合条件的请求记录' : 'No matching request logs.')
+                    : (isZh ? '当前工作空间暂无网关请求记录' : 'This workspace has no gateway request logs yet.')
+                }}
               </td>
             </tr>
           </tbody>
@@ -174,7 +214,7 @@ function openDetails(l: any) {
             <div><span class="text-slate-400">Status:</span> <span>HTTP {{ selectedLog.status_code }}</span></div>
             <div><span class="text-slate-400">Latency:</span> <span>TTFB {{ selectedLog.ttfb_ms }}ms / Total {{ selectedLog.latency_ms }}ms</span></div>
             <div><span class="text-slate-400">Tokens:</span> <span>In {{ selectedLog.input_tokens }} / Out {{ selectedLog.output_tokens }}</span></div>
-            <div><span class="text-slate-400">Charge / Cost:</span> <span>{{ formatNanoUSD(selectedLog.charge_nano_usd) }} / {{ formatNanoUSD(selectedLog.cost_nano_usd) }}</span></div>
+            <div><span class="text-slate-400">Charge / Cost:</span> <span>{{ formatLogAmount(selectedLog.charge_nano_usd) }} / {{ formatLogAmount(selectedLog.cost_nano_usd) }}</span></div>
           </div>
           <UAlert v-if="selectedLog.error_message" color="error" :title="selectedLog.error_message" />
         </div>

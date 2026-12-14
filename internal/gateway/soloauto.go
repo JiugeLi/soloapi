@@ -82,6 +82,7 @@ func ClassifyComplexity(messages []any, hasTools bool) (tier int, reason string)
 }
 
 // SelectSoloAutoModel picks the enabled tiered model closest to targetTier (preferring exact, then higher, then lower).
+// A model may belong to multiple tiers via SoloAutoTiers.
 func SelectSoloAutoModel(models []capability.Capability, targetTier int) (capability.Capability, bool) {
 	var (
 		best      capability.Capability
@@ -90,23 +91,29 @@ func SelectSoloAutoModel(models []capability.Capability, targetTier int) (capabi
 	)
 
 	for _, m := range models {
-		if m.SoloAutoTier == nil {
+		tiers := m.SoloAutoTiers
+		if len(tiers) == 0 && m.SoloAutoTier != nil {
+			tiers = []int{*m.SoloAutoTier}
+		}
+		if len(tiers) == 0 {
 			continue
 		}
-		diff := *m.SoloAutoTier - targetTier
-		var distance int
-		if diff == 0 {
-			distance = 0
-		} else if diff > 0 {
-			// Prefer stepping up before stepping down.
-			distance = diff * 2
-		} else {
-			distance = (-diff)*2 + 1
-		}
-		if !found || distance < bestScore {
-			best = m
-			bestScore = distance
-			found = true
+		for _, t := range tiers {
+			diff := t - targetTier
+			var distance int
+			if diff == 0 {
+				distance = 0
+			} else if diff > 0 {
+				// Prefer stepping up before stepping down.
+				distance = diff * 2
+			} else {
+				distance = (-diff)*2 + 1
+			}
+			if !found || distance < bestScore {
+				best = m
+				bestScore = distance
+				found = true
+			}
 		}
 	}
 	return best, found

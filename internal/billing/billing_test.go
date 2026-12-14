@@ -297,3 +297,65 @@ func TestConcurrentRedeemCodeRace(t *testing.T) {
 		t.Fatalf("reconcile: %v", err)
 	}
 }
+
+func TestSettlementPreservesOtherReservations(t *testing.T) {
+	pool, wsID, appID, userID := setupTestDB(t)
+	ctx := context.Background()
+	ledger := billing.NewLedger(pool)
+	wallet, err := ledger.Credit(ctx, billing.CreditInput{
+		WorkspaceID: wsID, AppID: appID, UserID: userID,
+		AmountNanoUSD: 100, IdempotencyKey: "overage-credit",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	request := billing.ReserveInput{
+		WorkspaceID: wsID, AppID: appID, UserID: userID,
+		AmountNanoUSD: 20, IdempotencyKey: "request-a",
+	}
+	first, err := ledger.Reserve(ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.AmountNanoUSD = 70
+	request.IdempotencyKey = "request-b"
+	second, err := ledger.Reserve(ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	for _, item := range []struct {
+		id        uuid.UUID
+		requested int64
+		expected  int64
+	}{
+		{first.ID, 90, 30},
+		{second.ID, 70, 70},
+	} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 2 {
+				settled, err := ledger.SettleHold(ctx, item.id, item.requested, "")
+				if err != nil || settled.ActualNanoUSD != item.expected {
+					t.Errorf("settle %s: got charge %d and error %v, want charge %d", item.id, settled.ActualNanoUSD, err, item.expected)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	got, err := ledger.GetWallet(ctx, wsID, appID, userID)
+	if err != nil || got.BalanceNanoUSD != 0 || got.ReservedNanoUSD != 0 {
+		t.Fatalf("expected zero balance and reserves, got %+v, %v", got, err)
+	}
+	if err := ledger.ReconcileWallet(ctx, wallet.ID); err != nil {
+		t.Fatal(err)
+	}
+	var debits int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM ledger_entries WHERE wallet_id = $1 AND entry_type = 'settle'`, wallet.ID).Scan(&debits); err != nil || debits != 2 {
+		t.Fatalf("expected one debit per hold, got %d, %v", debits, err)
+	}
+}

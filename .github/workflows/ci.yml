@@ -41,8 +41,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Install & generate static SPA
+      - name: Type-check & generate static SPA
         working-directory: web
         run: |
-          npm install
+          npm ci
+          npm run typecheck
           npm run generate

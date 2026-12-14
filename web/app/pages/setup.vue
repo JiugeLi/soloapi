@@ -68,7 +68,7 @@ async function submit() {
               {{ isZh ? '创建 Owner 账号与默认空间' : 'Create Owner & Default Workspace' }}
             </h1>
             <p class="text-xs text-slate-500">
-              {{ isZh ? '默认 Workspace 的 SoloMux 用户门户将挂载在主域名，管理后台位于 /admin' : 'Default Workspace serves SoloMux on main domain; admin console lives at /admin.' }}
+              {{ isZh ? '默认 Workspace 的 SoloAPI 用户门户将挂载在主域名，管理后台位于 /admin' : 'Default Workspace serves SoloAPI portal on main domain; admin console lives at /admin.' }}
             </p>
           </div>
         </template>

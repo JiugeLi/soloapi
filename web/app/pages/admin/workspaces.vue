@@ -6,7 +6,7 @@ const { isZh } = useI18nText()
 
 const workspaces = ref<any[]>([])
 const appsByWs = ref<Record<string, any[]>>({})
-const wsForm = reactive({ slug: '', name: '', custom_domain: '', brand_name: 'SoloMux' })
+const wsForm = reactive({ slug: '', name: '', custom_domain: '', brand_name: 'SoloAPI' })
 const appForm = reactive({ workspace_id: '', slug: '', name: '' })
 const errorMsg = ref('')
 
@@ -66,7 +66,7 @@ async function createApp() {
     <div>
       <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? 'Workspace 与 App 管理' : 'Workspaces & Apps' }}</h1>
       <p class="text-sm text-slate-500 mt-0.5">
-        {{ isZh ? '每个 Workspace 自动拥有一个独立 SoloMux 用户门户；仅默认空间占用主域名，其余空间通过自定义域名访问' : 'Each Workspace owns a built-in SoloMux portal and optional custom Apps.' }}
+        {{ isZh ? '每个 Workspace 自动拥有一个独立 SoloAPI 用户门户；仅默认空间占用主域名，其余空间通过自定义域名访问' : 'Each Workspace owns a built-in SoloAPI portal and optional custom Apps.' }}
       </p>
     </div>
 
@@ -79,7 +79,7 @@ async function createApp() {
           <UInput v-model="wsForm.slug" placeholder="Slug (e.g. acme)" required class="w-full" />
           <UInput v-model="wsForm.name" :placeholder="isZh ? '空间名称' : 'Name'" required class="w-full" />
           <UInput v-model="wsForm.custom_domain" :placeholder="isZh ? '自定义门户域名（如 portal.acme.com）' : 'Custom Domain'" class="w-full" />
-          <UInput v-model="wsForm.brand_name" :placeholder="isZh ? 'SoloMux 品牌名' : 'SoloMux Brand Name'" class="w-full" />
+          <UInput v-model="wsForm.brand_name" :placeholder="isZh ? '门户品牌名' : 'Portal Brand Name'" class="w-full" />
           <UButton type="submit" icon="i-lucide-plus">{{ isZh ? '创建空间' : 'Create Workspace' }}</UButton>
         </form>
       </UCard>

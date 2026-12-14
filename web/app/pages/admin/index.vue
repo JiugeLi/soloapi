@@ -52,7 +52,7 @@ onMounted(async () => {
       <div>
         <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '运营数据总览' : 'Operations Overview' }}</h1>
         <p class="text-sm text-slate-500 mt-0.5">
-          {{ isZh ? '按全站、Workspace 或 App（SoloMux / 独立产品）实时下钻统计用户、订单与毛利' : 'Real-time users, revenue, and net profit sliced by Workspace and App.' }}
+          {{ isZh ? '按全站、Workspace 或 App（SoloAPI 门户 / 独立产品）实时下钻统计用户、订单与毛利' : 'Real-time users, revenue, and net profit sliced by Workspace and App.' }}
         </p>
       </div>
       <div class="flex gap-2">

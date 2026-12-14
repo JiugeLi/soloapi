@@ -16,31 +16,31 @@ const createOpen = ref(false)
 const createForm = reactive({
   kind: 'model',
   slug: '',
-  name: '',
   input_usd_per_1m: 1.0,
   output_usd_per_1m: 2.0,
+  cache_read_usd_per_1m: 0.25,
+  cache_write_usd_per_1m: 1.0,
   unit_usd: 0.0,
-  procurement_usd_per_1m: 0.5,
-  solo_auto_tier: '' as string | number,
 })
 
-// Edit Modal
+// Edit Modal (Pure Marketplace Selling Tariff & Status)
 const editOpen = ref(false)
 const editingCap = ref<any>(null)
 const editForm = reactive({
-  name: '',
+  slug: '',
   input_usd_per_1m: 0,
   output_usd_per_1m: 0,
+  cache_read_usd_per_1m: 0,
+  cache_write_usd_per_1m: 0,
   unit_usd: 0,
-  procurement_usd_per_1m: 0,
-  solo_auto_tier: '' as string | number,
   is_enabled: true,
 })
 
-// Use / Debug Dialog (mirrors original UseModelDialog)
+// Use / Debug Dialog (3 protocols)
 const useOpen = ref(false)
 const useCap = ref<any>(null)
 const useTab = ref<'curl' | 'python' | 'js'>('curl')
+const useProtocol = ref<'openai_chat' | 'openai_responses' | 'anthropic_messages'>('openai_chat')
 const apiKeys = ref<any[]>([])
 const testKey = ref('')
 const testPrompt = ref('你好，请简单介绍你自己。')
@@ -63,8 +63,8 @@ onMounted(load)
 const routesByCapId = computed(() => {
   const map: Record<string, any[]> = {}
   for (const r of routes.value) {
-    if (!map[r.capability_id]) map[r.capability_id] = []
-    map[r.capability_id].push(r)
+    const routes = (map[r.capability_id] ??= [])
+    routes.push(r)
   }
   return map
 })
@@ -81,30 +81,28 @@ const filtered = computed(() => {
 const stats = computed(() => {
   const total = capabilities.value.length
   const enabled = capabilities.value.filter(c => c.is_enabled).length
-  const soloAutoCount = capabilities.value.filter(c => c.kind === 'model' && c.solo_auto_tier !== null && c.solo_auto_tier !== undefined).length
-  return { total, enabled, soloAutoCount }
+  const multiProviderCount = capabilities.value.filter(c => (routesByCapId.value[c.id] || []).length > 1).length
+  return { total, enabled, multiProviderCount }
 })
 
 async function createCapability() {
   errorMsg.value = ''
   try {
-    const tier = createForm.solo_auto_tier === '' ? null : Number(createForm.solo_auto_tier)
     await api('/api/v1/capabilities', {
       method: 'POST',
       body: JSON.stringify({
         kind: createForm.kind,
         slug: createForm.slug,
-        name: createForm.name || createForm.slug,
+        name: createForm.slug,
         input_price_nano_usd: Math.round(Number(createForm.input_usd_per_1m) * 1_000_000_000),
         output_price_nano_usd: Math.round(Number(createForm.output_usd_per_1m) * 1_000_000_000),
+        cache_read_price_nano_usd: Math.round(Number(createForm.cache_read_usd_per_1m) * 1_000_000_000),
+        cache_write_price_nano_usd: Math.round(Number(createForm.cache_write_usd_per_1m) * 1_000_000_000),
         unit_price_nano_usd: Math.round(Number(createForm.unit_usd) * 1_000_000_000),
-        procurement_nano_usd: Math.round(Number(createForm.procurement_usd_per_1m) * 1_000_000_000),
-        solo_auto_tier: tier,
       }),
     })
     createOpen.value = false
     createForm.slug = ''
-    createForm.name = ''
     notice.value = isZh.value ? '模型/能力已加入模型广场' : 'Capability added'
     await load()
   } catch (e: any) {
@@ -114,12 +112,12 @@ async function createCapability() {
 
 function openEdit(c: any) {
   editingCap.value = c
-  editForm.name = c.name
+  editForm.slug = c.slug
   editForm.input_usd_per_1m = Number(c.input_price_nano_usd || 0) / 1_000_000_000
   editForm.output_usd_per_1m = Number(c.output_price_nano_usd || 0) / 1_000_000_000
+  editForm.cache_read_usd_per_1m = Number(c.cache_read_price_nano_usd || 0) / 1_000_000_000
+  editForm.cache_write_usd_per_1m = Number(c.cache_write_price_nano_usd || 0) / 1_000_000_000
   editForm.unit_usd = Number(c.unit_price_nano_usd || 0) / 1_000_000_000
-  editForm.procurement_usd_per_1m = Number(c.procurement_nano_usd || 0) / 1_000_000_000
-  editForm.solo_auto_tier = c.solo_auto_tier === null || c.solo_auto_tier === undefined ? '' : c.solo_auto_tier
   editForm.is_enabled = c.is_enabled
   editOpen.value = true
 }
@@ -128,21 +126,21 @@ async function saveEdit() {
   if (!editingCap.value) return
   errorMsg.value = ''
   try {
-    const tier = editForm.solo_auto_tier === '' ? null : Number(editForm.solo_auto_tier)
     await api(`/api/v1/capabilities/${editingCap.value.id}`, {
       method: 'PATCH',
       body: JSON.stringify({
-        name: editForm.name,
+        slug: editForm.slug,
+        name: editForm.slug,
         input_price_nano_usd: Math.round(Number(editForm.input_usd_per_1m) * 1_000_000_000),
         output_price_nano_usd: Math.round(Number(editForm.output_usd_per_1m) * 1_000_000_000),
+        cache_read_price_nano_usd: Math.round(Number(editForm.cache_read_usd_per_1m) * 1_000_000_000),
+        cache_write_price_nano_usd: Math.round(Number(editForm.cache_write_usd_per_1m) * 1_000_000_000),
         unit_price_nano_usd: Math.round(Number(editForm.unit_usd) * 1_000_000_000),
-        procurement_nano_usd: Math.round(Number(editForm.procurement_usd_per_1m) * 1_000_000_000),
-        solo_auto_tier: tier,
         is_enabled: editForm.is_enabled,
       }),
     })
     editOpen.value = false
-    notice.value = isZh.value ? `已更新「${editingCap.value.slug}」定价与路由档位` : 'Updated capability'
+    notice.value = isZh.value ? `已更新「${editingCap.value.slug}」对外定价` : 'Updated pricing'
     await load()
   } catch (e: any) {
     errorMsg.value = e.message
@@ -173,6 +171,19 @@ const curlSnippet = computed(() => {
   const origin = import.meta.client ? window.location.origin : 'http://127.0.0.1:8080'
   const key = testKey.value || 'sk-solo-YOUR_API_KEY'
   if (useCap.value.kind === 'model') {
+    if (useProtocol.value === 'openai_responses') {
+      return `curl ${origin}/v1/responses \\
+  -H "Authorization: Bearer ${key}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"model":"${useCap.value.slug}","input":"Hello"}'`
+    }
+    if (useProtocol.value === 'anthropic_messages') {
+      return `curl ${origin}/v1/messages \\
+  -H "x-api-key: ${key}" \\
+  -H "anthropic-version: 2023-06-01" \\
+  -H "Content-Type: application/json" \\
+  -d '{"model":"${useCap.value.slug}","max_tokens":256,"messages":[{"role":"user","content":"Hello"}]}'`
+    }
     return `curl ${origin}/v1/chat/completions \\
   -H "Authorization: Bearer ${key}" \\
   -H "Content-Type: application/json" \\
@@ -213,26 +224,38 @@ const activeSnippet = computed(() => useTab.value === 'python' ? pythonSnippet.v
 
 async function runLiveTest() {
   if (!useCap.value || !testKey.value.trim()) {
-    testReply.value = isZh.value ? '请先在 SoloMux 门户创建一个 sk-solo-... Key 并填入上方输入框' : 'Please enter an API Key'
+    testReply.value = isZh.value ? '请先在 SoloAPI 用户门户创建一个 sk-solo-... Key 并填入上方输入框' : 'Please enter an API Key'
     return
   }
   testLoading.value = true
   testReply.value = ''
   try {
-    const url = useCap.value.kind === 'model' ? '/v1/chat/completions' : `/v1/capabilities/${useCap.value.slug}/invoke`
-    const payload = useCap.value.kind === 'model'
-      ? { model: useCap.value.slug, messages: [{ role: 'user', content: testPrompt.value }] }
-      : { input: testPrompt.value }
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${testKey.value.trim()}`,
-      },
-      body: JSON.stringify(payload),
-    })
+    let url = `/v1/capabilities/${useCap.value.slug}/invoke`
+    let payload: any = { input: testPrompt.value }
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+    if (useCap.value.kind === 'model') {
+      if (useProtocol.value === 'openai_responses') {
+        url = '/v1/responses'
+        payload = { model: useCap.value.slug, input: testPrompt.value }
+        headers['Authorization'] = `Bearer ${testKey.value.trim()}`
+      } else if (useProtocol.value === 'anthropic_messages') {
+        url = '/v1/messages'
+        payload = { model: useCap.value.slug, max_tokens: 256, messages: [{ role: 'user', content: testPrompt.value }] }
+        headers['x-api-key'] = testKey.value.trim()
+        headers['anthropic-version'] = '2023-06-01'
+      } else {
+        url = '/v1/chat/completions'
+        payload = { model: useCap.value.slug, messages: [{ role: 'user', content: testPrompt.value }] }
+        headers['Authorization'] = `Bearer ${testKey.value.trim()}`
+      }
+    } else {
+      headers['Authorization'] = `Bearer ${testKey.value.trim()}`
+    }
+    const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(payload) })
+    const prov = res.headers.get('X-SoloAPI-Provider') || '-'
+    const upProto = res.headers.get('X-SoloAPI-Upstream-Protocol') || '-'
     const text = await res.text()
-    testReply.value = `HTTP ${res.status}\n\n${text}`
+    testReply.value = `HTTP ${res.status} · provider=${prov} · upstream_protocol=${upProto}\n\n${text}`
   } catch (e: any) {
     testReply.value = e.message
   } finally {
@@ -246,14 +269,14 @@ async function runLiveTest() {
     <!-- Header -->
     <div class="flex flex-wrap items-center justify-between gap-4">
       <div>
-        <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '模型广场与统一能力定价' : 'Model Marketplace & Pricing' }}</h1>
+        <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '模型广场与对外定价' : 'Model Marketplace & Tariffs' }}</h1>
         <p class="text-sm text-slate-500 mt-0.5">
-          {{ isZh ? '集中管理平台发布的模型/Tool/MCP/Agent 定价、solo-auto 智能路由档位、启停状态与在线调试' : 'Manage published models/capabilities, USD tariffs, solo-auto tiers, and live test calls.' }}
+          {{ isZh ? '只管理面向用户的请求名（Slug）、公开售价（输入/输出/缓存读写）与上下架；多供应商路由池及分级请在「路由与调度」配置' : 'Manage published models/capabilities, 4-part USD tariffs, and live test calls. Configure pools & tiers in Routing & Pools.' }}
         </p>
       </div>
       <div class="flex gap-2">
-        <UButton to="/admin/providers" variant="outline" color="neutral" icon="i-lucide-boxes">
-          {{ isZh ? '供应商管理' : 'Providers' }}
+        <UButton to="/admin/router" variant="outline" color="neutral" icon="i-lucide-route">
+          {{ isZh ? '路由与调度' : 'Routing & Pools' }}
         </UButton>
         <UButton icon="i-lucide-plus" @click="createOpen = true">
           {{ isZh ? '新增模型 / 能力' : 'New Model / Capability' }}
@@ -267,7 +290,7 @@ async function runLiveTest() {
     <!-- Summary KPIs -->
     <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
       <UCard>
-        <div class="text-xs text-slate-500">{{ isZh ? '已收录模型与能力' : 'Total Catalog Items' }}</div>
+        <div class="text-xs text-slate-500">{{ isZh ? '模型广场收录数' : 'Total Catalog Items' }}</div>
         <div class="text-2xl font-bold text-slate-900 mt-1">{{ stats.total }}</div>
       </UCard>
       <UCard>
@@ -275,8 +298,8 @@ async function runLiveTest() {
         <div class="text-2xl font-bold text-emerald-600 mt-1">{{ stats.enabled }}</div>
       </UCard>
       <UCard>
-        <div class="text-xs text-slate-500">{{ isZh ? '参与 solo-auto 智能路由模型' : 'solo-auto Tiered Models' }}</div>
-        <div class="text-2xl font-bold text-blue-600 mt-1">{{ stats.soloAutoCount }}</div>
+        <div class="text-xs text-slate-500">{{ isZh ? '多供应商聚合模型' : 'Multi-Provider Pooled' }}</div>
+        <div class="text-2xl font-bold text-blue-600 mt-1">{{ stats.multiProviderCount }}</div>
       </UCard>
     </div>
 
@@ -305,10 +328,9 @@ async function runLiveTest() {
         <table class="text-sm text-left">
           <thead class="bg-slate-50/80 text-xs text-slate-500 border-b border-slate-200">
             <tr>
-              <th class="px-4 py-2.5">{{ isZh ? '模型 / 能力' : 'Model / Capability' }}</th>
-              <th class="px-4 py-2.5">{{ isZh ? '关联供应商' : 'Providers' }}</th>
-              <th class="px-4 py-2.5">{{ isZh ? 'solo-auto 档位' : 'solo-auto' }}</th>
-              <th class="px-4 py-2.5">{{ isZh ? '售价 (USD)' : 'Published Tariff' }}</th>
+              <th class="px-4 py-2.5">{{ isZh ? '对外请求名 (Slug)' : 'Model / Capability' }}</th>
+              <th class="px-4 py-2.5">{{ isZh ? '接入节点数' : 'Pool Size' }}</th>
+              <th class="px-4 py-2.5">{{ isZh ? '对外统一售价 ($ / 1M)' : 'Published Tariff' }}</th>
               <th class="px-4 py-2.5">{{ isZh ? '状态' : 'Status' }}</th>
               <th class="px-4 py-2.5 text-right">{{ isZh ? '操作' : 'Actions' }}</th>
             </tr>
@@ -323,25 +345,19 @@ async function runLiveTest() {
                 <div class="text-xs text-slate-400 mt-0.5">{{ c.name }}</div>
               </td>
               <td class="px-4 py-3">
-                <div class="flex flex-wrap gap-1">
-                  <UBadge v-for="r in (routesByCapId[c.id] || [])" :key="r.id" size="xs" variant="outline">
-                    {{ r.provider_name }}
+                <NuxtLink to="/admin/router" class="inline-flex items-center gap-1.5 text-xs text-blue-600 hover:underline">
+                  <UBadge :color="(routesByCapId[c.id] || []).length ? 'info' : 'warning'" size="xs" variant="subtle">
+                    {{ (routesByCapId[c.id] || []).length }} {{ isZh ? '个上游节点' : 'routes' }}
                   </UBadge>
-                  <span v-if="!(routesByCapId[c.id] || []).length" class="text-xs text-amber-600">
-                    {{ isZh ? '未绑定路由' : 'No route' }}
-                  </span>
-                </div>
+                </NuxtLink>
               </td>
-              <td class="px-4 py-3">
-                <UBadge v-if="c.solo_auto_tier !== null && c.solo_auto_tier !== undefined" color="primary" size="xs">
-                  T{{ c.solo_auto_tier }}
-                </UBadge>
-                <span v-else class="text-xs text-slate-400">-</span>
-              </td>
-              <td class="px-4 py-3 text-xs">
-                <div v-if="c.kind === 'model'">
-                  In {{ formatNanoUSD(c.input_price_nano_usd) }}/1M · Out {{ formatNanoUSD(c.output_price_nano_usd) }}/1M
-                </div>
+              <td class="px-4 py-3 text-xs space-y-0.5">
+                <template v-if="c.kind === 'model'">
+                  <div>In {{ formatNanoUSD(c.input_price_nano_usd) }} · Out {{ formatNanoUSD(c.output_price_nano_usd) }}</div>
+                  <div v-if="c.cache_read_price_nano_usd || c.cache_write_price_nano_usd" class="text-slate-400">
+                    {{ isZh ? '缓存读' : 'CacheR' }} {{ formatNanoUSD(c.cache_read_price_nano_usd) }} · {{ isZh ? '缓存写' : 'CacheW' }} {{ formatNanoUSD(c.cache_write_price_nano_usd) }}
+                  </div>
+                </template>
                 <div v-else>
                   {{ formatNanoUSD(c.unit_price_nano_usd) }} / {{ c.pricing_unit }}
                 </div>
@@ -351,7 +367,7 @@ async function runLiveTest() {
                   {{ c.is_enabled ? (isZh ? '已上架' : 'Enabled') : (isZh ? '已下架' : 'Disabled') }}
                 </UBadge>
               </td>
-              <td class="px-4 py-3 text-right space-x-1.5">
+              <td class="px-4 py-3 text-right space-x-1.5 whitespace-nowrap">
                 <UButton size="xs" variant="soft" color="primary" icon="i-lucide-play" @click="openUseDialog(c)">
                   {{ isZh ? '使用 / 测试' : 'Use' }}
                 </UButton>
@@ -361,8 +377,8 @@ async function runLiveTest() {
               </td>
             </tr>
             <tr v-if="!filtered.length">
-              <td colspan="6" class="px-4 py-10 text-center text-slate-400">
-                {{ isZh ? '暂无匹配模型，请先在「供应商管理」测活并一键导入上游模型，或点击右上角「新增模型 / 能力」' : 'No matching capabilities.' }}
+              <td colspan="5" class="px-4 py-10 text-center text-slate-400">
+                {{ isZh ? '暂无匹配模型，请先在「供应商管理」测活并导入上游模型，或点击右上角「新增模型 / 能力」' : 'No matching capabilities.' }}
               </td>
             </tr>
           </tbody>
@@ -382,31 +398,25 @@ async function runLiveTest() {
               <option value="agent">agent</option>
             </select>
           </UFormField>
-          <UFormField :label="isZh ? '对外调用 Slug' : 'Slug'">
-            <UInput v-model="createForm.slug" placeholder="deepseek-chat / gpt-4o" required class="w-full" />
-          </UFormField>
-          <UFormField :label="isZh ? '展示名称' : 'Display Name'">
-            <UInput v-model="createForm.name" placeholder="DeepSeek V3" class="w-full" />
+          <UFormField :label="isZh ? '对外调用模型 ID (Slug)' : 'Public Model ID (Slug)'">
+            <UInput v-model="createForm.slug" placeholder="deepseek-flash / gpt-4o" required class="w-full font-mono" />
           </UFormField>
           <div v-if="createForm.kind === 'model'" class="grid grid-cols-2 gap-3">
-            <UFormField :label="isZh ? '输入售价 ($ / 1M tokens)' : 'Input USD / 1M'">
-              <UInput v-model.number="createForm.input_usd_per_1m" type="number" step="0.001" class="w-full" />
+            <UFormField :label="isZh ? '输入售价 ($ / 1M)' : 'Input USD / 1M'">
+              <UInput v-model.number="createForm.input_usd_per_1m" type="number" step="0.0001" class="w-full" />
             </UFormField>
-            <UFormField :label="isZh ? '输出售价 ($ / 1M tokens)' : 'Output USD / 1M'">
-              <UInput v-model.number="createForm.output_usd_per_1m" type="number" step="0.001" class="w-full" />
+            <UFormField :label="isZh ? '输出售价 ($ / 1M)' : 'Output USD / 1M'">
+              <UInput v-model.number="createForm.output_usd_per_1m" type="number" step="0.0001" class="w-full" />
+            </UFormField>
+            <UFormField :label="isZh ? '缓存读取售价 ($ / 1M)' : 'Cache Read ($ / 1M)'">
+              <UInput v-model.number="createForm.cache_read_usd_per_1m" type="number" step="0.0001" class="w-full" />
+            </UFormField>
+            <UFormField :label="isZh ? '缓存写入售价 ($ / 1M)' : 'Cache Write ($ / 1M)'">
+              <UInput v-model.number="createForm.cache_write_usd_per_1m" type="number" step="0.0001" class="w-full" />
             </UFormField>
           </div>
           <UFormField v-else :label="isZh ? '单次调用售价 ($)' : 'Unit Price USD'">
             <UInput v-model.number="createForm.unit_usd" type="number" step="0.0001" class="w-full" />
-          </UFormField>
-          <UFormField :label="isZh ? 'solo-auto 智能路由档位' : 'solo-auto Tier'">
-            <select v-model="createForm.solo_auto_tier" class="console-select w-full">
-              <option value="">{{ isZh ? '不加入 solo-auto' : 'None' }}</option>
-              <option :value="0">T0 (Fast / 简单问答)</option>
-              <option :value="1">T1 (Balanced / 日常任务)</option>
-              <option :value="2">T2 (Capable / 较复杂推理)</option>
-              <option :value="3">T3 (Strong / 架构与代码)</option>
-            </select>
           </UFormField>
           <div class="flex justify-end gap-2 pt-2">
             <UButton variant="ghost" color="neutral" @click="createOpen = false">{{ isZh ? '取消' : 'Cancel' }}</UButton>
@@ -416,37 +426,29 @@ async function runLiveTest() {
       </template>
     </UModal>
 
-    <!-- Edit Pricing & Tier Modal -->
-    <UModal v-model:open="editOpen" :title="isZh ? `编辑模型定价：${editingCap?.slug || ''}` : 'Edit Pricing'">
+    <!-- Edit Published Pricing Modal -->
+    <UModal v-model:open="editOpen" :title="isZh ? `编辑对外定价：${editingCap?.slug || ''}` : 'Edit Tariff'">
       <template #body>
         <form class="space-y-3.5" @submit.prevent="saveEdit">
-          <UFormField :label="isZh ? '展示名称' : 'Name'">
-            <UInput v-model="editForm.name" required class="w-full" />
+          <UFormField :label="isZh ? '对外调用模型 ID (Slug)' : 'Public Model ID (Slug)'">
+            <UInput v-model="editForm.slug" required class="w-full font-mono" />
           </UFormField>
-          <div class="grid grid-cols-2 gap-3">
+          <div v-if="editingCap?.kind === 'model'" class="grid grid-cols-2 gap-3">
             <UFormField :label="isZh ? '输入售价 ($ / 1M)' : 'Input USD / 1M'">
               <UInput v-model.number="editForm.input_usd_per_1m" type="number" step="0.0001" class="w-full" />
             </UFormField>
             <UFormField :label="isZh ? '输出售价 ($ / 1M)' : 'Output USD / 1M'">
               <UInput v-model.number="editForm.output_usd_per_1m" type="number" step="0.0001" class="w-full" />
             </UFormField>
-          </div>
-          <div class="grid grid-cols-2 gap-3">
-            <UFormField :label="isZh ? '采购成本 ($ / 1M)' : 'Procurement USD / 1M'">
-              <UInput v-model.number="editForm.procurement_usd_per_1m" type="number" step="0.0001" class="w-full" />
+            <UFormField :label="isZh ? '缓存读取售价 ($ / 1M)' : 'Cache Read ($ / 1M)'">
+              <UInput v-model.number="editForm.cache_read_usd_per_1m" type="number" step="0.0001" class="w-full" />
             </UFormField>
-            <UFormField :label="isZh ? '单次计费 ($)' : 'Unit USD'">
-              <UInput v-model.number="editForm.unit_usd" type="number" step="0.0001" class="w-full" />
+            <UFormField :label="isZh ? '缓存写入售价 ($ / 1M)' : 'Cache Write ($ / 1M)'">
+              <UInput v-model.number="editForm.cache_write_usd_per_1m" type="number" step="0.0001" class="w-full" />
             </UFormField>
           </div>
-          <UFormField :label="isZh ? 'solo-auto 智能路由档位' : 'solo-auto Tier'">
-            <select v-model="editForm.solo_auto_tier" class="console-select w-full">
-              <option value="">{{ isZh ? '不加入 solo-auto' : 'None' }}</option>
-              <option :value="0">T0 (Fast)</option>
-              <option :value="1">T1 (Balanced)</option>
-              <option :value="2">T2 (Capable)</option>
-              <option :value="3">T3 (Strong)</option>
-            </select>
+          <UFormField v-else :label="isZh ? '单次计费 ($)' : 'Unit USD'">
+            <UInput v-model.number="editForm.unit_usd" type="number" step="0.0001" class="w-full" />
           </UFormField>
           <label class="flex items-center gap-2 text-sm cursor-pointer">
             <input v-model="editForm.is_enabled" type="checkbox">
@@ -464,6 +466,11 @@ async function runLiveTest() {
     <UModal v-model:open="useOpen" :title="isZh ? `调用调试：${useCap?.slug || ''}` : `Use ${useCap?.slug || ''}`">
       <template #body>
         <div class="space-y-4">
+          <div v-if="useCap?.kind === 'model'" class="flex flex-wrap gap-1.5">
+            <UButton size="xs" :variant="useProtocol === 'openai_chat' ? 'solid' : 'outline'" @click="useProtocol = 'openai_chat'">Chat Completions</UButton>
+            <UButton size="xs" :variant="useProtocol === 'openai_responses' ? 'solid' : 'outline'" @click="useProtocol = 'openai_responses'">Responses API</UButton>
+            <UButton size="xs" :variant="useProtocol === 'anthropic_messages' ? 'solid' : 'outline'" @click="useProtocol = 'anthropic_messages'">Anthropic Messages</UButton>
+          </div>
           <div>
             <div class="flex gap-1.5 mb-2">
               <UButton size="xs" :variant="useTab === 'curl' ? 'solid' : 'outline'" color="neutral" @click="useTab = 'curl'">cURL</UButton>
