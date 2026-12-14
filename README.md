@@ -1,6 +1,33 @@
 # SoloAPI
 
-Open-source, self-hostable AI infrastructure platform built with **Go**, **PostgreSQL**, and **Nuxt UI**.
+**Turn a working Agent into a paid, self-hosted product. Reuse the same infrastructure for your next App.**
+
+SoloAPI is an open-source Go, PostgreSQL and Nuxt UI platform for independent developers and small teams. Keep your own interface, Agent runtime, workflow and delivery rules. Use SoloAPI for shared access control, model routing, task budgets, usage accounting and operations.
+
+[Run locally](#quick-start-local-development) · [Docker Compose](#quick-start-docker-compose) · [Verification](#full-verification-suite) · [Contributor and agent guide](AGENTS.md)
+
+> **Working on this repository with a coding agent?** Read [AGENTS.md](AGENTS.md) before editing. It defines the architecture, priority order, acceptance tests and handoff format. If your tool does not load repository instructions automatically, give it both files explicitly.
+
+## What belongs where?
+
+| You own in your App | SoloAPI provides |
+| --- | --- |
+| Brand, domain experience and customer journey | Workspaces, Apps, SoloMux portal, users and API keys |
+| Agent framework, prompts, tools and workflow decisions | A shared gateway for models, tools, MCP and external Agents |
+| What counts as a valid result and when to deliver it | Request settlement, task budget holds and usage attribution via `X-SoloAPI-Task-Id` |
+| Product pricing decisions and customer support | Orders, balances, ledger entries and operational logs |
+
+For example, a presentation App can request an outline and then generate slides. The App checks that the file opens and delivers it to the right customer. SoloAPI tracks the calls against one task budget. A second text App can use simple request billing on the same installation. Neither App should have to implement a wallet.
+
+## Product goals and proof
+
+These are acceptance targets for contributors. The setup below checks connectivity. It does not demonstrate a paid delivery.
+
+1. **First launch in 30 minutes.** Starting before installation with a working Agent and sandbox credentials, time a new developer through setup, test entitlement, job submission, retrieval of a valid result and reconciliation. Report failures and manual interventions. Separate developer trials from scripted runs.
+2. **A charge an operator can explain.** Follow a test order or entitlement through the task, individual calls, usage and final ledger effect. Replay a failure and verify that retries do not double-charge. Report missing upstream costs as unknown.
+3. **Second launch without Core changes.** Configure an independent App using public interfaces. Verify that the same email in different Apps cannot access another customer's results or spending rights. No direct database edits or private example code should be needed.
+
+For open-ended development, first protect data and balances, then remove the earliest measured obstacle to a verified delivery. Next prove reuse, improve operations and only then expand publishing and discovery. See the [acceptance scenarios](AGENTS.md#reference-journeys-and-acceptance).
 
 ## Core Architecture Principles
 
@@ -16,34 +43,53 @@ Open-source, self-hostable AI infrastructure platform built with **Go**, **Postg
 
 ## Quick Start (Local Development)
 
+Use Go 1.24 or later, a running PostgreSQL instance, Node.js 22, npm and OpenSSL. Run commands from the repository root in a POSIX shell. The default development URL expects a local database and role both named `soloapi` with password `soloapi`. Create them first or supply your own development URL. The server applies migrations at startup.
+
 ### 1. Start Go Core Server
 
+On first setup, generate a persistent development key. Keep the file private. For an existing installation, retain its original key. Review the file before sourcing it and use shell-safe quoting for custom values.
+
 ```bash
-cp .env.example .env
-go test -race -p 1 ./...
+if [ ! -e .env ]; then
+  (umask 077 && key=$(openssl rand -hex 32) &&
+    sed "s/^MASTER_ENCRYPTION_KEY=.*/MASTER_ENCRYPTION_KEY=$key/" .env.example > .env)
+fi
+# Edit DATABASE_URL in .env if needed, then export the settings.
+set -a
+. ./.env
+set +a
 go run ./cmd/server
 ```
 
 ### 2. Start Nuxt UI Console & SoloMux Portal
 
+Open a second terminal at the repository root.
+
 ```bash
 cd web
-npm install
+npm ci
 npm run dev
 ```
 
 Visit `http://127.0.0.1:3000/setup` to create your Owner account and default SoloMux Workspace.
 
-### 3. Use the Go CLI
+### 3. Check connectivity with the Go CLI
+
+Leave both servers running. In a third terminal, run the following from the repository root. The CLI defaults to `http://127.0.0.1:8080`. Check health and setup status before adding credentials.
 
 ```bash
 go build -o soloapi ./cmd/cli
 ./soloapi doctor
-SOLOAPI_API_KEY=sk-solo-... ./soloapi models
-SOLOAPI_API_KEY=sk-solo-... ./soloapi chat --model solo-auto --stream "Hello SoloAPI"
-SOLOAPI_API_KEY=sk-solo-... ./soloapi image generate --prompt "Isometric server rack"
-SOLOAPI_API_KEY=sk-solo-... ./soloapi audio speech --model tts-1 --input "Hello" --output out.mp3
-SOLOAPI_API_KEY=sk-solo-... ./soloapi video create --model sora-2 --prompt "Dawn skyline"
+```
+
+For authenticated calls, configure a provider and model route, grant access to the App, provision test credit as needed and set `SOLOAPI_API_KEY` privately in your shell. Use a test provider. Live calls can incur charges. The media examples require matching upstream capabilities.
+
+```bash
+./soloapi models
+./soloapi chat --model solo-auto --stream "Hello SoloAPI"
+./soloapi image generate --prompt "Isometric server rack"
+./soloapi audio speech --model tts-1 --input "Hello" --output out.mp3
+./soloapi video create --model sora-2 --prompt "Dawn skyline"
 ```
 
 Admin & self-service CLI groups: `auth {login,me,keys}`, `product|app {list,create,rotate-token,runtime-config}`, and `ops {overview,wallet,logs,providers,capabilities,workspaces,users,orders,packages,plans,subscriptions}`.
@@ -51,9 +97,13 @@ Admin & self-service CLI groups: `auth {login,me,keys}`, `product|app {list,crea
 ## Quick Start (Docker Compose)
 
 ```bash
-export MASTER_ENCRYPTION_KEY=$(openssl rand -hex 32)
+# Supply a persistent 64-character hex key from your secret store.
+# Generate it once with openssl rand -hex 32 for a new installation.
+: "${MASTER_ENCRYPTION_KEY:?Export the original or newly generated key first}"
 docker compose -f deploy/docker-compose.yml up -d --build
 ```
+
+Open `http://localhost/setup` on the default port. For the CLI, set `export SOLOAPI_URL=http://localhost` in the CLI shell. Compose publishes the web proxy on port 80 by default. Keep initial setup private and replace development credentials before exposing a deployment.
 
 To enable optional Redis acceleration with Docker Compose:
 
@@ -109,6 +159,8 @@ Migrations `migrations/0001_init.sql` through `0014_request_log_indexes_and_capt
 4. **Idempotent Hourly Rollup Rebuild**: Trigger manually or via cron using `POST /api/v1/analytics/rollups/rebuild` (optionally scoped by `workspace_id`, `from`, `to`) to recompute `usage_hourly_rollups` from `request_logs` and reconcile totals against `ledger_entries`.
 
 ## Full Verification Suite
+
+**Use a disposable database only.** The [browser test](scripts/test-browser-e2e.mjs) truncates tables with cascading effects. Create a separate empty `soloapi_test` database for the example below. Install `psql` and Chrome or Chromium. Set `PLAYWRIGHT_CHROME_PATH` if needed. Check that integration tests ran and report skips. Browser checks cover setup, navigation and selected isolation behavior. They do not prove a reconciled commercial delivery.
 
 ```bash
 go version
