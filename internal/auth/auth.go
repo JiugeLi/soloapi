@@ -125,11 +125,22 @@ func PrincipalFromContext(ctx context.Context) (Principal, bool) {
 type Service struct {
 	pool   *pgxpool.Pool
 	mailer Mailer
+	// devWorkspaceHeader enables X-SoloAPI-Workspace-Slug host override. It exists for
+	// local development and tests: in production a Workspace must resolve from Host or
+	// custom_domain, otherwise an anonymous client can address another tenant.
+	devWorkspaceHeader bool
 }
 
-// NewService constructs an auth Service.
+// NewService constructs an auth Service. The development Workspace header is enabled
+// until SetDevWorkspaceHeaderEnabled(false) is called.
 func NewService(pool *pgxpool.Pool) *Service {
-	return &Service{pool: pool, mailer: NoopMailer{}}
+	return &Service{pool: pool, mailer: NoopMailer{}, devWorkspaceHeader: true}
+}
+
+// SetDevWorkspaceHeaderEnabled controls whether X-SoloAPI-Workspace-Slug may override
+// Host-based Workspace resolution. Call it with false for production deployments.
+func (s *Service) SetDevWorkspaceHeaderEnabled(enabled bool) {
+	s.devWorkspaceHeader = enabled
 }
 
 // SetMailer configures the transactional mailer used for verification and password recovery codes.
@@ -308,6 +319,19 @@ func (s *Service) ResolveWorkspace(ctx context.Context, hostHeader, slugHeader s
 		return WorkspaceContext{}, err
 	}
 	return ws, nil
+}
+
+// AppBelongsToWorkspace reports whether appID exists inside workspaceID. Public
+// registration and login accept an App selector from the request body, so the pair
+// must be verified before a Principal is created from it.
+func (s *Service) AppBelongsToWorkspace(ctx context.Context, workspaceID, appID uuid.UUID) (bool, error) {
+	var ok bool
+	if err := s.pool.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM apps WHERE id = $1 AND workspace_id = $2)
+	`, appID, workspaceID).Scan(&ok); err != nil {
+		return false, fmt.Errorf("check app workspace: %w", err)
+	}
+	return ok, nil
 }
 
 // Register creates a unified product user inside the given workspace + app (defaults to SoloMux app).
@@ -545,7 +569,11 @@ func (s *Service) ChangePassword(ctx context.Context, userID uuid.UUID, currentP
 // before handlers execute, skipping if the database has not been initialized yet.
 func (s *Service) WorkspaceMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ws, err := s.ResolveWorkspace(r.Context(), r.Host, r.Header.Get("X-SoloAPI-Workspace-Slug"))
+		slugHeader := ""
+		if s.devWorkspaceHeader {
+			slugHeader = r.Header.Get("X-SoloAPI-Workspace-Slug")
+		}
+		ws, err := s.ResolveWorkspace(r.Context(), r.Host, slugHeader)
 		if err == nil {
 			r = r.WithContext(context.WithValue(r.Context(), ctxWorkspaceKey, ws))
 		}

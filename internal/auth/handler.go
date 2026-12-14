@@ -121,6 +121,12 @@ func (s *Service) handleRegister(w http.ResponseWriter, r *http.Request) {
 		}
 		appID = parsed
 	}
+	// A caller may only select an App that belongs to the resolved Workspace, otherwise
+	// registration and login could create or authenticate a user across tenant boundaries.
+	if inWorkspace, err := s.AppBelongsToWorkspace(r.Context(), ws.WorkspaceID, appID); err != nil || !inWorkspace {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "app_id is not part of this workspace")
+		return
+	}
 
 	p, token, err := s.Register(r.Context(), ws.WorkspaceID, appID, body.Email, body.Password, body.DisplayName)
 	if err != nil {
@@ -158,6 +164,12 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		appID = parsed
+	}
+	// A caller may only select an App that belongs to the resolved Workspace, otherwise
+	// registration and login could create or authenticate a user across tenant boundaries.
+	if inWorkspace, err := s.AppBelongsToWorkspace(r.Context(), ws.WorkspaceID, appID); err != nil || !inWorkspace {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "app_id is not part of this workspace")
+		return
 	}
 
 	p, token, err := s.Login(r.Context(), ws.WorkspaceID, appID, body.Email, body.Password)
@@ -236,6 +248,12 @@ func (s *Service) handleRequestPasswordReset(w http.ResponseWriter, r *http.Requ
 		}
 		appID = parsed
 	}
+	// A caller may only select an App that belongs to the resolved Workspace, otherwise
+	// registration and login could create or authenticate a user across tenant boundaries.
+	if inWorkspace, err := s.AppBelongsToWorkspace(r.Context(), ws.WorkspaceID, appID); err != nil || !inWorkspace {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "app_id is not part of this workspace")
+		return
+	}
 	if err := s.RequestPasswordReset(r.Context(), ws.WorkspaceID, appID, body.Email); err != nil {
 		if errors.Is(err, ErrCodeRateLimited) {
 			httpx.WriteError(w, http.StatusTooManyRequests, "rate_limited", err.Error())
@@ -271,6 +289,12 @@ func (s *Service) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		appID = parsed
+	}
+	// A caller may only select an App that belongs to the resolved Workspace, otherwise
+	// registration and login could create or authenticate a user across tenant boundaries.
+	if inWorkspace, err := s.AppBelongsToWorkspace(r.Context(), ws.WorkspaceID, appID); err != nil || !inWorkspace {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "app_id is not part of this workspace")
+		return
 	}
 	if err := s.ResetPassword(r.Context(), ws.WorkspaceID, appID, body.Email, body.Code, body.NewPassword); err != nil {
 		if errors.Is(err, ErrInvalidCode) {
