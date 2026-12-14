@@ -21,7 +21,7 @@ proof of the reference journey.
 
 | AGENTS.md outcome | Status | Evidence |
 | --- | --- | --- |
-| First delivery from a clean checkout | Mostly | Quick start, CLI `doctor`/`chat`, Docker Compose and the setup page exist. `scripts/acceptance-smoke.sh` (added here) now proves a paid, metered delivery end to end against a disposable database, so the goal is measurable; it produces no artifact yet. |
+| First delivery from a clean checkout | Mostly | Quick start, CLI `doctor`/`chat`, Docker Compose and the setup page exist. `scripts/acceptance-smoke.sh` (added here, run by the CI `smoke` job) now proves a paid, metered delivery end to end against a disposable database, so the goal is measurable; it produces no artifact yet. |
 | Repeatability on a second App | Mostly | Capability pools, per-App bindings, `price_override`, per-App budgets and App-scoped credentials exist with tenancy tests. Public register/login accepted an `app_id` from the body without checking Workspace membership (fixed here). |
 | Operability | Partial | Request logs, rollups, usage anomalies, under-collection tracking and reconciliation endpoints exist. A client could not see its own charge without reading logs (fixed here); media and video responses still carry no charge. |
 | "Never present missing costs as zero" | Partial | `undercollected_nano_usd` and `usage_anomaly` record capped charges. A missing-usage response still logs `cost_nano_usd = 0` rather than "unknown". |
@@ -85,10 +85,11 @@ the wallet balance after each step, that a sub-call still succeeds four seconds 
 original TTL, the tenant boundary in both directions, and the ledger invariants
 (`SUM(ledger_entries.amount_nano_usd) = wallets.balance_nano_usd`,
 `reserved_nano_usd = SUM(active holds)`). It runs in ~20s and prints
-`RESULT: all acceptance checks passed`.
+`RESULT: all acceptance checks passed`. CI runs it as the `smoke` job on its own
+PostgreSQL service.
 
 Still open: it emits no artifact, so the "validates an artifact" clause of the reference
-journey is unproven, and it is not yet wired into CI.
+journey is unproven.
 
 **B-02 (P2) Payment trust boundary is undocumented.** A Workspace with `billing:manage`
 supplies its own `webhook_secret` in the payment-account config, so it can self-sign a
@@ -131,9 +132,8 @@ profile alone changes nothing. `soloapi-core` also has no healthcheck.
 
 ## Suggested sequencing
 
-1. Wire `scripts/acceptance-smoke.sh` into CI next to `go-test`, then extend it to emit
-   and validate an artifact — that converts the stated first-delivery outcome into a
-   regression test rather than a one-off measurement.
+1. Extend `scripts/acceptance-smoke.sh` to emit and validate an artifact — the remaining
+   clause of the reference journey. The money and tenancy path is now a CI gate.
 2. B-02 and B-03 — both touch money that a customer can see.
 3. B-04 — cheap, and protects the rest.
 4. B-05 through B-09 — polish once the above are closed.

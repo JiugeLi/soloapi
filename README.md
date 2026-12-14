@@ -192,4 +192,5 @@ the wallet exactly once, the second sub-call succeeds after the original TTL has
 `ENV=prod` ignores `X-SoloAPI-Workspace-Slug`, a foreign `app_id` is rejected at
 registration, and the wallet still equals the ledger sum with `reserved` matching its
 active holds. It needs `go`, `psql`, `python3`, `curl` and `openssl`, takes about 20
-seconds, and prints `RESULT: all acceptance checks passed` on success.
+seconds, prints `RESULT: all acceptance checks passed` on success, and runs as the CI
+`smoke` job.
