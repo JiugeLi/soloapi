@@ -18,16 +18,7 @@ Use the **SoloAPI CLI** to check connectivity, try models, manage Apps and inspe
 
 Each App decides how to complete a job. Apps share SoloAPI for access control, routing and accounting.
 
-```mermaid
-flowchart TD
-    A["Presentation App"] --> G["SoloAPI gateway · Auth and routing"]
-    B["Text App"] --> G
-    G --> U["Models, tools, MCP and external Agents"]
-    G --> L["Task budgets and settlement"]
-    C["Console and CLI"] --> M["Apps, orders and operations"]
-    L --> P[("PostgreSQL · Business data and ledger")]
-    M --> P
-```
+[![SoloAPI architecture showing shared access, routing, billing and operations across Apps and a multi-call task settlement](docs/architecture.svg)](docs/architecture.svg)
 
 ## How a presentation gets delivered and reconciled
 
