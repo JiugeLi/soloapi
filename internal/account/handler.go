@@ -756,40 +756,125 @@ func (h *Handler) handleAnalyticsOverview(authSvc *auth.Service) http.HandlerFun
 			allowedArg = allowedIDs
 		}
 
+		type currencyRevenue struct {
+			Currency          string `json:"currency"`
+			PaidOrders        int64  `json:"paid_orders"`
+			RefundCount       int64  `json:"refund_count"`
+			GrossPaymentMinor int64  `json:"gross_payment_minor"`
+			RefundedMinor     int64  `json:"refunded_minor"`
+			NetRevenueMinor   int64  `json:"net_revenue_minor"`
+		}
+
 		var overview struct {
-			TotalUsers       int64 `json:"total_users"`
-			TotalBalanceNano int64 `json:"total_balance_nano_usd"`
-			PaidOrders       int64 `json:"paid_orders"`
-			RevenueMinor     int64 `json:"revenue_minor"`
-			TotalRequests    int64 `json:"total_requests"`
-			TotalChargeNano  int64 `json:"total_charge_nano_usd"`
-			TotalCostNano    int64 `json:"total_cost_nano_usd"`
-			TotalProfitNano  int64 `json:"total_profit_nano_usd"`
+			TotalUsers                int64             `json:"total_users"`
+			TotalBalanceNano          int64             `json:"total_balance_nano_usd"`
+			PaidOrders                int64             `json:"paid_orders"`
+			RevenueMinor              int64             `json:"revenue_minor"`
+			CurrencyRevenues          []currencyRevenue `json:"currency_revenues"`
+			TotalRequests             int64             `json:"total_requests"`
+			TotalChargeNano           int64             `json:"total_charge_nano_usd"`
+			TotalUndercollectedNano   int64             `json:"total_undercollected_nano_usd"`
+			TotalCostNano             int64             `json:"total_cost_nano_usd"`
+			TotalProfitNano           int64             `json:"total_profit_nano_usd"`
+			LedgerSettledNano         int64             `json:"ledger_settled_nano_usd"`
+			Formulas                  map[string]string `json:"formulas"`
 		}
 
 		err = h.pool.QueryRow(r.Context(), `
 			SELECT
 				(SELECT COUNT(*) FROM users WHERE ($1::uuid[] IS NULL OR workspace_id = ANY($1)) AND ($2::uuid IS NULL OR app_id = $2)),
 				(SELECT COALESCE(SUM(balance_nano_usd), 0) FROM wallets WHERE ($1::uuid[] IS NULL OR workspace_id = ANY($1)) AND ($2::uuid IS NULL OR app_id = $2)),
-				(SELECT COUNT(*) FROM recharge_orders WHERE status = 'paid' AND ($1::uuid[] IS NULL OR workspace_id = ANY($1)) AND ($2::uuid IS NULL OR app_id = $2)),
-				(SELECT COALESCE(SUM(price_minor), 0) FROM recharge_orders WHERE status = 'paid' AND ($1::uuid[] IS NULL OR workspace_id = ANY($1)) AND ($2::uuid IS NULL OR app_id = $2)),
+				(SELECT COUNT(*) FROM recharge_orders WHERE status IN ('paid', 'refunded') AND ($1::uuid[] IS NULL OR workspace_id = ANY($1)) AND ($2::uuid IS NULL OR app_id = $2)),
 				(SELECT COUNT(*) FROM request_logs WHERE ($1::uuid[] IS NULL OR workspace_id = ANY($1)) AND ($2::uuid IS NULL OR app_id = $2)),
 				(SELECT COALESCE(SUM(charge_nano_usd), 0) FROM request_logs WHERE ($1::uuid[] IS NULL OR workspace_id = ANY($1)) AND ($2::uuid IS NULL OR app_id = $2)),
+				(SELECT COALESCE(SUM(undercollected_nano_usd), 0) FROM request_logs WHERE ($1::uuid[] IS NULL OR workspace_id = ANY($1)) AND ($2::uuid IS NULL OR app_id = $2)),
 				(SELECT COALESCE(SUM(cost_nano_usd), 0) FROM request_logs WHERE ($1::uuid[] IS NULL OR workspace_id = ANY($1)) AND ($2::uuid IS NULL OR app_id = $2)),
-				(SELECT COALESCE(SUM(profit_nano_usd), 0) FROM request_logs WHERE ($1::uuid[] IS NULL OR workspace_id = ANY($1)) AND ($2::uuid IS NULL OR app_id = $2))
+				(SELECT COALESCE(SUM(profit_nano_usd), 0) FROM request_logs WHERE ($1::uuid[] IS NULL OR workspace_id = ANY($1)) AND ($2::uuid IS NULL OR app_id = $2)),
+				(SELECT COALESCE(SUM(-amount_nano_usd), 0) FROM ledger_entries WHERE entry_type = 'settle' AND ($1::uuid[] IS NULL OR workspace_id = ANY($1)) AND ($2::uuid IS NULL OR app_id = $2))
 		`, allowedArg, appFilter).Scan(
 			&overview.TotalUsers,
 			&overview.TotalBalanceNano,
 			&overview.PaidOrders,
-			&overview.RevenueMinor,
 			&overview.TotalRequests,
 			&overview.TotalChargeNano,
+			&overview.TotalUndercollectedNano,
 			&overview.TotalCostNano,
 			&overview.TotalProfitNano,
+			&overview.LedgerSettledNano,
 		)
 		if err != nil {
 			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
 			return
+		}
+
+		cRows, err := h.pool.Query(r.Context(), `
+			WITH order_agg AS (
+				SELECT
+					UPPER(COALESCE(NULLIF(currency, ''), 'USD')) AS currency,
+					COUNT(*) AS paid_orders,
+					COALESCE(SUM(price_minor), 0) AS gross_payment_minor,
+					COALESCE(SUM(refunded_minor), 0) AS refunded_minor,
+					COALESCE(SUM(price_minor - refunded_minor), 0) AS net_revenue_minor
+				FROM recharge_orders
+				WHERE status IN ('paid', 'refunded')
+				  AND ($1::uuid[] IS NULL OR workspace_id = ANY($1))
+				  AND ($2::uuid IS NULL OR app_id = $2)
+				GROUP BY 1
+			),
+			refund_agg AS (
+				SELECT
+					UPPER(COALESCE(NULLIF(currency, ''), 'USD')) AS currency,
+					COUNT(*) AS refund_count
+				FROM payment_refunds
+				WHERE status = 'confirmed'
+				  AND ($1::uuid[] IS NULL OR workspace_id = ANY($1))
+				  AND ($2::uuid IS NULL OR app_id = $2)
+				GROUP BY 1
+			)
+			SELECT
+				o.currency,
+				o.paid_orders,
+				COALESCE(rf.refund_count, 0),
+				o.gross_payment_minor,
+				o.refunded_minor,
+				o.net_revenue_minor
+			FROM order_agg o
+			LEFT JOIN refund_agg rf ON rf.currency = o.currency
+			ORDER BY o.currency ASC
+		`, allowedArg, appFilter)
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		defer cRows.Close()
+
+		overview.CurrencyRevenues = []currencyRevenue{}
+		for cRows.Next() {
+			var cr currencyRevenue
+			if err := cRows.Scan(
+				&cr.Currency,
+				&cr.PaidOrders,
+				&cr.RefundCount,
+				&cr.GrossPaymentMinor,
+				&cr.RefundedMinor,
+				&cr.NetRevenueMinor,
+			); err != nil {
+				httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+				return
+			}
+			overview.CurrencyRevenues = append(overview.CurrencyRevenues, cr)
+		}
+		if err := cRows.Err(); err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		if len(overview.CurrencyRevenues) == 1 {
+			overview.RevenueMinor = overview.CurrencyRevenues[0].NetRevenueMinor
+		}
+		overview.Formulas = map[string]string{
+			"net_revenue_minor":     "gross_payment_minor - refunded_minor per currency (revenue_minor is 0 when multiple currencies exist)",
+			"total_profit_nano_usd": "total_charge_nano_usd - total_cost_nano_usd",
+			"usage_reconciliation":  "total_charge_nano_usd (request_logs) reconciled against ledger_settled_nano_usd (ledger_entries WHERE entry_type = 'settle')",
 		}
 		httpx.WriteJSON(w, http.StatusOK, overview)
 	}

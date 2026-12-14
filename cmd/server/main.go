@@ -63,6 +63,11 @@ func main() {
 	runtimeHandler := account.NewRuntimeHandler(pool, authSvc, ledger)
 	capStore := capability.NewStore(pool, cfg.MasterEncryptionKey)
 	analyticsWriter := analytics.NewWriter(pool)
+	rollupDone := make(chan struct{})
+	go func() {
+		defer close(rollupDone)
+		analyticsWriter.RunRollupScheduler(ctx)
+	}()
 	gatewayHandler := gateway.NewHandler(pool, capStore, ledger, analyticsWriter, cfg.MasterEncryptionKey)
 	videoDone := make(chan struct{})
 	go func() {
@@ -124,6 +129,7 @@ func main() {
 		slog.Error("graceful shutdown failed", "error", err)
 	}
 	analyticsWriter.Close(shutdownCtx)
+	<-rollupDone
 	<-recoveryDone
 	<-expiryDone
 	<-videoDone

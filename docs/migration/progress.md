@@ -34,15 +34,32 @@
 - **OPS-02a..d** — Verified against local PostgreSQL `soloapi_test` (`migrations/0011_accounts_commerce_and_redemptions.sql`: rate-limited single-use email verification & password reset revoking prior sessions, active session management, user status disable/enable, non-destructive `solomux_config` merge & gateway `default_model` resolution, credit package edit/soft-archive preserving historical order snapshots, bulk redemption codes, disable/expiry, and admin/user redemption history).
 - **OPS-02e** — Verified against local PostgreSQL `soloapi_test` (`migrations/0012_quotas_memberships_and_subscriptions.sql`: quota grant reserve/settle/release integrated in gateway dispatcher & stale quota hold reclamation, membership plans, Stripe/manual subscriptions, renewal, cancel/resume, overdue `past_due`, duplicate invoice deduplication, and active/past_due purchase blocks).
 - **OPS-03 (`OPS-03a..c`)** — Verified against local PostgreSQL `soloapi_test` (`internal/account/handler.go`, `internal/account/sample_app_test.go`, `web/app/pages/admin/workspaces.vue`, `cmd/cli/main.go`, `cmd/cli/main_test.go`: app update/enable/disable, runtime token issuance & rotation invalidating old tokens, E2E sample app user registration -> credit -> reserve/settle/release -> gateway attribution -> disable block, and full CLI parity across text/image/audio/video/auth/product/ops).
+- **OBS-01 (`OBS-01a..c`)** — Verified against local PostgreSQL `soloapi_test` (`migrations/0013_analytics_rollups_and_outbox.sql`, `internal/analytics/{analytics,rollups,analytics_test}.go`, `internal/account/handler.go`, `cmd/server/main.go`, `web/app/pages/admin/index.vue`: durable synchronous overflow + `request_log_outbox` replay with zero drops under saturation, idempotent `usage_hourly_rollups` rebuild reconciled against settled `ledger_entries`, and separated multi-currency gross/refund/net revenue reporting with documented formulas).
 
 ### Matrix Counts
-- **Verified**: 45 (`PAY-01a..f`, `PAY-02a..f`, `TEN-01a..d`, `DEP-01a..c`, `LED-01a..d`, `GW-01a..e`, `GW-02a..e`, `OPS-01a..d`, `OPS-02a..e`, `OPS-03a..c`)
+- **Verified**: 48 (`PAY-01a..f`, `PAY-02a..f`, `TEN-01a..d`, `DEP-01a..c`, `LED-01a..d`, `GW-01a..e`, `GW-02a..e`, `OPS-01a..d`, `OPS-02a..e`, `OPS-03a..c`, `OBS-01a..c`)
 - **Implemented, verification pending**: 1 (`TEN-01e` — pending Playwright two-tab check in `UI-01b`)
-- **Open**: 13
+- **Open**: 10
 - **Blocked**: 0
 - **Excluded with reason**: 8
 
 ## Verification Log
+### Phase 4 — OBS-01
+- `go vet ./...`: passed (exit 0)
+- `TEST_DATABASE_URL="postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_test?sslmode=disable" go test -race -p 1 -count=1 ./...`:
+  - `cmd/cli`: pass (`1.039s`)
+  - `cmd/server`: pass (`2.196s`)
+  - `internal/account`: pass (`16.624s`)
+  - `internal/analytics`: pass (`2.264s`)
+  - `internal/auth`: pass (`7.900s`)
+  - `internal/billing`: pass (`4.405s`)
+  - `internal/capability`: pass (`4.041s`)
+  - `internal/deploy`: pass (`6.497s`)
+  - `internal/gateway`: pass (`30.265s`)
+  - `internal/gateway/protocol`: pass (`1.021s`)
+  - `internal/payment`: pass (`16.286s`)
+- `cd web && npm run typecheck && npm run generate`: passed (`8.70s` typecheck, `8.01s` generate, 22 routes)
+
 ### Phase 3B — OPS-03
 - `go vet ./...`: passed (exit 0)
 - `TEST_DATABASE_URL="postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_test?sslmode=disable" go test -race -p 1 -count=1 ./...`:
@@ -181,11 +198,12 @@
 - `0d3a3ce`: Phase 3B (`OPS-01`) provider cooldown reset, app price overrides, API key lifecycle/rotation/scopes, and cross-instance revocation.
 - `13098db`: Phase 3B (`OPS-02a..d`) email verification, password recovery, sessions, user status, default model, package soft-archive, and bulk redemption codes.
 - `b8dbb5b`: Phase 3B (`OPS-02e`) quota grants, membership plans, and Stripe/manual recurring subscriptions.
-- Pending OPS-03 commit (`internal/account/handler.go`, `internal/account/sample_app_test.go`, `web/app/pages/admin/workspaces.vue`, `cmd/cli/main.go`, `cmd/cli/main_test.go`).
+- `ab408a9`: Phase 3B (`OPS-03`) app update/disable, runtime token rotation, sample app E2E attribution, and CLI command parity.
+- Pending OBS-01 commit (`migrations/0013_analytics_rollups_and_outbox.sql`, `internal/analytics/`, `internal/account/handler.go`, `cmd/server/main.go`, `web/app/pages/admin/index.vue`).
 
 ## Unresolved Issues & Sandbox Notes
 - Disposable local PostgreSQL `soloapi_test` is PostgreSQL 18.7; CI runs PostgreSQL 17.
 - Live Stripe / WeChat Pay / Cloudflare sandbox credentials are not configured in this local environment; Phase 1/2 provider flows were verified using local HTTP/crypto fixtures, with live external sandbox confirmation remaining in the manual sandbox checklist.
 
 ## Next ID
-- **OBS-01..02, RED-01, UI-01** (Phase 4)
+- **OBS-02** (`OBS-02a..d`)
