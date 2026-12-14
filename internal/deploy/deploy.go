@@ -2,6 +2,8 @@ package deploy
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/JiugeLi/soloapi/internal/crypto"
@@ -17,10 +20,18 @@ import (
 )
 
 var (
-	ErrIntegrationNotFound = errors.New("deploy integration not found")
-	ErrAppNotFound         = errors.New("app not found in workspace")
-	ErrDeploymentNotFound  = errors.New("deployment not found")
+	ErrIntegrationNotFound        = errors.New("deploy integration not found")
+	ErrAppNotFound                = errors.New("app not found in workspace")
+	ErrDeploymentNotFound         = errors.New("deployment not found")
+	ErrDeploymentInProgress       = errors.New("another deployment or rollback is already in progress for this app")
+	ErrInvalidRollbackTarget      = errors.New("only previously active deployments with a valid worker version can be rolled back to")
+	ErrAlreadyActive              = errors.New("deployment is already active")
+	ErrRollbackVerificationFailed = errors.New("remote cloudflare active version did not match rollback target")
 )
+
+const deployCols = `id, app_id, workspace_id, integration_id, worker_name, custom_domain,
+	deployed_url, version_tag, worker_version_id, script_sha256, rollback_from_id,
+	verified_at, status, steps_log, error_message, created_by, created_at, updated_at`
 
 // Integration represents a workspace's Cloudflare deployment integration (token never returned).
 type Integration struct {
@@ -32,7 +43,7 @@ type Integration struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
-// StepLog records one executed step in an App deployment pipeline.
+// StepLog records one executed step in an App deployment or rollback pipeline.
 type StepLog struct {
 	Step       string    `json:"step"`
 	Status     string    `json:"status"`
@@ -42,24 +53,28 @@ type StepLog struct {
 
 // AppDeployment represents one published Cloudflare Worker deployment of a SoloAPI App.
 type AppDeployment struct {
-	ID            uuid.UUID  `json:"id"`
-	AppID         uuid.UUID  `json:"app_id"`
-	WorkspaceID   uuid.UUID  `json:"workspace_id"`
-	IntegrationID *uuid.UUID `json:"integration_id,omitempty"`
-	WorkerName    string     `json:"worker_name"`
-	CustomDomain  string     `json:"custom_domain"`
-	DeployedURL   string     `json:"deployed_url"`
-	VersionTag    string     `json:"version_tag"`
-	Status        string     `json:"status"`
-	StepsLog      []StepLog  `json:"steps_log"`
-	ErrorMessage  string     `json:"error_message,omitempty"`
-	CreatedBy     *uuid.UUID `json:"created_by,omitempty"`
-	CreatedAt     time.Time  `json:"created_at"`
-	UpdatedAt     time.Time  `json:"updated_at"`
-	RuntimeToken  string     `json:"runtime_token,omitempty"`
+	ID              uuid.UUID  `json:"id"`
+	AppID           uuid.UUID  `json:"app_id"`
+	WorkspaceID     uuid.UUID  `json:"workspace_id"`
+	IntegrationID   *uuid.UUID `json:"integration_id,omitempty"`
+	WorkerName      string     `json:"worker_name"`
+	CustomDomain    string     `json:"custom_domain"`
+	DeployedURL     string     `json:"deployed_url"`
+	VersionTag      string     `json:"version_tag"`
+	WorkerVersionID string     `json:"worker_version_id"`
+	ScriptSHA256    string     `json:"script_sha256"`
+	RollbackFromID  *uuid.UUID `json:"rollback_from_id,omitempty"`
+	VerifiedAt      *time.Time `json:"verified_at,omitempty"`
+	Status          string     `json:"status"`
+	StepsLog        []StepLog  `json:"steps_log"`
+	ErrorMessage    string     `json:"error_message,omitempty"`
+	CreatedBy       *uuid.UUID `json:"created_by,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+	RuntimeToken    string     `json:"runtime_token,omitempty"`
 }
 
-// Service manages optional Cloudflare Workers publishing for user Apps.
+// Service manages optional Cloudflare Workers publishing and verified rollbacks for user Apps.
 type Service struct {
 	pool         *pgxpool.Pool
 	masterKey    []byte
@@ -146,8 +161,33 @@ type DeployAppInput struct {
 	WorkerScript  string
 }
 
-// DeployApp publishes an App to Cloudflare Workers, rotates SOLOAPI_RUNTIME_TOKEN,
-// binds optional custom domain, and records step-by-step status.
+func (s *Service) loadIntegrationToken(ctx context.Context, wsID, integrationID uuid.UUID) (string, string, error) {
+	var (
+		accountID string
+		encToken  []byte
+		nonce     []byte
+		isActive  bool
+	)
+	err := s.pool.QueryRow(ctx, `
+		SELECT account_id, encrypted_token, nonce, is_active
+		FROM deploy_integrations
+		WHERE id = $1 AND workspace_id = $2
+	`, integrationID, wsID).Scan(&accountID, &encToken, &nonce, &isActive)
+	if err != nil || !isActive {
+		if err == nil || errors.Is(err, pgx.ErrNoRows) {
+			return "", "", ErrIntegrationNotFound
+		}
+		return "", "", err
+	}
+	plainToken, err := crypto.DecryptAESGCM(s.masterKey, encToken, nonce, integrationAAD(wsID, integrationID))
+	if err != nil {
+		return "", "", fmt.Errorf("decrypt integration token: %w", err)
+	}
+	return accountID, string(plainToken), nil
+}
+
+// DeployApp publishes an App version to Cloudflare Workers, activates and verifies it remotely,
+// binds an optional custom domain, rotates SOLOAPI_RUNTIME_TOKEN, and records immutable version history.
 func (s *Service) DeployApp(ctx context.Context, in DeployAppInput) (AppDeployment, error) {
 	var appSlug, appKind string
 	err := s.pool.QueryRow(ctx, `
@@ -163,26 +203,9 @@ func (s *Service) DeployApp(ctx context.Context, in DeployAppInput) (AppDeployme
 		return AppDeployment{}, errors.New("only custom apps (kind='app') can be deployed to Cloudflare")
 	}
 
-	var (
-		accountID string
-		encToken  []byte
-		nonce     []byte
-		isActive  bool
-	)
-	err = s.pool.QueryRow(ctx, `
-		SELECT account_id, encrypted_token, nonce, is_active
-		FROM deploy_integrations
-		WHERE id = $1 AND workspace_id = $2
-	`, in.IntegrationID, in.WorkspaceID).Scan(&accountID, &encToken, &nonce, &isActive)
-	if err != nil || !isActive {
-		if err == nil || errors.Is(err, pgx.ErrNoRows) {
-			return AppDeployment{}, ErrIntegrationNotFound
-		}
-		return AppDeployment{}, err
-	}
-	plainToken, err := crypto.DecryptAESGCM(s.masterKey, encToken, nonce, integrationAAD(in.WorkspaceID, in.IntegrationID))
+	accountID, plainToken, err := s.loadIntegrationToken(ctx, in.WorkspaceID, in.IntegrationID)
 	if err != nil {
-		return AppDeployment{}, fmt.Errorf("decrypt integration token: %w", err)
+		return AppDeployment{}, err
 	}
 
 	workerName := strings.ToLower(strings.TrimSpace(in.WorkerName))
@@ -194,6 +217,13 @@ func (s *Service) DeployApp(ctx context.Context, in DeployAppInput) (AppDeployme
 		versionTag = time.Now().UTC().Format("v20060102-150405")
 	}
 	customDomain := strings.ToLower(strings.TrimSpace(in.CustomDomain))
+
+	script := in.WorkerScript
+	if strings.TrimSpace(script) == "" {
+		script = StarterWorkerScript
+	}
+	sum := sha256.Sum256([]byte(script))
+	scriptSHA := hex.EncodeToString(sum[:])
 
 	rawRuntimeSecret, err := crypto.RandomHex(24)
 	if err != nil {
@@ -209,10 +239,15 @@ func (s *Service) DeployApp(ctx context.Context, in DeployAppInput) (AppDeployme
 	depID := uuid.New()
 	_, err = s.pool.Exec(ctx, `
 		INSERT INTO app_deployments (
-			id, app_id, workspace_id, integration_id, worker_name, custom_domain, version_tag, status, created_by
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,'running',$8)
-	`, depID, in.AppID, in.WorkspaceID, in.IntegrationID, workerName, customDomain, versionTag, in.CreatedBy)
+			id, app_id, workspace_id, integration_id, worker_name, custom_domain, version_tag,
+			script_sha256, script_content, status, created_by
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'running',$10)
+	`, depID, in.AppID, in.WorkspaceID, in.IntegrationID, workerName, customDomain, versionTag, scriptSHA, script, in.CreatedBy)
 	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "app_deployments_one_inflight_per_app_idx" {
+			return AppDeployment{}, ErrDeploymentInProgress
+		}
 		return AppDeployment{}, fmt.Errorf("create deployment row: %w", err)
 	}
 
@@ -238,45 +273,72 @@ func (s *Service) DeployApp(ctx context.Context, in DeployAppInput) (AppDeployme
 	}
 
 	// Step 1: validate
-	if err := s.cf.VerifyToken(ctx, accountID, string(plainToken)); err != nil {
+	if err := s.cf.VerifyToken(ctx, accountID, plainToken); err != nil {
 		return failDeployment("validate", err)
 	}
 	appendStep("validate", "ok", "cloudflare account and token verified")
 
-	// Step 2: upload_worker
-	if err := s.cf.UploadWorker(ctx, UploadWorkerInput{
+	// Step 2: upload_worker version
+	uploadRes, err := s.cf.UploadWorker(ctx, UploadWorkerInput{
 		AccountID:    accountID,
-		APIToken:     string(plainToken),
+		APIToken:     plainToken,
 		WorkerName:   workerName,
-		WorkerScript: in.WorkerScript,
+		WorkerScript: script,
+		VersionTag:   versionTag,
 		Bindings: map[string]string{
 			"SOLOAPI_BASE_URL":      s.publicOrigin,
 			"SOLOAPI_APP_ID":        in.AppID.String(),
 			"SOLOAPI_RUNTIME_TOKEN": runtimeToken,
 		},
-	}); err != nil {
+	})
+	if err != nil {
 		return failDeployment("upload_worker", err)
 	}
-	appendStep("upload_worker", "ok", "worker script and SOLOAPI_* bindings uploaded")
+	if _, err := s.pool.Exec(ctx, `
+		UPDATE app_deployments SET worker_version_id = $2, updated_at = NOW() WHERE id = $1
+	`, depID, uploadRes.VersionID); err != nil {
+		return failDeployment("upload_worker", err)
+	}
+	appendStep("upload_worker", "ok", "uploaded immutable version "+uploadRes.VersionID)
 
-	// Step 3: bind_domain (optional)
+	// Step 3: activate_version
+	if _, err := s.cf.ActivateWorkerVersion(ctx, accountID, plainToken, workerName, uploadRes.VersionID); err != nil {
+		return failDeployment("activate_version", err)
+	}
+	appendStep("activate_version", "ok", "activated version "+uploadRes.VersionID)
+
+	// Step 4: verify_active remotely
+	activeDep, err := s.cf.GetActiveWorkerDeployment(ctx, accountID, plainToken, workerName)
+	if err != nil {
+		return failDeployment("verify_active", err)
+	}
+	if activeDep.VersionID != uploadRes.VersionID {
+		return failDeployment("verify_active", fmt.Errorf("expected active version %s, got %s", uploadRes.VersionID, activeDep.VersionID))
+	}
+	appendStep("verify_active", "ok", "verified remote version "+activeDep.VersionID)
+
+	// Step 5: bind_domain (optional)
 	deployedURL := fmt.Sprintf("https://%s.workers.dev", workerName)
 	if customDomain != "" {
-		if err := s.cf.BindCustomDomain(ctx, accountID, string(plainToken), workerName, customDomain); err != nil {
+		if err := s.cf.BindCustomDomain(ctx, accountID, plainToken, workerName, customDomain); err != nil {
 			return failDeployment("bind_domain", err)
 		}
 		deployedURL = "https://" + customDomain
 		appendStep("bind_domain", "ok", "bound custom domain "+customDomain)
 	}
 
-	// Step 4: activate (mark previous active deployments rolled_back or supersede)
-	appendStep("activate", "ok", "deployment active at "+deployedURL)
 	stepsBytes, _ := json.Marshal(steps)
-
 	err = db.WithTx(ctx, s.pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `
 			UPDATE app_deployments
-			SET status = 'active', deployed_url = $2, steps_log = $3, updated_at = NOW()
+			SET status = 'rolled_back', updated_at = NOW()
+			WHERE app_id = $1 AND status = 'active' AND id <> $2
+		`, in.AppID, depID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE app_deployments
+			SET status = 'active', deployed_url = $2, steps_log = $3, verified_at = NOW(), error_message = '', updated_at = NOW()
 			WHERE id = $1
 		`, depID, deployedURL, stepsBytes); err != nil {
 			return err
@@ -298,8 +360,7 @@ func (s *Service) DeployApp(ctx context.Context, in DeployAppInput) (AppDeployme
 // ListAppDeployments lists deployment records for an App.
 func (s *Service) ListAppDeployments(ctx context.Context, appID uuid.UUID) ([]AppDeployment, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, app_id, workspace_id, integration_id, worker_name, custom_domain,
-			deployed_url, version_tag, status, steps_log, error_message, created_by, created_at, updated_at
+		SELECT `+deployCols+`
 		FROM app_deployments
 		WHERE app_id = $1
 		ORDER BY created_at DESC
@@ -321,28 +382,134 @@ func (s *Service) ListAppDeployments(ctx context.Context, appID uuid.UUID) ([]Ap
 	return out, rows.Err()
 }
 
-// RollbackDeployment marks the target deployment active and supersedes newer active deployments.
-func (s *Service) RollbackDeployment(ctx context.Context, deploymentID uuid.UUID) (AppDeployment, error) {
-	var appID uuid.UUID
+// RollbackDeployment executes a real Cloudflare Worker version rollback, verifies the remote
+// active version matches the target deployment's version ID, and only then updates PostgreSQL.
+func (s *Service) RollbackDeployment(ctx context.Context, wsID, deploymentID uuid.UUID) (AppDeployment, error) {
+	var target AppDeployment
 	err := db.WithTx(ctx, s.pool, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, `
-			SELECT app_id FROM app_deployments WHERE id = $1 FOR UPDATE
-		`, deploymentID).Scan(&appID); err != nil {
+		row := tx.QueryRow(ctx, `
+			SELECT `+deployCols+` FROM app_deployments WHERE id = $1 FOR UPDATE
+		`, deploymentID)
+		dep, err := scanDeployment(row)
+		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrDeploymentNotFound
 			}
 			return err
 		}
+		if dep.WorkspaceID != wsID {
+			return ErrDeploymentNotFound
+		}
+		if dep.Status == "active" {
+			return ErrAlreadyActive
+		}
+		if dep.Status == "running" || dep.Status == "rolling_back" {
+			return ErrDeploymentInProgress
+		}
+		if dep.Status != "rolled_back" || strings.TrimSpace(dep.WorkerVersionID) == "" {
+			return ErrInvalidRollbackTarget
+		}
+		if dep.IntegrationID == nil {
+			return ErrIntegrationNotFound
+		}
+
+		// Acquire per-app inflight lock via unique partial index and 'rolling_back' state.
+		if _, err := tx.Exec(ctx, `
+			UPDATE app_deployments SET status = 'rolling_back', updated_at = NOW() WHERE id = $1
+		`, deploymentID); err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "app_deployments_one_inflight_per_app_idx" {
+				return ErrDeploymentInProgress
+			}
+			return err
+		}
+		dep.Status = "rolling_back"
+		target = dep
+		return nil
+	})
+	if err != nil {
+		return AppDeployment{}, err
+	}
+
+	steps := append([]StepLog{}, target.StepsLog...)
+	appendStep := func(step, status, msg string) {
+		steps = append(steps, StepLog{
+			Step:       step,
+			Status:     status,
+			Message:    msg,
+			FinishedAt: time.Now().UTC(),
+		})
+	}
+	failRollback := func(step string, stepErr error) (AppDeployment, error) {
+		appendStep(step, "failed", stepErr.Error())
+		stepsBytes, _ := json.Marshal(steps)
+		// Revert target back to 'rolled_back' and preserve the active row unchanged.
+		_, _ = s.pool.Exec(ctx, `
+			UPDATE app_deployments
+			SET status = 'rolled_back', steps_log = $2, error_message = $3, updated_at = NOW()
+			WHERE id = $1 AND status = 'rolling_back'
+		`, deploymentID, stepsBytes, stepErr.Error())
+		dep, _ := s.getDeployment(ctx, deploymentID)
+		return dep, stepErr
+	}
+
+	accountID, plainToken, err := s.loadIntegrationToken(ctx, target.WorkspaceID, *target.IntegrationID)
+	if err != nil {
+		return failRollback("rollback_auth", err)
+	}
+	if err := s.cf.VerifyToken(ctx, accountID, plainToken); err != nil {
+		return failRollback("rollback_validate", err)
+	}
+
+	if _, err := s.cf.ActivateWorkerVersion(ctx, accountID, plainToken, target.WorkerName, target.WorkerVersionID); err != nil {
+		return failRollback("rollback_activate", err)
+	}
+	appendStep("rollback_activate", "ok", "activated target version "+target.WorkerVersionID)
+
+	activeDep, err := s.cf.GetActiveWorkerDeployment(ctx, accountID, plainToken, target.WorkerName)
+	if err != nil {
+		return failRollback("rollback_verify", err)
+	}
+	if activeDep.VersionID != target.WorkerVersionID {
+		return failRollback("rollback_verify", fmt.Errorf("%w: expected %s, got %s", ErrRollbackVerificationFailed, target.WorkerVersionID, activeDep.VersionID))
+	}
+	appendStep("rollback_verify", "ok", "verified remote active version "+activeDep.VersionID)
+
+	if target.CustomDomain != "" {
+		if err := s.cf.BindCustomDomain(ctx, accountID, plainToken, target.WorkerName, target.CustomDomain); err != nil {
+			return failRollback("rollback_bind_domain", err)
+		}
+		appendStep("rollback_bind_domain", "ok", "verified custom domain "+target.CustomDomain)
+	}
+
+	stepsBytes, _ := json.Marshal(steps)
+	err = db.WithTx(ctx, s.pool, func(tx pgx.Tx) error {
+		var prevActiveID *uuid.UUID
+		var currentActive uuid.UUID
+		scanErr := tx.QueryRow(ctx, `
+			SELECT id FROM app_deployments
+			WHERE app_id = $1 AND status = 'active' AND id <> $2
+			ORDER BY updated_at DESC LIMIT 1
+			FOR UPDATE
+		`, target.AppID, deploymentID).Scan(&currentActive)
+		if scanErr == nil {
+			prevActiveID = &currentActive
+		} else if !errors.Is(scanErr, pgx.ErrNoRows) {
+			return scanErr
+		}
+
 		if _, err := tx.Exec(ctx, `
 			UPDATE app_deployments SET status = 'rolled_back', updated_at = NOW()
 			WHERE app_id = $1 AND status = 'active' AND id <> $2
-		`, appID, deploymentID); err != nil {
+		`, target.AppID, deploymentID); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `
-			UPDATE app_deployments SET status = 'active', updated_at = NOW()
+			UPDATE app_deployments
+			SET status = 'active', rollback_from_id = $2, verified_at = NOW(),
+				steps_log = $3, error_message = '', updated_at = NOW()
 			WHERE id = $1
-		`, deploymentID); err != nil {
+		`, deploymentID, prevActiveID, stepsBytes); err != nil {
 			return err
 		}
 		return nil
@@ -355,8 +522,7 @@ func (s *Service) RollbackDeployment(ctx context.Context, deploymentID uuid.UUID
 
 func (s *Service) getDeployment(ctx context.Context, depID uuid.UUID) (AppDeployment, error) {
 	row := s.pool.QueryRow(ctx, `
-		SELECT id, app_id, workspace_id, integration_id, worker_name, custom_domain,
-			deployed_url, version_tag, status, steps_log, error_message, created_by, created_at, updated_at
+		SELECT `+deployCols+`
 		FROM app_deployments
 		WHERE id = $1
 	`, depID)
@@ -370,7 +536,8 @@ func scanDeployment(scanner interface{ Scan(...any) error }) (AppDeployment, err
 	)
 	if err := scanner.Scan(
 		&d.ID, &d.AppID, &d.WorkspaceID, &d.IntegrationID, &d.WorkerName, &d.CustomDomain,
-		&d.DeployedURL, &d.VersionTag, &d.Status, &stepsJSON, &d.ErrorMessage, &d.CreatedBy, &d.CreatedAt, &d.UpdatedAt,
+		&d.DeployedURL, &d.VersionTag, &d.WorkerVersionID, &d.ScriptSHA256, &d.RollbackFromID,
+		&d.VerifiedAt, &d.Status, &stepsJSON, &d.ErrorMessage, &d.CreatedBy, &d.CreatedAt, &d.UpdatedAt,
 	); err != nil {
 		return AppDeployment{}, err
 	}

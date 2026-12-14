@@ -4,16 +4,21 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/JiugeLi/soloapi/internal/account"
 	"github.com/JiugeLi/soloapi/internal/auth"
@@ -25,7 +30,259 @@ import (
 
 var testMasterKey = []byte("0123456789abcdef0123456789abcdef")
 
-func TestCloudflareAppDeployAndRuntimeFlow(t *testing.T) {
+type mockCFState struct {
+	mu              sync.Mutex
+	verSeq          int
+	depSeq          int
+	versions        map[string]mockCFVersion
+	activeByWorker  map[string]string // workerName -> active versionID
+	lastDeployByWkr map[string]string // workerName -> deploymentID
+	uploadedMeta    map[string]string // versionID -> metadata JSON
+	boundHostname   string
+	boundWorker     string
+	failUploadCode  atomic.Int32
+	failActivate    atomic.Int32
+	failVerify      atomic.Int32
+	activateGate    chan struct{}
+	activateHit     chan struct{}
+}
+
+type mockCFVersion struct {
+	VersionID string
+	Script    string
+	Metadata  string
+}
+
+func newMockCloudflareServer(t *testing.T, expectedToken string) (*httptest.Server, *mockCFState) {
+	t.Helper()
+	st := &mockCFState{
+		versions:        make(map[string]mockCFVersion),
+		activeByWorker:  make(map[string]string),
+		lastDeployByWkr: make(map[string]string),
+		uploadedMeta:    make(map[string]string),
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/live/") {
+			worker := strings.TrimPrefix(r.URL.Path, "/live/")
+			st.mu.Lock()
+			verID := st.activeByWorker[worker]
+			ver := st.versions[verID]
+			st.mu.Unlock()
+			if verID == "" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"worker":     worker,
+				"version_id": ver.VersionID,
+				"script":     ver.Script,
+			})
+			return
+		}
+
+		if r.Header.Get("Authorization") != "Bearer "+expectedToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/accounts/") && !strings.Contains(r.URL.Path, "/workers/"):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"success":true}`))
+
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/versions"):
+			if code := int(st.failUploadCode.Load()); code >= 400 {
+				w.WriteHeader(code)
+				_, _ = w.Write([]byte(`{"success":false,"errors":[{"message":"injected upload failure"}]}`))
+				return
+			}
+			if err := r.ParseMultipartForm(4 << 20); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			var scriptStr string
+			if fh, _, err := r.FormFile("worker.js"); err == nil {
+				raw, _ := io.ReadAll(fh)
+				fh.Close()
+				scriptStr = string(raw)
+			}
+			metaStr := r.FormValue("metadata")
+
+			st.mu.Lock()
+			st.verSeq++
+			verID := fmt.Sprintf("ver_%d", st.verSeq)
+			st.versions[verID] = mockCFVersion{
+				VersionID: verID,
+				Script:    scriptStr,
+				Metadata:  metaStr,
+			}
+			st.uploadedMeta[verID] = metaStr
+			st.mu.Unlock()
+
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"result":  map[string]any{"id": verID},
+			})
+
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/deployments"):
+			// Path: /accounts/{id}/workers/scripts/{workerName}/deployments
+			parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+			if len(parts) < 6 {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			workerName := parts[4]
+
+			st.mu.Lock()
+			gate := st.activateGate
+			hit := st.activateHit
+			st.mu.Unlock()
+			if hit != nil {
+				select {
+				case hit <- struct{}{}:
+				default:
+				}
+			}
+			if gate != nil {
+				<-gate
+			}
+
+			if code := int(st.failActivate.Load()); code >= 400 {
+				w.WriteHeader(code)
+				_, _ = w.Write([]byte(`{"success":false,"errors":[{"message":"injected activation failure"}]}`))
+				return
+			}
+
+			var body struct {
+				Versions []struct {
+					VersionID  string  `json:"version_id"`
+					Percentage float64 `json:"percentage"`
+				} `json:"versions"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Versions) == 0 {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			verID := body.Versions[0].VersionID
+
+			st.mu.Lock()
+			if _, exists := st.versions[verID]; !exists {
+				st.mu.Unlock()
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"success":false,"errors":[{"message":"unknown version_id"}]}`))
+				return
+			}
+			st.depSeq++
+			depID := fmt.Sprintf("dep_%d", st.depSeq)
+			st.activeByWorker[workerName] = verID
+			st.lastDeployByWkr[workerName] = depID
+			st.mu.Unlock()
+
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"result": map[string]any{
+					"id": depID,
+					"versions": []map[string]any{
+						{"version_id": verID, "percentage": 100},
+					},
+				},
+			})
+
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/deployments"):
+			if code := int(st.failVerify.Load()); code >= 400 {
+				w.WriteHeader(code)
+				_, _ = w.Write([]byte(`{"success":false,"errors":[{"message":"injected verify failure"}]}`))
+				return
+			}
+			parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+			if len(parts) < 6 {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			workerName := parts[4]
+			st.mu.Lock()
+			verID := st.activeByWorker[workerName]
+			depID := st.lastDeployByWkr[workerName]
+			st.mu.Unlock()
+			if verID == "" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"result": map[string]any{
+					"deployments": []map[string]any{
+						{
+							"id": depID,
+							"versions": []map[string]any{
+								{"version_id": verID, "percentage": 100},
+							},
+						},
+					},
+				},
+			})
+
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/workers/domains"):
+			raw, _ := io.ReadAll(r.Body)
+			var body struct {
+				Hostname string `json:"hostname"`
+				Service  string `json:"service"`
+			}
+			_ = json.Unmarshal(raw, &body)
+			st.mu.Lock()
+			st.boundHostname = body.Hostname
+			st.boundWorker = body.Service
+			st.mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"success":true}`))
+
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, st
+}
+
+func setupDeployRouter(t *testing.T, cfURL string) (http.Handler, *pgxpool.Pool, *auth.Service, *billing.Ledger) {
+	t.Helper()
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		dsn = "postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_test?sslmode=disable"
+	}
+	ctx := context.Background()
+	pool, err := db.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect test db: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	if err := db.Migrate(ctx, pool, migrations.FS); err != nil {
+		t.Fatalf("migrate test db: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `TRUNCATE workspaces CASCADE`); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+
+	authSvc := auth.NewService(pool)
+	ledger := billing.NewLedger(pool)
+	accHandler := account.NewHandler(pool)
+	runtimeHandler := account.NewRuntimeHandler(pool, authSvc, ledger)
+	deploySvc := deploy.NewService(pool, testMasterKey, "https://soloapi.example.com", deploy.NewHTTPCloudflareClient(cfURL))
+
+	r := chi.NewRouter()
+	r.Use(authSvc.WorkspaceMiddleware)
+	authSvc.RegisterRoutes(r)
+	ledger.RegisterRoutes(r, authSvc)
+	accHandler.RegisterRoutes(r, authSvc)
+	runtimeHandler.RegisterRoutes(r)
+	deploySvc.RegisterRoutes(r, authSvc)
+	return r, pool, authSvc, ledger
+}
+
+func TestMigration0007UpgradeFrom0006(t *testing.T) {
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	if dsn == "" {
 		dsn = "postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_test?sslmode=disable"
@@ -37,71 +294,60 @@ func TestCloudflareAppDeployAndRuntimeFlow(t *testing.T) {
 	}
 	defer pool.Close()
 
+	if _, err := pool.Exec(ctx, `DROP SCHEMA public CASCADE; CREATE SCHEMA public;`); err != nil {
+		t.Fatalf("reset schema: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`); err != nil {
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+
+	entries, err := fs.ReadDir(migrations.FS, ".")
+	if err != nil {
+		t.Fatalf("read migrations dir: %v", err)
+	}
+	var preMigrations []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") && e.Name() < "0007" {
+			preMigrations = append(preMigrations, e.Name())
+		}
+	}
+	sort.Strings(preMigrations)
+	for _, fname := range preMigrations {
+		raw, err := migrations.FS.ReadFile(fname)
+		if err != nil {
+			t.Fatalf("read %s: %v", fname, err)
+		}
+		if _, err := pool.Exec(ctx, string(raw)); err != nil {
+			t.Fatalf("apply %s: %v", fname, err)
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, fname); err != nil {
+			t.Fatalf("record %s: %v", fname, err)
+		}
+	}
+
 	if err := db.Migrate(ctx, pool, migrations.FS); err != nil {
-		t.Fatalf("migrate test db: %v", err)
-	}
-	if _, err := pool.Exec(ctx, `TRUNCATE workspaces CASCADE`); err != nil {
-		t.Fatalf("truncate: %v", err)
+		t.Fatalf("upgrade to 0007: %v", err)
 	}
 
-	// Mock Cloudflare v4 API
-	var (
-		mu             sync.Mutex
-		uploadedMeta   string
-		boundHostname  string
-		boundWorker    string
-	)
-	cfMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer cf-secret-token" {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/accounts/cf_acct_123":
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"success":true}`))
-		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/accounts/cf_acct_123/workers/scripts/"):
-			if err := r.ParseMultipartForm(4 << 20); err != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			mu.Lock()
-			uploadedMeta = r.FormValue("metadata")
-			mu.Unlock()
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"success":true}`))
-		case r.Method == http.MethodPut && r.URL.Path == "/accounts/cf_acct_123/workers/domains":
-			raw, _ := io.ReadAll(r.Body)
-			var body struct {
-				Hostname string `json:"hostname"`
-				Service  string `json:"service"`
-			}
-			_ = json.Unmarshal(raw, &body)
-			mu.Lock()
-			boundHostname = body.Hostname
-			boundWorker = body.Service
-			mu.Unlock()
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"success":true}`))
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer cfMock.Close()
+	var colCount int
+	err = pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM information_schema.columns
+		WHERE table_name = 'app_deployments'
+		  AND column_name IN ('worker_version_id', 'script_sha256', 'script_content', 'rollback_from_id', 'verified_at')
+	`).Scan(&colCount)
+	if err != nil || colCount != 5 {
+		t.Fatalf("expected all 5 0007 columns on app_deployments, got %d (err=%v)", colCount, err)
+	}
+	var hasIdx bool
+	if err := pool.QueryRow(ctx, `SELECT to_regclass('app_deployments_one_inflight_per_app_idx') IS NOT NULL`).Scan(&hasIdx); err != nil || !hasIdx {
+		t.Fatalf("expected app_deployments_one_inflight_per_app_idx index, ok=%v err=%v", hasIdx, err)
+	}
+}
 
-	authSvc := auth.NewService(pool)
-	ledger := billing.NewLedger(pool)
-	accHandler := account.NewHandler(pool)
-	runtimeHandler := account.NewRuntimeHandler(pool, authSvc, ledger)
-	deploySvc := deploy.NewService(pool, testMasterKey, "https://soloapi.example.com", deploy.NewHTTPCloudflareClient(cfMock.URL))
-
-	r := chi.NewRouter()
-	r.Use(authSvc.WorkspaceMiddleware)
-	authSvc.RegisterRoutes(r)
-	ledger.RegisterRoutes(r, authSvc)
-	accHandler.RegisterRoutes(r, authSvc)
-	runtimeHandler.RegisterRoutes(r)
-	deploySvc.RegisterRoutes(r, authSvc)
+func TestCloudflareAppDeployAndRuntimeFlow(t *testing.T) {
+	cfSrv, cfState := newMockCloudflareServer(t, "cf-secret-token")
+	r, _, authSvc, ledger := setupDeployRouter(t, cfSrv.URL)
+	ctx := context.Background()
 
 	initRes, err := authSvc.SetupInit(ctx, auth.SetupInitInput{
 		WorkspaceName: "Deploy WS",
@@ -113,7 +359,6 @@ func TestCloudflareAppDeployAndRuntimeFlow(t *testing.T) {
 		t.Fatalf("setup init: %v", err)
 	}
 
-	// Create custom App
 	appRec := reqJSON(t, r, http.MethodPost, "/api/v1/workspaces/"+initRes.WorkspaceID.String()+"/apps", initRes.Token, nil, map[string]any{
 		"slug": "chatapp",
 		"name": "ChatApp",
@@ -121,12 +366,9 @@ func TestCloudflareAppDeployAndRuntimeFlow(t *testing.T) {
 	if appRec.Code != http.StatusCreated {
 		t.Fatalf("create app: %d %s", appRec.Code, appRec.Body.String())
 	}
-	var app struct {
-		ID string `json:"id"`
-	}
+	var app struct{ ID string `json:"id"` }
 	_ = json.Unmarshal(appRec.Body.Bytes(), &app)
 
-	// Add Cloudflare integration
 	intRec := reqJSON(t, r, http.MethodPost, "/api/v1/deploy/integrations", initRes.Token, nil, map[string]any{
 		"account_id": "cf_acct_123",
 		"api_token":  "cf-secret-token",
@@ -134,12 +376,9 @@ func TestCloudflareAppDeployAndRuntimeFlow(t *testing.T) {
 	if intRec.Code != http.StatusCreated {
 		t.Fatalf("create integration: %d %s", intRec.Code, intRec.Body.String())
 	}
-	var integ struct {
-		ID string `json:"id"`
-	}
+	var integ struct{ ID string `json:"id"` }
 	_ = json.Unmarshal(intRec.Body.Bytes(), &integ)
 
-	// Deploy App to Cloudflare Workers with custom domain
 	depRec := reqJSON(t, r, http.MethodPost, "/api/v1/apps/"+app.ID+"/deployments", initRes.Token, nil, map[string]any{
 		"integration_id": integ.ID,
 		"worker_name":    "chatapp-prod",
@@ -151,15 +390,17 @@ func TestCloudflareAppDeployAndRuntimeFlow(t *testing.T) {
 	}
 	var dep deploy.AppDeployment
 	_ = json.Unmarshal(depRec.Body.Bytes(), &dep)
-	if dep.Status != "active" || dep.DeployedURL != "https://chat.example.com" || len(dep.StepsLog) != 4 || dep.RuntimeToken == "" {
+	if dep.Status != "active" || dep.DeployedURL != "https://chat.example.com" ||
+		dep.WorkerVersionID == "" || dep.ScriptSHA256 == "" || dep.VerifiedAt == nil ||
+		len(dep.StepsLog) != 5 || dep.RuntimeToken == "" {
 		t.Fatalf("unexpected deployment result: %+v", dep)
 	}
 
-	mu.Lock()
-	meta := uploadedMeta
-	host := boundHostname
-	svc := boundWorker
-	mu.Unlock()
+	cfState.mu.Lock()
+	meta := cfState.uploadedMeta[dep.WorkerVersionID]
+	host := cfState.boundHostname
+	svc := cfState.boundWorker
+	cfState.mu.Unlock()
 	if !strings.Contains(meta, "SOLOAPI_BASE_URL") || !strings.Contains(meta, "SOLOAPI_APP_ID") || !strings.Contains(meta, dep.RuntimeToken) {
 		t.Fatalf("expected runtime bindings injected in worker metadata, got: %s", meta)
 	}
@@ -174,7 +415,6 @@ func TestCloudflareAppDeployAndRuntimeFlow(t *testing.T) {
 		t.Fatalf("app-runtime config failed: %d %s", cfgRec.Code, cfgRec.Body.String())
 	}
 
-	// Register end-user inside deployed App via runtime API
 	regRec := reqJSON(t, r, http.MethodPost, "/api/v1/app-runtime/auth/register", dep.RuntimeToken, rtHeaders, map[string]any{
 		"email":    "enduser@chat.example.com",
 		"password": "EndUserPass123!",
@@ -183,13 +423,10 @@ func TestCloudflareAppDeployAndRuntimeFlow(t *testing.T) {
 		t.Fatalf("app-runtime register failed: %d %s", regRec.Code, regRec.Body.String())
 	}
 	var regRes struct {
-		User struct {
-			UserID string `json:"user_id"`
-		} `json:"user"`
+		User struct{ UserID string `json:"user_id"` } `json:"user"`
 	}
 	_ = json.Unmarshal(regRec.Body.Bytes(), &regRes)
 
-	// Credit end-user $5 and reserve/settle $1.25 via runtime API
 	appUUID := dep.AppID
 	endUserID := uuid.MustParse(regRes.User.UserID)
 	w, err := ledger.Credit(ctx, billing.CreditInput{
@@ -233,6 +470,254 @@ func TestCloudflareAppDeployAndRuntimeFlow(t *testing.T) {
 	}
 	if err := ledger.ReconcileWallet(ctx, w.ID); err != nil {
 		t.Fatalf("reconcile: %v", err)
+	}
+}
+
+func TestCloudflareRollbackCycleFailureAndConcurrency(t *testing.T) {
+	cfSrv, cfState := newMockCloudflareServer(t, "cf-secret-token")
+	r, _, authSvc, _ := setupDeployRouter(t, cfSrv.URL)
+	ctx := context.Background()
+
+	initRes, err := authSvc.SetupInit(ctx, auth.SetupInitInput{
+		WorkspaceName: "Rollback WS",
+		WorkspaceSlug: "rollback-ws",
+		Email:         "owner@soloapi.dev",
+		Password:      "StrongPass123!",
+	})
+	if err != nil {
+		t.Fatalf("setup init: %v", err)
+	}
+
+	// Second isolated workspace + admin user to verify cross-workspace rollback rejection
+	ws2Rec := reqJSON(t, r, http.MethodPost, "/api/v1/workspaces", initRes.Token, nil, map[string]any{
+		"slug":          "other-ws",
+		"name":          "Other WS",
+		"custom_domain": "other-rb.soloapi.test",
+	})
+	if ws2Rec.Code != http.StatusCreated {
+		t.Fatalf("create ws2: %d", ws2Rec.Code)
+	}
+	var ws2 struct {
+		ID           string `json:"id"`
+		SoloMuxAppID string `json:"solomux_app_id"`
+	}
+	_ = json.Unmarshal(ws2Rec.Body.Bytes(), &ws2)
+	_, ws2Tok, err := authSvc.Register(ctx, uuid.MustParse(ws2.ID), uuid.MustParse(ws2.SoloMuxAppID), "ws2@test.dev", "UserPass123!", "WS2")
+	if err != nil {
+		t.Fatalf("register ws2 user: %v", err)
+	}
+	// Make ws2 user owner of WS2 via workspace_members? First let system owner invite & accept or just verify another workspace owner cannot roll back WS1 deployment.
+	ws2OwnerID, _, err := authSvc.Register(ctx, uuid.MustParse(ws2.ID), uuid.MustParse(ws2.SoloMuxAppID), "ws2owner@test.dev", "UserPass123!", "WS2 Owner")
+	if err != nil {
+		t.Fatalf("register ws2 owner: %v", err)
+	}
+	invRec := reqJSON(t, r, http.MethodPost, "/api/v1/workspaces/"+ws2.ID+"/invitations", initRes.Token, nil, map[string]any{
+		"email": "ws2owner@test.dev",
+		"role":  "admin",
+	})
+	if invRec.Code != http.StatusCreated {
+		t.Fatalf("invite ws2 owner: %d %s", invRec.Code, invRec.Body.String())
+	}
+	var invOut struct{ Token string `json:"token"` }
+	_ = json.Unmarshal(invRec.Body.Bytes(), &invOut)
+	_, ws2AdminTok, err := authSvc.Login(ctx, uuid.MustParse(ws2.ID), uuid.MustParse(ws2.SoloMuxAppID), "ws2owner@test.dev", "UserPass123!")
+	if err != nil {
+		t.Fatalf("login ws2 admin: %v", err)
+	}
+	_ = ws2OwnerID
+	_ = ws2Tok
+	if accRec := reqJSON(t, r, http.MethodPost, "/api/v1/workspace-invitations/accept", ws2AdminTok, nil, map[string]any{"token": invOut.Token}); accRec.Code != http.StatusOK {
+		t.Fatalf("accept ws2 invite: %d %s", accRec.Code, accRec.Body.String())
+	}
+
+	appRec := reqJSON(t, r, http.MethodPost, "/api/v1/workspaces/"+initRes.WorkspaceID.String()+"/apps", initRes.Token, nil, map[string]any{
+		"slug": "workerapp",
+		"name": "Worker App",
+	})
+	if appRec.Code != http.StatusCreated {
+		t.Fatalf("create app: %d %s", appRec.Code, appRec.Body.String())
+	}
+	var app struct{ ID string `json:"id"` }
+	_ = json.Unmarshal(appRec.Body.Bytes(), &app)
+
+	intRec := reqJSON(t, r, http.MethodPost, "/api/v1/deploy/integrations", initRes.Token, nil, map[string]any{
+		"account_id": "cf_acct_rb",
+		"api_token":  "cf-secret-token",
+	})
+	if intRec.Code != http.StatusCreated {
+		t.Fatalf("create integration: %d %s", intRec.Code, intRec.Body.String())
+	}
+	var integ struct{ ID string `json:"id"` }
+	_ = json.Unmarshal(intRec.Body.Bytes(), &integ)
+
+	fetchLive := func(worker string) (string, string) {
+		resp, err := http.Get(cfSrv.URL + "/live/" + worker)
+		if err != nil {
+			t.Fatalf("get live: %v", err)
+		}
+		defer resp.Body.Close()
+		var out struct {
+			VersionID string `json:"version_id"`
+			Script    string `json:"script"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return out.VersionID, out.Script
+	}
+
+	// Deploy A -> live version is ver_1
+	recA := reqJSON(t, r, http.MethodPost, "/api/v1/apps/"+app.ID+"/deployments", initRes.Token, nil, map[string]any{
+		"integration_id": integ.ID,
+		"worker_name":    "myworker",
+		"version_tag":    "v1.0.0",
+		"worker_script":  `export default { fetch: () => new Response("A") }`,
+	})
+	if recA.Code != http.StatusCreated {
+		t.Fatalf("deploy A: %d %s", recA.Code, recA.Body.String())
+	}
+	var depA deploy.AppDeployment
+	_ = json.Unmarshal(recA.Body.Bytes(), &depA)
+	liveVer, liveScript := fetchLive("myworker")
+	if liveVer != depA.WorkerVersionID || !strings.Contains(liveScript, `"A"`) {
+		t.Fatalf("expected live ver A=%s script A, got ver=%s script=%s", depA.WorkerVersionID, liveVer, liveScript)
+	}
+
+	// Deploy B -> live version is ver_2; DB marks A='rolled_back', B='active'
+	recB := reqJSON(t, r, http.MethodPost, "/api/v1/apps/"+app.ID+"/deployments", initRes.Token, nil, map[string]any{
+		"integration_id": integ.ID,
+		"worker_name":    "myworker",
+		"version_tag":    "v2.0.0",
+		"worker_script":  `export default { fetch: () => new Response("B") }`,
+	})
+	if recB.Code != http.StatusCreated {
+		t.Fatalf("deploy B: %d %s", recB.Code, recB.Body.String())
+	}
+	var depB deploy.AppDeployment
+	_ = json.Unmarshal(recB.Body.Bytes(), &depB)
+	liveVer, liveScript = fetchLive("myworker")
+	if liveVer != depB.WorkerVersionID || !strings.Contains(liveScript, `"B"`) {
+		t.Fatalf("expected live ver B=%s script B, got ver=%s script=%s", depB.WorkerVersionID, liveVer, liveScript)
+	}
+
+	// Failed deployment C -> cannot rollback to C (400)
+	cfState.failUploadCode.Store(http.StatusServiceUnavailable)
+	recC := reqJSON(t, r, http.MethodPost, "/api/v1/apps/"+app.ID+"/deployments", initRes.Token, nil, map[string]any{
+		"integration_id": integ.ID,
+		"worker_name":    "myworker",
+		"version_tag":    "v3.0.0-bad",
+	})
+	if recC.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on failed deploy C, got %d", recC.Code)
+	}
+	var failC struct {
+		Deployment deploy.AppDeployment `json:"deployment"`
+	}
+	_ = json.Unmarshal(recC.Body.Bytes(), &failC)
+	cfState.failUploadCode.Store(0)
+
+	rbFailedRec := reqJSON(t, r, http.MethodPost, "/api/v1/deployments/"+failC.Deployment.ID.String()+"/rollback", initRes.Token, nil, nil)
+	if rbFailedRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting failed deployment rollback, got %d %s", rbFailedRec.Code, rbFailedRec.Body.String())
+	}
+
+	// Rolling back to currently active B -> 409 already_active
+	rbActiveRec := reqJSON(t, r, http.MethodPost, "/api/v1/deployments/"+depB.ID.String()+"/rollback", initRes.Token, nil, nil)
+	if rbActiveRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 rejecting active deployment rollback, got %d %s", rbActiveRec.Code, rbActiveRec.Body.String())
+	}
+
+	// Cross-workspace rollback by WS2 admin MUST be rejected (403)
+	if crossRec := reqJSON(t, r, http.MethodPost, "/api/v1/deployments/"+depA.ID.String()+"/rollback", ws2AdminTok, nil, nil); crossRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 cross-workspace rollback rejection, got %d %s", crossRec.Code, crossRec.Body.String())
+	}
+
+	// Rollback A -> B -> A: remote Cloudflare switches back to A, DB A='active' with rollback_from_id=B
+	rbARec := reqJSON(t, r, http.MethodPost, "/api/v1/deployments/"+depA.ID.String()+"/rollback", initRes.Token, nil, nil)
+	if rbARec.Code != http.StatusOK {
+		t.Fatalf("rollback to A: %d %s", rbARec.Code, rbARec.Body.String())
+	}
+	var rbA deploy.AppDeployment
+	_ = json.Unmarshal(rbARec.Body.Bytes(), &rbA)
+	if rbA.Status != "active" || rbA.VerifiedAt == nil || rbA.RollbackFromID == nil || *rbA.RollbackFromID != depB.ID {
+		t.Fatalf("unexpected rollback A state: %+v", rbA)
+	}
+	liveVer, liveScript = fetchLive("myworker")
+	if liveVer != depA.WorkerVersionID || !strings.Contains(liveScript, `"A"`) {
+		t.Fatalf("expected remote Cloudflare live A after rollback, got ver=%s script=%s", liveVer, liveScript)
+	}
+
+	// Provider failure during rollback to B -> returns 502, remote & DB stay A='active', B='rolled_back' with error_message; retry succeeds!
+	cfState.failActivate.Store(http.StatusServiceUnavailable)
+	rbFailB := reqJSON(t, r, http.MethodPost, "/api/v1/deployments/"+depB.ID.String()+"/rollback", initRes.Token, nil, nil)
+	if rbFailB.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on Cloudflare activation failure, got %d %s", rbFailB.Code, rbFailB.Body.String())
+	}
+	liveVer, _ = fetchLive("myworker")
+	if liveVer != depA.WorkerVersionID {
+		t.Fatalf("expected remote still on A after failed rollback, got %s", liveVer)
+	}
+
+	listRec := reqJSON(t, r, http.MethodGet, "/api/v1/apps/"+app.ID+"/deployments", initRes.Token, nil, nil)
+	var listRes struct{ Deployments []deploy.AppDeployment `json:"deployments"` }
+	_ = json.Unmarshal(listRec.Body.Bytes(), &listRes)
+	for _, item := range listRes.Deployments {
+		if item.ID == depA.ID && item.Status != "active" {
+			t.Fatalf("expected depA to remain active after failed rollback, got %s", item.Status)
+		}
+		if item.ID == depB.ID && (item.Status != "rolled_back" || item.ErrorMessage == "") {
+			t.Fatalf("expected depB rolled_back with error_message after failure, got %+v", item)
+		}
+	}
+
+	// Retry rollback to B after Cloudflare recovers -> succeeds!
+	cfState.failActivate.Store(0)
+	rbBRec := reqJSON(t, r, http.MethodPost, "/api/v1/deployments/"+depB.ID.String()+"/rollback", initRes.Token, nil, nil)
+	if rbBRec.Code != http.StatusOK {
+		t.Fatalf("retry rollback to B: %d %s", rbBRec.Code, rbBRec.Body.String())
+	}
+	liveVer, _ = fetchLive("myworker")
+	if liveVer != depB.WorkerVersionID {
+		t.Fatalf("expected live version B after retry, got %s", liveVer)
+	}
+
+	// Concurrent rollback guard: hold first rollback in Cloudflare activate, second gets 409 conflict
+	gate := make(chan struct{})
+	hit := make(chan struct{}, 1)
+	cfState.mu.Lock()
+	cfState.activateGate = gate
+	cfState.activateHit = hit
+	cfState.mu.Unlock()
+
+	var (
+		wg       sync.WaitGroup
+		firstRes *httptest.ResponseRecorder
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		firstRes = reqJSON(t, r, http.MethodPost, "/api/v1/deployments/"+depA.ID.String()+"/rollback", initRes.Token, nil, nil)
+	}()
+
+	<-hit
+	secondRes := reqJSON(t, r, http.MethodPost, "/api/v1/deployments/"+depA.ID.String()+"/rollback", initRes.Token, nil, nil)
+	if secondRes.Code != http.StatusConflict {
+		close(gate)
+		wg.Wait()
+		t.Fatalf("expected 409 on concurrent rollback, got %d %s", secondRes.Code, secondRes.Body.String())
+	}
+
+	close(gate)
+	wg.Wait()
+	cfState.mu.Lock()
+	cfState.activateGate = nil
+	cfState.activateHit = nil
+	cfState.mu.Unlock()
+
+	if firstRes == nil || firstRes.Code != http.StatusOK {
+		t.Fatalf("expected first rollback to succeed (200), got %v", firstRes)
+	}
+	liveVer, _ = fetchLive("myworker")
+	if liveVer != depA.WorkerVersionID {
+		t.Fatalf("expected final live version A, got %s", liveVer)
 	}
 }
 

@@ -8,6 +8,8 @@ const integrations = ref<any[]>([])
 const apps = ref<any[]>([])
 const deployments = ref<any[]>([])
 const selectedAppId = ref('')
+const rollingBackId = ref('')
+const deploying = ref(false)
 const errorMsg = ref('')
 const notice = ref('')
 
@@ -59,21 +61,50 @@ async function deployApp() {
   if (!selectedAppId.value) return
   errorMsg.value = ''
   notice.value = ''
+  deploying.value = true
   try {
-    const res = await api<{ deployed_url: string }>(`/api/v1/apps/${selectedAppId.value}/deployments`, {
+    const res = await api<{ deployed_url: string; worker_version_id?: string }>(`/api/v1/apps/${selectedAppId.value}/deployments`, {
       method: 'POST',
       body: JSON.stringify(depForm),
     })
-    notice.value = isZh.value ? `发布成功：${res.deployed_url}` : `Deployed to ${res.deployed_url}`
+    const verSuffix = res.worker_version_id ? ` (${res.worker_version_id})` : ''
+    notice.value = isZh.value ? `发布并校验成功：${res.deployed_url}${verSuffix}` : `Deployed and verified ${res.deployed_url}${verSuffix}`
     await load()
   } catch (e: any) {
     errorMsg.value = e.message
+    await load()
+  } finally {
+    deploying.value = false
   }
 }
 
 async function rollback(depId: string) {
-  await api(`/api/v1/deployments/${depId}/rollback`, { method: 'POST' })
-  await load()
+  errorMsg.value = ''
+  notice.value = ''
+  rollingBackId.value = depId
+  try {
+    const res = await api<{ worker_version_id?: string; version_tag?: string }>(`/api/v1/deployments/${depId}/rollback`, { method: 'POST' })
+    notice.value = isZh.value
+      ? `回滚已在 Cloudflare 生效并校验通过（版本 ${res.worker_version_id || res.version_tag || depId}）`
+      : `Rollback verified on Cloudflare (version ${res.worker_version_id || res.version_tag || depId})`
+    await load()
+  } catch (e: any) {
+    errorMsg.value = e.message
+    await load()
+  } finally {
+    rollingBackId.value = ''
+  }
+}
+
+function canRollback(d: any): boolean {
+  return d.status === 'rolled_back' && Boolean(d.worker_version_id) && !rollingBackId.value && !deploying.value
+}
+
+function badgeColor(status: string): 'success' | 'error' | 'warning' | 'neutral' {
+  if (status === 'active') return 'success'
+  if (status === 'failed') return 'error'
+  if (status === 'running' || status === 'rolling_back') return 'warning'
+  return 'neutral'
 }
 </script>
 
@@ -111,7 +142,7 @@ async function rollback(depId: string) {
           <UInput v-model="depForm.worker_name" :placeholder="isZh ? 'Worker 名称（可选）' : 'Worker Name'" class="w-full" />
           <UInput v-model="depForm.custom_domain" :placeholder="isZh ? '自定义域名（可选）' : 'Custom Domain'" class="w-full" />
           <UInput v-model="depForm.version_tag" placeholder="Version Tag" class="w-full" />
-          <UButton type="submit" block :disabled="!apps.length || !integrations.length">{{ isZh ? '开始发布' : 'Deploy Worker' }}</UButton>
+          <UButton type="submit" block :loading="deploying" :disabled="!apps.length || !integrations.length || deploying">{{ isZh ? '开始发布' : 'Deploy Worker' }}</UButton>
         </form>
       </UCard>
     </div>
@@ -119,14 +150,32 @@ async function rollback(depId: string) {
     <UCard>
       <template #header><h2 class="font-semibold">{{ isZh ? '发布历史记录' : 'Deployment History' }}</h2></template>
       <div class="divide-y divide-slate-100">
-        <div v-for="d in deployments" :key="d.id" class="py-3 flex items-center justify-between text-sm">
+        <div v-for="d in deployments" :key="d.id" class="py-3 flex flex-wrap items-center justify-between gap-2 text-sm">
           <div>
-            <div class="font-medium">{{ d.worker_name }} ({{ d.version_tag }})</div>
-            <div class="text-xs text-slate-500">{{ d.deployed_url || 'pending' }}</div>
+            <div class="font-medium">
+              {{ d.worker_name }} ({{ d.version_tag }})
+              <span v-if="d.worker_version_id" class="text-xs font-mono text-slate-400 ml-1">[{{ d.worker_version_id }}]</span>
+            </div>
+            <div class="text-xs text-slate-500">
+              {{ d.deployed_url || 'pending' }}
+              <span v-if="d.verified_at" class="ml-2 text-emerald-600">
+                {{ isZh ? '已校验' : 'Verified' }} {{ new Date(d.verified_at).toLocaleString() }}
+              </span>
+            </div>
+            <div v-if="d.error_message" class="text-xs text-rose-600 mt-0.5">{{ d.error_message }}</div>
           </div>
           <div class="flex items-center gap-2">
-            <UBadge :color="d.status === 'active' ? 'success' : 'neutral'" size="xs">{{ d.status }}</UBadge>
-            <UButton v-if="d.status !== 'active'" size="xs" variant="soft" @click="rollback(d.id)">{{ isZh ? '回滚至此版本' : 'Rollback' }}</UButton>
+            <UBadge :color="badgeColor(d.status)" size="xs">{{ d.status }}</UBadge>
+            <UButton
+              v-if="d.status !== 'active'"
+              size="xs"
+              variant="soft"
+              :loading="rollingBackId === d.id"
+              :disabled="!canRollback(d)"
+              @click="rollback(d.id)"
+            >
+              {{ isZh ? '回滚至此版本' : 'Rollback' }}
+            </UButton>
           </div>
         </div>
         <p v-if="!deployments.length" class="text-sm text-slate-400 py-6 text-center">{{ isZh ? '暂无发布记录' : 'No deployments yet.' }}</p>

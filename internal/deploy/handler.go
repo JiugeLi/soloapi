@@ -178,14 +178,17 @@ func (s *Service) handleDeployApp(authSvc *auth.Service) http.HandlerFunc {
 			WorkerScript:  body.WorkerScript,
 		})
 		if err != nil {
-			if errors.Is(err, ErrAppNotFound) || errors.Is(err, ErrIntegrationNotFound) {
+			switch {
+			case errors.Is(err, ErrAppNotFound), errors.Is(err, ErrIntegrationNotFound):
 				httpx.WriteError(w, http.StatusNotFound, "not_found", err.Error())
-				return
+			case errors.Is(err, ErrDeploymentInProgress):
+				httpx.WriteError(w, http.StatusConflict, "deployment_in_progress", err.Error())
+			default:
+				httpx.WriteJSON(w, http.StatusBadGateway, map[string]any{
+					"error":      err.Error(),
+					"deployment": dep,
+				})
 			}
-			httpx.WriteJSON(w, http.StatusBadGateway, map[string]any{
-				"error":      err.Error(),
-				"deployment": dep,
-			})
 			return
 		}
 		httpx.WriteJSON(w, http.StatusCreated, dep)
@@ -212,13 +215,23 @@ func (s *Service) handleRollback(authSvc *auth.Service) http.HandlerFunc {
 			return
 		}
 
-		dep, err := s.RollbackDeployment(r.Context(), depID)
+		dep, err := s.RollbackDeployment(r.Context(), wsID, depID)
 		if err != nil {
-			if errors.Is(err, ErrDeploymentNotFound) {
+			switch {
+			case errors.Is(err, ErrDeploymentNotFound), errors.Is(err, ErrIntegrationNotFound):
 				httpx.WriteError(w, http.StatusNotFound, "not_found", err.Error())
-				return
+			case errors.Is(err, ErrInvalidRollbackTarget):
+				httpx.WriteError(w, http.StatusBadRequest, "invalid_rollback_target", err.Error())
+			case errors.Is(err, ErrAlreadyActive):
+				httpx.WriteError(w, http.StatusConflict, "already_active", err.Error())
+			case errors.Is(err, ErrDeploymentInProgress):
+				httpx.WriteError(w, http.StatusConflict, "deployment_in_progress", err.Error())
+			default:
+				httpx.WriteJSON(w, http.StatusBadGateway, map[string]any{
+					"error":      map[string]string{"code": "rollback_failed", "message": err.Error()},
+					"deployment": dep,
+				})
 			}
-			httpx.WriteError(w, http.StatusBadRequest, "rollback_failed", err.Error())
 			return
 		}
 		httpx.WriteJSON(w, http.StatusOK, dep)
