@@ -18,16 +18,7 @@ SoloAPI 是面向 AI 应用与 Agent Harness 的开源 SaaS 底座，支持自�
 
 应用决定如何完成任务。SoloAPI 负责接入、路由和记账，多个应用可以共享同一套服务。
 
-```mermaid
-flowchart TD
-    A["PPT 生成应用"] --> G["SoloAPI 网关 · 鉴权与智能路由"]
-    B["文本应用"] --> G
-    G --> U["模型、工具、MCP 与外部 Agent"]
-    G --> L["任务预算与结算"]
-    C["控制台与 CLI"] --> M["应用、订单与运营管理"]
-    L --> P[("PostgreSQL · 业务数据与账本")]
-    M --> P
-```
+[![SoloAPI 架构图：多个应用共用网关、身份、账本和运营服务，任务按多次调用合并结算](docs/architecture.zh-CN.svg)](docs/architecture.zh-CN.svg)
 
 ## 一份 PPT 如何交付与对账
 
