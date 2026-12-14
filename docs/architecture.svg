@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1320" height="1000" viewBox="0 0 1320 1000" font-family="Arial, Noto Sans CJK SC, Microsoft YaHei, sans-serif"><title>SoloAPI — Architecture</title><defs><pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="4" cy="4" r="1" fill="#1a2a3a"/></pattern><linearGradient id="core" x2="0" y2="1"><stop stop-color="#103539"/><stop offset="1" stop-color="#102430"/></linearGradient></defs>
+<rect x="0" y="0" width="1320" height="1000" rx="24" fill="#091321" stroke="none" stroke-width="1.6"/>
+<rect x="0" y="0" width="1320" height="1000" rx="24" fill="url(#dots)" stroke="none" stroke-width="1.6"/>
+<path d="M40 69l33 -16 33 16 -33 16z" stroke="#53efcf" stroke-width="2" fill="#124252" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M40 56l33 -16 33 16 -33 16z" stroke="#53efcf" stroke-width="2" fill="#124252" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M40 43l33 -16 33 16 -33 16z" stroke="#53efcf" stroke-width="2" fill="#53efcf" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="128" y="78" font-size="48" font-weight="750" text-anchor="start" fill="#f3f8ff">SoloAPI</text>
+<text x="348" y="74" font-size="29" font-weight="550" text-anchor="start" fill="#b5cadd">One core, many independent products</text>
+<text x="1280" y="70" font-size="18" font-weight="700" text-anchor="end" fill="#8dbaff">GO   /   POSTGRESQL   /   NUXT</text>
+<path d="M40 110H1280" stroke="#30445a" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="40" y="159" font-size="19" font-weight="700" text-anchor="start" fill="#8dbaff">01</text>
+<text x="85" y="159" font-size="23" font-weight="700" text-anchor="start" fill="#f3f8ff">Apps &amp; access</text>
+<text x="400" y="159" font-size="19" font-weight="700" text-anchor="start" fill="#53efcf">02</text>
+<text x="445" y="159" font-size="23" font-weight="700" text-anchor="start" fill="#f3f8ff">Shared core</text>
+<text x="978" y="159" font-size="19" font-weight="700" text-anchor="start" fill="#c6acff">03</text>
+<text x="1023" y="159" font-size="23" font-weight="700" text-anchor="start" fill="#f3f8ff">Providers &amp; deploy</text>
+<rect x="40" y="188" width="302" height="252" rx="17" fill="#101f35" stroke="#365880" stroke-width="1.6"/>
+<text x="62" y="224" font-size="21" font-weight="700" text-anchor="start" fill="#8dbaff">Workspace · Domain</text>
+<g transform="translate(62 252)"><path d="M2 3h24v16H2z M14 19v6 M8 25h12 M8 14V9h4v5 M17 14V7h4v7" stroke="#8dbaff" stroke-width="2.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</g><text x="105" y="274" font-size="23" font-weight="650" text-anchor="start" fill="#f3f8ff">Presentation App</text>
+<text x="105" y="304" font-size="19" font-weight="500" text-anchor="start" fill="#b5cadd">Multi-step workflow</text>
+<path d="M62 325H320" stroke="#30445a" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<g transform="translate(62 347)"><path d="M4 2h14l6 6v18H4z M17 2v7h7 M9 14h10 M9 19h7" stroke="#8dbaff" stroke-width="2.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</g><text x="105" y="369" font-size="23" font-weight="650" text-anchor="start" fill="#f3f8ff">Text App</text>
+<text x="105" y="399" font-size="19" font-weight="500" text-anchor="start" fill="#b5cadd">Single request · ACL</text>
+<rect x="40" y="466" width="302" height="176" rx="17" fill="#101f35" stroke="#365880" stroke-width="1.6"/>
+<g transform="translate(62 488)"><path d="M2 4h24v20H2z M2 10h24 M10 10v14" stroke="#8dbaff" stroke-width="2.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</g><text x="105" y="510" font-size="23" font-weight="650" text-anchor="start" fill="#f3f8ff">SoloMux</text>
+<text x="105" y="540" font-size="19" font-weight="500" text-anchor="start" fill="#b5cadd">Portal · Wallet &amp; keys</text>
+<g transform="translate(62 569)"><path d="M3 6l8 8 -8 8 M14 22h11" stroke="#8dbaff" stroke-width="2.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</g><text x="105" y="591" font-size="23" font-weight="650" text-anchor="start" fill="#f3f8ff">Console &amp; CLI</text>
+<text x="105" y="621" font-size="19" font-weight="500" text-anchor="start" fill="#b5cadd">Configure · Run · Inspect</text>
+<rect x="400" y="188" width="520" height="454" rx="18" fill="url(#core)" stroke="#379e99" stroke-width="1.6"/>
+<g transform="translate(426 213)"><path d="M14 2l11 5v7q0 8 -11 13Q3 22 3 14V7z M9 14l4 4 7 -8" stroke="#53efcf" stroke-width="2.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</g><text x="476" y="236" font-size="25" font-weight="700" text-anchor="start" fill="#f3f8ff">Identity &amp; access</text>
+<text x="476" y="271" font-size="21" font-weight="500" text-anchor="start" fill="#b5cadd">Workspace &amp; App scope · RBAC · API keys</text>
+<g transform="translate(426 323)"><path d="M1 14h7q6 0 7 -6t6 -4h5 M22 1l4 3 -4 4 M8 14q6 0 7 6t6 4h5 M22 20l4 4 -4 3" stroke="#53efcf" stroke-width="2.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</g><text x="476" y="346" font-size="25" font-weight="700" text-anchor="start" fill="#f3f8ff">Unified gateway   /v1/*</text>
+<text x="476" y="381" font-size="21" font-weight="500" text-anchor="start" fill="#b5cadd">solo-auto · Cost, latency, weights, failover</text>
+<g transform="translate(426 433)"><path d="M2 5h22v19H2z M2 10h22 M17 15h9v5h-9z" stroke="#53efcf" stroke-width="2.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</g><text x="476" y="456" font-size="25" font-weight="700" text-anchor="start" fill="#f3f8ff">Orders &amp; billing</text>
+<text x="476" y="491" font-size="21" font-weight="500" text-anchor="start" fill="#b5cadd">Plans · Wallets · Request &amp; task billing</text>
+<g transform="translate(426 543)"><path d="M2 2v23h25 M8 18v-5 M15 18V6 M22 18V9" stroke="#53efcf" stroke-width="2.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</g><text x="476" y="566" font-size="25" font-weight="700" text-anchor="start" fill="#f3f8ff">Operations &amp; publishing</text>
+<text x="476" y="601" font-size="21" font-weight="500" text-anchor="start" fill="#b5cadd">Logs · Usage · Reconciliation · Rollback</text>
+<path d="M425 298H895" stroke="#30545c" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M425 408H895" stroke="#30545c" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M425 518H895" stroke="#30545c" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M343 242H394" stroke="#8dbaff" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M387 236l9 6 -9 6" stroke="#8dbaff" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M343 561H394" stroke="#8dbaff" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M387 555l9 6 -9 6" stroke="#8dbaff" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="978" y="188" width="302" height="304" rx="17" fill="#1a1c37" stroke="#514773" stroke-width="1.6"/>
+<g transform="translate(999 216)"><path d="M14 1l12 7v13l-12 6 -12 -6V8z M2 8l12 7 12 -7 M14 15v12" stroke="#c6acff" stroke-width="2.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</g><text x="1042" y="238" font-size="23" font-weight="650" text-anchor="start" fill="#f3f8ff">Model pools</text>
+<text x="1042" y="268" font-size="19" font-weight="500" text-anchor="start" fill="#b5cadd">Providers · Key rotation</text>
+<g transform="translate(999 316)"><path d="M8 6L1 14l7 8 M20 6l7 8 -7 8 M17 3l-6 22" stroke="#c6acff" stroke-width="2.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</g><text x="1042" y="338" font-size="23" font-weight="650" text-anchor="start" fill="#f3f8ff">Tools &amp; MCP</text>
+<text x="1042" y="368" font-size="19" font-weight="500" text-anchor="start" fill="#b5cadd">Capability bindings</text>
+<g transform="translate(999 416)"><path d="M4 8h20v16H4z M14 8V2 M11 2h6 M10 14v3 M18 14v3 M1 13v6 M27 13v6" stroke="#c6acff" stroke-width="2.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</g><text x="1042" y="438" font-size="23" font-weight="650" text-anchor="start" fill="#f3f8ff">External Agents</text>
+<text x="1042" y="468" font-size="19" font-weight="500" text-anchor="start" fill="#b5cadd">Remote invocations</text>
+<path d="M999 288H1258" stroke="#413958" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M999 388H1258" stroke="#413958" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M921 351H949V231H963 M949 351V430H963" stroke="#c6acff" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M949 231H972" stroke="#c6acff" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M965 225l9 6 -9 6" stroke="#c6acff" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M949 331H972" stroke="#c6acff" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M965 325l9 6 -9 6" stroke="#c6acff" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M949 430H972" stroke="#c6acff" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M965 424l9 6 -9 6" stroke="#c6acff" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="978" y="518" width="302" height="124" rx="17" fill="#1a1c37" stroke="#514773" stroke-width="1.6"/>
+<g transform="translate(999 544)"><path d="M6 23a6 6 0 0 1 -1 -12a9 9 0 0 1 18 1a6 6 0 0 1 -1 11z" stroke="#c6acff" stroke-width="2.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</g><text x="1038" y="567" font-size="21" font-weight="650" text-anchor="start" fill="#f3f8ff">Cloudflare Workers</text>
+<text x="999" y="607" font-size="20" font-weight="500" text-anchor="start" fill="#c6acff">Optional App target</text>
+<path d="M921 578H972" stroke="#c6acff" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M965 572l9 6 -9 6" stroke="#c6acff" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="40" y="682" width="1240" height="165" rx="17" fill="#211e1e" stroke="#685338" stroke-width="1.6"/>
+<path d="M660 643V680 M654 672l6 8 6 -8" stroke="#ffcc78" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="64" y="726" font-size="19" font-weight="700" text-anchor="start" fill="#ffcc78">04</text>
+<text x="109" y="726" font-size="23" font-weight="700" text-anchor="start" fill="#f3f8ff">Task billing example  ·  Multiple calls, one debit</text>
+<text x="1252" y="726" font-size="21" font-weight="600" text-anchor="end" fill="#ffcc78">X-SoloAPI-Task-Id</text>
+<text x="165" y="774" font-size="21" font-weight="550" text-anchor="middle" fill="#b5cadd">Reserve budget</text>
+<text x="165" y="819" font-size="32" font-weight="700" text-anchor="middle" fill="#f3f8ff">$1.00</text>
+<path d="M259 791H312" stroke="#ffcc78" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M305 785l9 6 -9 6" stroke="#ffcc78" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="412" y="774" font-size="21" font-weight="550" text-anchor="middle" fill="#b5cadd">Draft outline</text>
+<text x="412" y="819" font-size="32" font-weight="700" text-anchor="middle" fill="#f3f8ff">$0.20</text>
+<path d="M506 791H559" stroke="#ffcc78" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M552 785l9 6 -9 6" stroke="#ffcc78" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="659" y="774" font-size="21" font-weight="550" text-anchor="middle" fill="#b5cadd">Write slides</text>
+<text x="659" y="819" font-size="32" font-weight="700" text-anchor="middle" fill="#f3f8ff">$0.50</text>
+<path d="M753 791H806" stroke="#ffcc78" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M799 785l9 6 -9 6" stroke="#ffcc78" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="906" y="774" font-size="21" font-weight="550" text-anchor="middle" fill="#b5cadd">Settle task</text>
+<text x="906" y="819" font-size="32" font-weight="700" text-anchor="middle" fill="#ffcc78">$0.70</text>
+<path d="M1000 791H1053" stroke="#ffcc78" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M1046 785l9 6 -9 6" stroke="#ffcc78" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="1153" y="774" font-size="21" font-weight="550" text-anchor="middle" fill="#b5cadd">Release rest</text>
+<text x="1153" y="819" font-size="32" font-weight="700" text-anchor="middle" fill="#f3f8ff">$0.30</text>
+<rect x="40" y="875" width="1240" height="92" rx="16" fill="#101e30" stroke="#30445a" stroke-width="1.6"/>
+<g transform="translate(64 907)"><path d="M2 6a12 4 0 1 0 24 0a12 4 0 1 0 -24 0v16a12 4 0 0 0 24 0V6 M2 14a12 4 0 0 0 24 0" stroke="#53efcf" stroke-width="2.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</g><text x="108" y="913" font-size="23" font-weight="700" text-anchor="start" fill="#f3f8ff">PostgreSQL</text>
+<text x="108" y="945" font-size="20" font-weight="500" text-anchor="start" fill="#b5cadd">Business data &amp; ledger</text>
+<g transform="translate(485 907)"><path d="M1 7l13 -6 13 6 -13 6z M1 14l13 6 13 -6 M1 21l13 6 13 -6" stroke="#8dbaff" stroke-width="2.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</g><text x="529" y="913" font-size="23" font-weight="700" text-anchor="start" fill="#f3f8ff">Redis  ·  Optional</text>
+<text x="529" y="945" font-size="20" font-weight="500" text-anchor="start" fill="#b5cadd">Rate limits · Cache · Cooldowns</text>
+<g transform="translate(916 907)"><path d="M3 6l8 8 -8 8 M14 22h11" stroke="#c6acff" stroke-width="2.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</g><text x="960" y="913" font-size="23" font-weight="700" text-anchor="start" fill="#f3f8ff">Self-hosted</text>
+<text x="960" y="945" font-size="20" font-weight="500" text-anchor="start" fill="#b5cadd">Linux   /   Docker Compose</text>
+</svg>
