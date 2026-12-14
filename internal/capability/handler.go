@@ -30,6 +30,7 @@ func (s *Store) RegisterRoutes(r chi.Router, authSvc *auth.Service) {
 		pr.Post("/api/v1/providers", s.handleCreateProvider(authSvc))
 		pr.Patch("/api/v1/providers/{providerId}", s.handleUpdateProvider(authSvc))
 		pr.Post("/api/v1/providers/{providerId}/test", s.handleTestProvider(authSvc))
+		pr.Post("/api/v1/providers/{providerId}/reset-cooldown", s.handleResetProviderCooldown(authSvc))
 		pr.Delete("/api/v1/providers/{providerId}", s.handleDeleteProvider(authSvc))
 
 		pr.Get("/api/v1/capabilities", s.handleListCapabilities(authSvc))
@@ -42,6 +43,7 @@ func (s *Store) RegisterRoutes(r chi.Router, authSvc *auth.Service) {
 		pr.Post("/api/v1/capabilities/{capabilityId}/routes", s.handleCreateRoute(authSvc))
 		pr.Patch("/api/v1/routes/{routeId}", s.handleUpdateRoute(authSvc))
 		pr.Delete("/api/v1/routes/{routeId}", s.handleDeleteRoute(authSvc))
+		pr.Get("/api/v1/apps/{appId}/capabilities", s.handleListAppBindings(authSvc))
 		pr.Put("/api/v1/apps/{appId}/capabilities/{capabilityId}", s.handleSetAppBinding(authSvc))
 	})
 }
@@ -374,6 +376,29 @@ func (s *Store) handleDeleteRoute(authSvc *auth.Service) http.HandlerFunc {
 	}
 }
 
+func (s *Store) handleListAppBindings(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		appID, err := uuid.Parse(chi.URLParam(r, "appId"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid appId")
+			return
+		}
+		wsID, ok := s.workspaceForTableID(w, r, `SELECT workspace_id FROM apps WHERE id = $1`, appID, "app not found")
+		if !ok {
+			return
+		}
+		if _, ok := s.requireProvidersAccess(w, r, authSvc, wsID); !ok {
+			return
+		}
+		items, err := s.ListAppBindings(r.Context(), wsID, appID)
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"bindings": items})
+	}
+}
+
 func (s *Store) handleSetAppBinding(authSvc *auth.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		appID, err := uuid.Parse(chi.URLParam(r, "appId"))
@@ -402,18 +427,45 @@ func (s *Store) handleSetAppBinding(authSvc *auth.Service) http.HandlerFunc {
 			return
 		}
 		var body struct {
-			IsAllowed bool `json:"is_allowed"`
-			RPMLimit  *int `json:"rpm_limit"`
+			IsAllowed     bool              `json:"is_allowed"`
+			RPMLimit      *int              `json:"rpm_limit"`
+			PriceOverride *AppPriceOverride `json:"price_override"`
 		}
 		if err := httpx.DecodeJSON(w, r, &body); err != nil {
 			httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
 			return
 		}
-		if err := s.SetAppBinding(r.Context(), appID, capID, body.IsAllowed, body.RPMLimit); err != nil {
+		if err := s.SetAppBindingWithOverride(r.Context(), appID, capID, body.IsAllowed, body.RPMLimit, body.PriceOverride); err != nil {
 			httpx.WriteError(w, http.StatusBadRequest, "binding_failed", err.Error())
 			return
 		}
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}
+}
+
+func (s *Store) handleResetProviderCooldown(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		provID, err := uuid.Parse(chi.URLParam(r, "providerId"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid providerId")
+			return
+		}
+		wsID, ok := s.workspaceForTableID(w, r, `SELECT workspace_id FROM providers WHERE id = $1`, provID, "provider not found")
+		if !ok {
+			return
+		}
+		if _, ok := s.requireProvidersAccess(w, r, authSvc, wsID); !ok {
+			return
+		}
+		if err := s.ResetProviderCooldown(r.Context(), wsID, provID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				httpx.WriteError(w, http.StatusNotFound, "not_found", "provider not found")
+				return
+			}
+			httpx.WriteError(w, http.StatusInternalServerError, "reset_cooldown_failed", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "health_status": "healthy"})
 	}
 }
 
@@ -697,7 +749,7 @@ func (s *Store) handlePortalCapabilities(w http.ResponseWriter, r *http.Request)
 	rows, err := s.pool.Query(r.Context(), `
 		SELECT c.id, c.kind, c.slug, c.name, c.description, c.pricing_unit,
 			c.input_price_nano_usd, c.output_price_nano_usd, c.cache_read_price_nano_usd, c.cache_write_price_nano_usd,
-			c.unit_price_nano_usd, c.solo_auto_tier, c.solo_auto_tiers
+			c.unit_price_nano_usd, c.solo_auto_tier, c.solo_auto_tiers, b.price_override
 		FROM capabilities c
 		LEFT JOIN app_capability_bindings b ON b.capability_id = c.id AND b.app_id = $2
 		WHERE c.workspace_id = $1
@@ -734,16 +786,32 @@ func (s *Store) handlePortalCapabilities(w http.ResponseWriter, r *http.Request)
 	items := []portalCap{}
 	hasTiered := false
 	for rows.Next() {
-		var item portalCap
-		var tiersDB []int32
+		var (
+			item          portalCap
+			tiersDB       []int32
+			priceOverride json.RawMessage
+		)
 		if err := rows.Scan(
 			&item.ID, &item.Kind, &item.Slug, &item.Name, &item.Description, &item.PricingUnit,
 			&item.InputPriceNanoUSD, &item.OutputPriceNanoUSD, &item.CacheReadPriceNanoUSD, &item.CacheWritePriceNanoUSD,
-			&item.UnitPriceNanoUSD, &item.SoloAutoTier, &tiersDB,
+			&item.UnitPriceNanoUSD, &item.SoloAutoTier, &tiersDB, &priceOverride,
 		); err != nil {
 			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
 			return
 		}
+		tmp := Capability{
+			InputPriceNanoUSD:      item.InputPriceNanoUSD,
+			OutputPriceNanoUSD:     item.OutputPriceNanoUSD,
+			CacheReadPriceNanoUSD:  item.CacheReadPriceNanoUSD,
+			CacheWritePriceNanoUSD: item.CacheWritePriceNanoUSD,
+			UnitPriceNanoUSD:       item.UnitPriceNanoUSD,
+		}
+		applyAppPriceOverride(&tmp, priceOverride)
+		item.InputPriceNanoUSD = tmp.InputPriceNanoUSD
+		item.OutputPriceNanoUSD = tmp.OutputPriceNanoUSD
+		item.CacheReadPriceNanoUSD = tmp.CacheReadPriceNanoUSD
+		item.CacheWritePriceNanoUSD = tmp.CacheWritePriceNanoUSD
+		item.UnitPriceNanoUSD = tmp.UnitPriceNanoUSD
 		item.SoloAutoTiers = int32SliceToInts(tiersDB, item.SoloAutoTier)
 		if item.Kind == "model" && (len(item.SoloAutoTiers) > 0 || item.SoloAutoTier != nil) {
 			hasTiered = true

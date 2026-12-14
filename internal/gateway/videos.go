@@ -118,6 +118,9 @@ func (h *Handler) handleCreateVideo(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "model is required")
 		return
 	}
+	if !checkAPIKeyModelScope(w, p, modelSlug, false) {
+		return
+	}
 
 	target, err := h.store.ResolveRoutes(r.Context(), p.WorkspaceID, p.AppID, "", modelSlug)
 	if err != nil {

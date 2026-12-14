@@ -108,6 +108,23 @@ func (h *Handler) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 			writeAnthropicError(w, http.StatusInternalServerError, "api_error", err.Error())
 			return
 		}
+		autoName := "solo-auto"
+		if profileSlug != "" {
+			autoName = "solo-auto-" + profileSlug
+		}
+		if len(p.AllowedModels) > 0 && !p.AllowsModel(autoName) && !p.AllowsModel("solo-auto") {
+			filtered := make([]capability.Capability, 0, len(models))
+			for _, m := range models {
+				if p.AllowsModel(m.Slug) {
+					filtered = append(filtered, m)
+				}
+			}
+			if len(models) > 0 && len(filtered) == 0 {
+				checkAPIKeyModelScope(w, p, autoName, true)
+				return
+			}
+			models = filtered
+		}
 		var profile *RoutingProfile
 		if profileSlug != "" {
 			wsSettings, _ := h.loadWorkspaceGatewaySettings(r.Context(), p.WorkspaceID)
@@ -123,6 +140,9 @@ func (h *Handler) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
+		if !checkAPIKeyModelScope(w, p, modelSlug, true) {
+			return
+		}
 		if _, err := h.store.ResolveRoutes(r.Context(), p.WorkspaceID, p.AppID, "model", modelSlug); err != nil {
 			switch {
 			case errors.Is(err, capability.ErrAccessDenied):
@@ -230,6 +250,10 @@ func (h *Handler) dispatchImageRequest(
 ) {
 	start := time.Now()
 	reqID := requestIDFromRequest(r)
+
+	if !checkAPIKeyModelScope(w, p, modelSlug, false) {
+		return
+	}
 
 	target, err := h.store.ResolveRoutes(r.Context(), p.WorkspaceID, p.AppID, "", modelSlug)
 	if err != nil {
@@ -345,6 +369,10 @@ func (h *Handler) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	inputText, _ := payload["input"].(string)
+
+	if !checkAPIKeyModelScope(w, p, modelSlug, false) {
+		return
+	}
 
 	target, err := h.store.ResolveRoutes(r.Context(), p.WorkspaceID, p.AppID, "", modelSlug)
 	if err != nil {
@@ -477,6 +505,10 @@ func (h *Handler) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 			_ = f.Close()
 			detectedDuration = AudioDurationSeconds(fileBytes, fh.Header.Get("Content-Type"), fh.Filename)
 		}
+	}
+
+	if !checkAPIKeyModelScope(w, p, modelSlug, false) {
+		return
 	}
 
 	target, err := h.store.ResolveRoutes(r.Context(), p.WorkspaceID, p.AppID, "", modelSlug)

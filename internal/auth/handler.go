@@ -3,12 +3,15 @@ package auth
 import (
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/JiugeLi/soloapi/internal/crypto"
+	"github.com/JiugeLi/soloapi/internal/db"
 	"github.com/JiugeLi/soloapi/internal/httpx"
 )
 
@@ -30,6 +33,8 @@ func (s *Service) RegisterRoutes(r chi.Router) {
 
 		pr.Get("/api/v1/api-keys", s.handleListAPIKeys)
 		pr.Post("/api/v1/api-keys", s.handleCreateAPIKey)
+		pr.Patch("/api/v1/api-keys/{keyId}", s.handleUpdateAPIKey)
+		pr.Post("/api/v1/api-keys/{keyId}/rotate", s.handleRotateAPIKey)
 		pr.Delete("/api/v1/api-keys/{keyId}", s.handleRevokeAPIKey)
 	})
 }
@@ -253,17 +258,37 @@ type apiKeyItem struct {
 	Name              string     `json:"name"`
 	KeyPrefix         string     `json:"key_prefix"`
 	Scopes            []string   `json:"scopes"`
+	AllowedModels     []string   `json:"allowed_models"`
 	DailyLimitNanoUSD *int64     `json:"daily_limit_nano_usd,omitempty"`
 	RPMLimit          *int       `json:"rpm_limit,omitempty"`
+	ExpiresAt         *time.Time `json:"expires_at,omitempty"`
 	IsActive          bool       `json:"is_active"`
 	LastUsedAt        *time.Time `json:"last_used_at,omitempty"`
 	CreatedAt         time.Time  `json:"created_at"`
 }
 
+func normalizeAllowedModels(in []string) []string {
+	out := make([]string, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
+	for _, raw := range in {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			continue
+		}
+		key := strings.ToLower(v)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, v)
+	}
+	return out
+}
+
 func (s *Service) handleListAPIKeys(w http.ResponseWriter, r *http.Request) {
 	p, _ := PrincipalFromContext(r.Context())
 	rows, err := s.pool.Query(r.Context(), `
-		SELECT id, name, key_prefix, scopes, daily_limit_nano_usd, rpm_limit, is_active, last_used_at, created_at
+		SELECT id, name, key_prefix, scopes, allowed_models, daily_limit_nano_usd, rpm_limit, expires_at, is_active, last_used_at, created_at
 		FROM api_keys
 		WHERE workspace_id = $1 AND app_id = $2 AND user_id = $3 AND revoked_at IS NULL
 		ORDER BY created_at DESC
@@ -277,9 +302,15 @@ func (s *Service) handleListAPIKeys(w http.ResponseWriter, r *http.Request) {
 	keys := []apiKeyItem{}
 	for rows.Next() {
 		var k apiKeyItem
-		if err := rows.Scan(&k.ID, &k.Name, &k.KeyPrefix, &k.Scopes, &k.DailyLimitNanoUSD, &k.RPMLimit, &k.IsActive, &k.LastUsedAt, &k.CreatedAt); err != nil {
+		if err := rows.Scan(&k.ID, &k.Name, &k.KeyPrefix, &k.Scopes, &k.AllowedModels, &k.DailyLimitNanoUSD, &k.RPMLimit, &k.ExpiresAt, &k.IsActive, &k.LastUsedAt, &k.CreatedAt); err != nil {
 			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
 			return
+		}
+		if k.AllowedModels == nil {
+			k.AllowedModels = []string{}
+		}
+		if k.Scopes == nil {
+			k.Scopes = []string{}
 		}
 		keys = append(keys, k)
 	}
@@ -289,10 +320,12 @@ func (s *Service) handleListAPIKeys(w http.ResponseWriter, r *http.Request) {
 func (s *Service) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 	p, _ := PrincipalFromContext(r.Context())
 	var body struct {
-		Name              string   `json:"name"`
-		Scopes            []string `json:"scopes"`
-		DailyLimitNanoUSD *int64   `json:"daily_limit_nano_usd"`
-		RPMLimit          *int     `json:"rpm_limit"`
+		Name              string     `json:"name"`
+		Scopes            []string   `json:"scopes"`
+		AllowedModels     []string   `json:"allowed_models"`
+		DailyLimitNanoUSD *int64     `json:"daily_limit_nano_usd"`
+		RPMLimit          *int       `json:"rpm_limit"`
+		ExpiresAt         *time.Time `json:"expires_at"`
 	}
 	if err := httpx.DecodeJSON(w, r, &body); err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
@@ -302,12 +335,22 @@ func (s *Service) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "daily_limit_nano_usd must be non-negative")
 		return
 	}
+	if body.RPMLimit != nil && *body.RPMLimit <= 0 {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "rpm_limit must be positive")
+		return
+	}
+	if body.ExpiresAt != nil && !body.ExpiresAt.After(time.Now()) {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "expires_at must be in the future")
+		return
+	}
+	body.Name = strings.TrimSpace(body.Name)
 	if body.Name == "" {
 		body.Name = "default-key"
 	}
 	if len(body.Scopes) == 0 {
 		body.Scopes = []string{"gateway:invoke"}
 	}
+	allowedModels := normalizeAllowedModels(body.AllowedModels)
 
 	secret, err := crypto.RandomHex(24)
 	if err != nil {
@@ -318,20 +361,228 @@ func (s *Service) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 	prefix := rawKey[:15] + "..."
 	keyID := uuid.New()
 
-	_, err = s.pool.Exec(r.Context(), `
-		INSERT INTO api_keys (id, workspace_id, app_id, user_id, name, key_prefix, key_hash, scopes, daily_limit_nano_usd, rpm_limit)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-	`, keyID, p.WorkspaceID, p.AppID, p.UserID, body.Name, prefix, crypto.HashToken(rawKey), body.Scopes, body.DailyLimitNanoUSD, body.RPMLimit)
+	var createdAt time.Time
+	err = s.pool.QueryRow(r.Context(), `
+		INSERT INTO api_keys (id, workspace_id, app_id, user_id, name, key_prefix, key_hash, scopes, allowed_models, daily_limit_nano_usd, rpm_limit, expires_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+		RETURNING created_at
+	`, keyID, p.WorkspaceID, p.AppID, p.UserID, body.Name, prefix, crypto.HashToken(rawKey), body.Scopes, allowedModels, body.DailyLimitNanoUSD, body.RPMLimit, body.ExpiresAt).Scan(&createdAt)
 	if err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
 		return
 	}
 	httpx.WriteJSON(w, http.StatusCreated, map[string]any{
-		"id":         keyID,
-		"name":       body.Name,
-		"key_prefix": prefix,
-		"key":        rawKey,
-		"scopes":     body.Scopes,
+		"id":                   keyID,
+		"name":                 body.Name,
+		"key_prefix":           prefix,
+		"key":                  rawKey,
+		"scopes":               body.Scopes,
+		"allowed_models":       allowedModels,
+		"daily_limit_nano_usd": body.DailyLimitNanoUSD,
+		"rpm_limit":            body.RPMLimit,
+		"expires_at":           body.ExpiresAt,
+		"is_active":            true,
+		"created_at":           createdAt,
+	})
+}
+
+func (s *Service) handleUpdateAPIKey(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFromContext(r.Context())
+	keyID, err := uuid.Parse(chi.URLParam(r, "keyId"))
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid key id")
+		return
+	}
+	var body struct {
+		Name              *string    `json:"name"`
+		Scopes            *[]string  `json:"scopes"`
+		AllowedModels     *[]string  `json:"allowed_models"`
+		DailyLimitNanoUSD *int64     `json:"daily_limit_nano_usd"`
+		ClearDailyLimit   bool       `json:"clear_daily_limit"`
+		RPMLimit          *int       `json:"rpm_limit"`
+		ClearRPMLimit     bool       `json:"clear_rpm_limit"`
+		ExpiresAt         *time.Time `json:"expires_at"`
+		ClearExpiresAt    bool       `json:"clear_expires_at"`
+		IsActive          *bool      `json:"is_active"`
+	}
+	if err := httpx.DecodeJSON(w, r, &body); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if body.DailyLimitNanoUSD != nil && *body.DailyLimitNanoUSD < 0 {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "daily_limit_nano_usd must be non-negative")
+		return
+	}
+	if body.RPMLimit != nil && *body.RPMLimit <= 0 {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "rpm_limit must be positive")
+		return
+	}
+	if body.ExpiresAt != nil && !body.ExpiresAt.After(time.Now()) {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "expires_at must be in the future")
+		return
+	}
+
+	var cur apiKeyItem
+	err = s.pool.QueryRow(r.Context(), `
+		SELECT id, name, key_prefix, scopes, allowed_models, daily_limit_nano_usd, rpm_limit, expires_at, is_active, last_used_at, created_at
+		FROM api_keys
+		WHERE id = $1 AND workspace_id = $2 AND app_id = $3 AND user_id = $4 AND revoked_at IS NULL
+	`, keyID, p.WorkspaceID, p.AppID, p.UserID).Scan(
+		&cur.ID, &cur.Name, &cur.KeyPrefix, &cur.Scopes, &cur.AllowedModels,
+		&cur.DailyLimitNanoUSD, &cur.RPMLimit, &cur.ExpiresAt, &cur.IsActive, &cur.LastUsedAt, &cur.CreatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			httpx.WriteError(w, http.StatusNotFound, "not_found", "api key not found")
+			return
+		}
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+
+	if body.Name != nil {
+		trimmed := strings.TrimSpace(*body.Name)
+		if trimmed == "" {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "name cannot be empty")
+			return
+		}
+		cur.Name = trimmed
+	}
+	if body.Scopes != nil {
+		if len(*body.Scopes) == 0 {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "scopes cannot be empty")
+			return
+		}
+		cur.Scopes = *body.Scopes
+	}
+	if body.AllowedModels != nil {
+		cur.AllowedModels = normalizeAllowedModels(*body.AllowedModels)
+	} else if cur.AllowedModels == nil {
+		cur.AllowedModels = []string{}
+	}
+	if body.ClearDailyLimit {
+		cur.DailyLimitNanoUSD = nil
+	} else if body.DailyLimitNanoUSD != nil {
+		cur.DailyLimitNanoUSD = body.DailyLimitNanoUSD
+	}
+	if body.ClearRPMLimit {
+		cur.RPMLimit = nil
+	} else if body.RPMLimit != nil {
+		cur.RPMLimit = body.RPMLimit
+	}
+	if body.ClearExpiresAt {
+		cur.ExpiresAt = nil
+	} else if body.ExpiresAt != nil {
+		cur.ExpiresAt = body.ExpiresAt
+	}
+	if body.IsActive != nil {
+		cur.IsActive = *body.IsActive
+	}
+
+	err = s.pool.QueryRow(r.Context(), `
+		UPDATE api_keys
+		SET name = $5,
+		    scopes = $6,
+		    allowed_models = $7,
+		    daily_limit_nano_usd = $8,
+		    rpm_limit = $9,
+		    expires_at = $10,
+		    is_active = $11
+		WHERE id = $1 AND workspace_id = $2 AND app_id = $3 AND user_id = $4 AND revoked_at IS NULL
+		RETURNING id, name, key_prefix, scopes, allowed_models, daily_limit_nano_usd, rpm_limit, expires_at, is_active, last_used_at, created_at
+	`, keyID, p.WorkspaceID, p.AppID, p.UserID, cur.Name, cur.Scopes, cur.AllowedModels, cur.DailyLimitNanoUSD, cur.RPMLimit, cur.ExpiresAt, cur.IsActive).Scan(
+		&cur.ID, &cur.Name, &cur.KeyPrefix, &cur.Scopes, &cur.AllowedModels,
+		&cur.DailyLimitNanoUSD, &cur.RPMLimit, &cur.ExpiresAt, &cur.IsActive, &cur.LastUsedAt, &cur.CreatedAt,
+	)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	if cur.AllowedModels == nil {
+		cur.AllowedModels = []string{}
+	}
+	httpx.WriteJSON(w, http.StatusOK, cur)
+}
+
+func (s *Service) handleRotateAPIKey(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFromContext(r.Context())
+	keyID, err := uuid.Parse(chi.URLParam(r, "keyId"))
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid key id")
+		return
+	}
+
+	secret, err := crypto.RandomHex(24)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	rawKey := "sk-solo-" + secret
+	prefix := rawKey[:15] + "..."
+	newID := uuid.New()
+
+	var item apiKeyItem
+	err = db.WithTx(r.Context(), s.pool, func(tx pgx.Tx) error {
+		var (
+			name          string
+			scopes        []string
+			allowedModels []string
+			dailyLimit    *int64
+			rpmLimit      *int
+			expiresAt     *time.Time
+		)
+		err := tx.QueryRow(r.Context(), `
+			SELECT name, scopes, allowed_models, daily_limit_nano_usd, rpm_limit, expires_at
+			FROM api_keys
+			WHERE id = $1 AND workspace_id = $2 AND app_id = $3 AND user_id = $4 AND revoked_at IS NULL
+			FOR UPDATE
+		`, keyID, p.WorkspaceID, p.AppID, p.UserID).Scan(
+			&name, &scopes, &allowedModels, &dailyLimit, &rpmLimit, &expiresAt,
+		)
+		if err != nil {
+			return err
+		}
+		if allowedModels == nil {
+			allowedModels = []string{}
+		}
+		if _, err := tx.Exec(r.Context(), `
+			UPDATE api_keys SET is_active = false, revoked_at = NOW() WHERE id = $1
+		`, keyID); err != nil {
+			return err
+		}
+		return tx.QueryRow(r.Context(), `
+			INSERT INTO api_keys (id, workspace_id, app_id, user_id, name, key_prefix, key_hash, scopes, allowed_models, daily_limit_nano_usd, rpm_limit, expires_at, is_active)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,true)
+			RETURNING id, name, key_prefix, scopes, allowed_models, daily_limit_nano_usd, rpm_limit, expires_at, is_active, last_used_at, created_at
+		`, newID, p.WorkspaceID, p.AppID, p.UserID, name, prefix, crypto.HashToken(rawKey), scopes, allowedModels, dailyLimit, rpmLimit, expiresAt).Scan(
+			&item.ID, &item.Name, &item.KeyPrefix, &item.Scopes, &item.AllowedModels,
+			&item.DailyLimitNanoUSD, &item.RPMLimit, &item.ExpiresAt, &item.IsActive, &item.LastUsedAt, &item.CreatedAt,
+		)
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			httpx.WriteError(w, http.StatusNotFound, "not_found", "api key not found")
+			return
+		}
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	if item.AllowedModels == nil {
+		item.AllowedModels = []string{}
+	}
+	httpx.WriteJSON(w, http.StatusCreated, map[string]any{
+		"id":                   item.ID,
+		"replaced_key_id":      keyID,
+		"name":                 item.Name,
+		"key_prefix":           item.KeyPrefix,
+		"key":                  rawKey,
+		"scopes":               item.Scopes,
+		"allowed_models":       item.AllowedModels,
+		"daily_limit_nano_usd": item.DailyLimitNanoUSD,
+		"rpm_limit":            item.RPMLimit,
+		"expires_at":           item.ExpiresAt,
+		"is_active":            item.IsActive,
+		"created_at":           item.CreatedAt,
 	})
 }
 

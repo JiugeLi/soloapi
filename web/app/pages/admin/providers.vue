@@ -201,6 +201,27 @@ async function toggleProviderEnabled(p: any) {
   await load()
 }
 
+const resettingId = ref('')
+async function resetCooldown(prov: any) {
+  resettingId.value = prov.id
+  errorMsg.value = ''
+  try {
+    await api(`/api/v1/providers/${prov.id}/reset-cooldown`, { method: 'POST' })
+    notice.value = isZh.value ? `已解除供应商「${prov.name}」冷却状态` : `Cleared cooldown for ${prov.name}`
+    await load()
+  } catch (e: any) {
+    errorMsg.value = e.message
+  } finally {
+    resettingId.value = ''
+  }
+}
+
+function isProviderInCooldown(p: any) {
+  if (p.health_status === 'cooldown') return true
+  if (p.cooldown_until && new Date(p.cooldown_until).getTime() > Date.now()) return true
+  return false
+}
+
 async function testProvider(prov: any) {
   testingId.value = prov.id
   errorMsg.value = ''
@@ -586,6 +607,17 @@ async function deleteRouteMapping(id: string) {
                 </UBadge>
               </td>
               <td class="px-4 py-3 text-right space-x-1.5">
+                <UButton
+                  v-if="isProviderInCooldown(p)"
+                  size="xs"
+                  variant="soft"
+                  color="warning"
+                  :loading="resettingId === p.id"
+                  icon="i-lucide-rotate-ccw"
+                  @click="resetCooldown(p)"
+                >
+                  {{ isZh ? '解除冷却' : 'Reset Cooldown' }}
+                </UButton>
                 <UButton size="xs" variant="soft" :loading="testingId === p.id" icon="i-lucide-activity" @click="testProvider(p)">
                   {{ isZh ? '测活 & 拉取模型' : 'Test & Probe' }}
                 </UButton>

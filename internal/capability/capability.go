@@ -569,18 +569,154 @@ func (s *Store) DeleteRoute(ctx context.Context, workspaceID, routeID uuid.UUID)
 	return nil
 }
 
+// AppPriceOverride lets an app customize capability pricing without duplicating capability rows.
+type AppPriceOverride struct {
+	InputPriceNanoUSD      *int64 `json:"input_price_nano_usd,omitempty"`
+	OutputPriceNanoUSD     *int64 `json:"output_price_nano_usd,omitempty"`
+	CacheReadPriceNanoUSD  *int64 `json:"cache_read_price_nano_usd,omitempty"`
+	CacheWritePriceNanoUSD *int64 `json:"cache_write_price_nano_usd,omitempty"`
+	UnitPriceNanoUSD       *int64 `json:"unit_price_nano_usd,omitempty"`
+}
+
+func (o *AppPriceOverride) hasAny() bool {
+	if o == nil {
+		return false
+	}
+	return o.InputPriceNanoUSD != nil ||
+		o.OutputPriceNanoUSD != nil ||
+		o.CacheReadPriceNanoUSD != nil ||
+		o.CacheWritePriceNanoUSD != nil ||
+		o.UnitPriceNanoUSD != nil
+}
+
+func (o *AppPriceOverride) validate() error {
+	if o == nil {
+		return nil
+	}
+	for _, ptr := range []*int64{
+		o.InputPriceNanoUSD,
+		o.OutputPriceNanoUSD,
+		o.CacheReadPriceNanoUSD,
+		o.CacheWritePriceNanoUSD,
+		o.UnitPriceNanoUSD,
+	} {
+		if ptr != nil && *ptr < 0 {
+			return errors.New("price_override values must be non-negative")
+		}
+	}
+	return nil
+}
+
+// applyAppPriceOverride overlays any per-app pricing overrides onto a capability copy.
+func applyAppPriceOverride(c *Capability, raw json.RawMessage) {
+	if c == nil || len(raw) == 0 || string(raw) == "null" {
+		return
+	}
+	var ov AppPriceOverride
+	if err := json.Unmarshal(raw, &ov); err != nil {
+		return
+	}
+	if ov.InputPriceNanoUSD != nil {
+		c.InputPriceNanoUSD = *ov.InputPriceNanoUSD
+	}
+	if ov.OutputPriceNanoUSD != nil {
+		c.OutputPriceNanoUSD = *ov.OutputPriceNanoUSD
+	}
+	if ov.CacheReadPriceNanoUSD != nil {
+		c.CacheReadPriceNanoUSD = *ov.CacheReadPriceNanoUSD
+	}
+	if ov.CacheWritePriceNanoUSD != nil {
+		c.CacheWritePriceNanoUSD = *ov.CacheWritePriceNanoUSD
+	}
+	if ov.UnitPriceNanoUSD != nil {
+		c.UnitPriceNanoUSD = *ov.UnitPriceNanoUSD
+	}
+}
+
+// AppCapabilityBindingView describes an app's allow/deny, RPM, and price overrides for a capability.
+type AppCapabilityBindingView struct {
+	ID             uuid.UUID         `json:"id"`
+	AppID          uuid.UUID         `json:"app_id"`
+	CapabilityID   uuid.UUID         `json:"capability_id"`
+	CapabilityKind string            `json:"capability_kind"`
+	CapabilitySlug string            `json:"capability_slug"`
+	IsAllowed      bool              `json:"is_allowed"`
+	RPMLimit       *int              `json:"rpm_limit,omitempty"`
+	PriceOverride  *AppPriceOverride `json:"price_override,omitempty"`
+	CreatedAt      time.Time         `json:"created_at"`
+}
+
 // SetAppBinding configures allow/deny and RPM overrides for an App + Capability pair.
 func (s *Store) SetAppBinding(ctx context.Context, appID, capabilityID uuid.UUID, isAllowed bool, rpmLimit *int) error {
+	return s.SetAppBindingWithOverride(ctx, appID, capabilityID, isAllowed, rpmLimit, nil)
+}
+
+// SetAppBindingWithOverride configures allow/deny, RPM, and price overrides for an App + Capability pair.
+func (s *Store) SetAppBindingWithOverride(ctx context.Context, appID, capabilityID uuid.UUID, isAllowed bool, rpmLimit *int, priceOverride *AppPriceOverride) error {
+	if rpmLimit != nil && *rpmLimit <= 0 {
+		return errors.New("rpm_limit must be positive")
+	}
+	if err := priceOverride.validate(); err != nil {
+		return err
+	}
+	var overrideJSON []byte
+	if priceOverride.hasAny() {
+		var err error
+		overrideJSON, err = json.Marshal(priceOverride)
+		if err != nil {
+			return fmt.Errorf("marshal price_override: %w", err)
+		}
+	}
 	_, err := s.pool.Exec(ctx, `
-		INSERT INTO app_capability_bindings (id, app_id, capability_id, is_allowed, rpm_limit)
-		VALUES ($1,$2,$3,$4,$5)
+		INSERT INTO app_capability_bindings (id, app_id, capability_id, is_allowed, rpm_limit, price_override)
+		VALUES ($1,$2,$3,$4,$5,$6)
 		ON CONFLICT (app_id, capability_id) DO UPDATE
-		SET is_allowed = EXCLUDED.is_allowed, rpm_limit = EXCLUDED.rpm_limit
-	`, uuid.New(), appID, capabilityID, isAllowed, rpmLimit)
+		SET is_allowed = EXCLUDED.is_allowed,
+		    rpm_limit = EXCLUDED.rpm_limit,
+		    price_override = EXCLUDED.price_override
+	`, uuid.New(), appID, capabilityID, isAllowed, rpmLimit, overrideJSON)
 	if err == nil {
 		s.invalidateCache()
 	}
 	return err
+}
+
+// ListAppBindings returns all capability bindings configured for appID inside workspaceID.
+func (s *Store) ListAppBindings(ctx context.Context, workspaceID, appID uuid.UUID) ([]AppCapabilityBindingView, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT b.id, b.app_id, b.capability_id, c.kind, c.slug, b.is_allowed, b.rpm_limit, b.price_override, b.created_at
+		FROM app_capability_bindings b
+		JOIN capabilities c ON c.id = b.capability_id
+		JOIN apps a ON a.id = b.app_id
+		WHERE a.workspace_id = $1 AND c.workspace_id = $1 AND b.app_id = $2
+		ORDER BY c.kind ASC, c.slug ASC
+	`, workspaceID, appID)
+	if err != nil {
+		return nil, fmt.Errorf("list app bindings: %w", err)
+	}
+	defer rows.Close()
+
+	out := []AppCapabilityBindingView{}
+	for rows.Next() {
+		var (
+			item        AppCapabilityBindingView
+			rawOverride json.RawMessage
+		)
+		if err := rows.Scan(
+			&item.ID, &item.AppID, &item.CapabilityID, &item.CapabilityKind, &item.CapabilitySlug,
+			&item.IsAllowed, &item.RPMLimit, &rawOverride, &item.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		if len(rawOverride) > 0 && string(rawOverride) != "null" {
+			var ov AppPriceOverride
+			if err := json.Unmarshal(rawOverride, &ov); err == nil && ov.hasAny() {
+				item.PriceOverride = &ov
+			}
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
 }
 
 // ListSoloAutoModels returns enabled model capabilities for an app that have a solo_auto_tier assigned.
@@ -696,9 +832,10 @@ func (s *Store) ResolveRoutes(ctx context.Context, workspaceID, appID uuid.UUID,
 
 func (s *Store) loadTargetFromDB(ctx context.Context, workspaceID, appID uuid.UUID, kind, slug string) (ResolvedTarget, error) {
 	var (
-		c         Capability
-		isAllowed *bool
-		rpmLimit  *int
+		c             Capability
+		isAllowed     *bool
+		rpmLimit      *int
+		priceOverride json.RawMessage
 	)
 	var kindArg *string
 	if kind != "" {
@@ -710,7 +847,7 @@ func (s *Store) loadTargetFromDB(ctx context.Context, workspaceID, appID uuid.UU
 		SELECT c.id, c.workspace_id, c.kind, c.slug, c.name, c.description, c.pricing_unit,
 			c.input_price_nano_usd, c.output_price_nano_usd, c.cache_read_price_nano_usd, c.cache_write_price_nano_usd,
 			c.unit_price_nano_usd, c.procurement_nano_usd, c.routing_strategy, c.solo_auto_tier, c.solo_auto_tiers, c.is_enabled, c.metadata, c.created_at,
-			b.is_allowed, b.rpm_limit
+			b.is_allowed, b.rpm_limit, b.price_override
 		FROM capabilities c
 		LEFT JOIN app_capability_bindings b ON b.capability_id = c.id AND b.app_id = $3
 		WHERE c.workspace_id = $1
@@ -723,7 +860,7 @@ func (s *Store) loadTargetFromDB(ctx context.Context, workspaceID, appID uuid.UU
 		&c.ID, &c.WorkspaceID, &c.Kind, &c.Slug, &c.Name, &c.Description,
 		&c.PricingUnit, &c.InputPriceNanoUSD, &c.OutputPriceNanoUSD, &c.CacheReadPriceNanoUSD, &c.CacheWritePriceNanoUSD,
 		&c.UnitPriceNanoUSD, &c.ProcurementNanoUSD, &c.RoutingStrategy, &c.SoloAutoTier, &tiersDB,
-		&c.IsEnabled, &c.Metadata, &c.CreatedAt, &isAllowed, &rpmLimit,
+		&c.IsEnabled, &c.Metadata, &c.CreatedAt, &isAllowed, &rpmLimit, &priceOverride,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -735,6 +872,7 @@ func (s *Store) loadTargetFromDB(ctx context.Context, workspaceID, appID uuid.UU
 	if isAllowed != nil && !*isAllowed {
 		return ResolvedTarget{}, ErrAccessDenied
 	}
+	applyAppPriceOverride(&c, priceOverride)
 
 	rows, err := s.pool.Query(ctx, `
 		SELECT r.id, p.id, p.slug, p.protocol, p.base_url, r.upstream_model, r.upstream_path,
@@ -802,6 +940,27 @@ func (s *Store) MarkProviderCooldown(ctx context.Context, providerID uuid.UUID, 
 		UPDATE providers SET health_status = 'cooldown', cooldown_until = $2, updated_at = NOW()
 		WHERE id = $1
 	`, providerID, until)
+}
+
+// ResetProviderCooldown manually clears a provider's active cooldown and restores healthy status.
+func (s *Store) ResetProviderCooldown(ctx context.Context, workspaceID, providerID uuid.UUID) error {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE providers
+		SET health_status = 'healthy', cooldown_until = NULL, updated_at = NOW()
+		WHERE id = $1 AND workspace_id = $2
+	`, providerID, workspaceID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return pgx.ErrNoRows
+	}
+	s.mu.Lock()
+	delete(s.cooldowns, providerID)
+	delete(s.credentialRotation, providerID)
+	s.mu.Unlock()
+	s.invalidateCache()
+	return nil
 }
 
 // DeleteProvider removes a provider (cascading its credentials and routes) from a workspace.

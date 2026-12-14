@@ -256,6 +256,9 @@ func (h *Handler) handleListModels(w http.ResponseWriter, r *http.Request) {
 	data := make([]modelCard, 0, len(models)+1)
 	hasTiered := false
 	for _, m := range models {
+		if !p.AllowsModel(m.Slug) {
+			continue
+		}
 		if len(m.SoloAutoTiers) > 0 || m.SoloAutoTier != nil {
 			hasTiered = true
 		}
@@ -267,7 +270,7 @@ func (h *Handler) handleListModels(w http.ResponseWriter, r *http.Request) {
 			SoloAutoTiers: m.SoloAutoTiers,
 		})
 	}
-	if hasTiered {
+	if hasTiered && (len(p.AllowedModels) == 0 || p.AllowsModel("solo-auto") || len(data) > 0) {
 		data = append([]modelCard{{
 			ID:      "solo-auto",
 			Object:  "model",
@@ -279,6 +282,19 @@ func (h *Handler) handleListModels(w http.ResponseWriter, r *http.Request) {
 		"object": "list",
 		"data":   data,
 	})
+}
+
+func checkAPIKeyModelScope(w http.ResponseWriter, p auth.Principal, slug string, isAnthropic bool) bool {
+	if p.AllowsModel(slug) {
+		return true
+	}
+	msg := fmt.Sprintf("api key is not permitted to access model %q", slug)
+	if isAnthropic {
+		writeAnthropicError(w, http.StatusForbidden, "permission_error", msg)
+	} else {
+		httpx.WriteError(w, http.StatusForbidden, "model_not_allowed", msg)
+	}
+	return false
 }
 
 func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
@@ -302,6 +318,8 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		if !resolved {
 			return
 		}
+	} else if !checkAPIKeyModelScope(w, p, requestedModel, false) {
+		return
 	}
 
 	isStream, _ := payload["stream"].(bool)
@@ -335,6 +353,8 @@ func (h *Handler) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) 
 		if !resolved {
 			return
 		}
+	} else if !checkAPIKeyModelScope(w, p, requestedModel, false) {
+		return
 	}
 
 	isStream, _ := payload["stream"].(bool)
@@ -362,6 +382,8 @@ func (h *Handler) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		if !resolved {
 			return
 		}
+	} else if !checkAPIKeyModelScope(w, p, requestedModel, true) {
+		return
 	}
 
 	isStream, _ := payload["stream"].(bool)
@@ -396,6 +418,23 @@ func (h *Handler) resolveSoloAutoProfile(w http.ResponseWriter, ctx context.Cont
 			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
 		}
 		return "", "", "", false
+	}
+	autoName := "solo-auto"
+	if profileSlug != "" {
+		autoName = "solo-auto-" + profileSlug
+	}
+	if len(p.AllowedModels) > 0 && !p.AllowsModel(autoName) && !p.AllowsModel("solo-auto") {
+		filtered := make([]capability.Capability, 0, len(models))
+		for _, m := range models {
+			if p.AllowsModel(m.Slug) {
+				filtered = append(filtered, m)
+			}
+		}
+		if len(models) > 0 && len(filtered) == 0 {
+			checkAPIKeyModelScope(w, p, autoName, anthropicErr)
+			return "", "", "", false
+		}
+		models = filtered
 	}
 	var profile *RoutingProfile
 	if profileSlug != "" {
@@ -436,6 +475,9 @@ func (h *Handler) handleInvokeKind(kind string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		p, _ := auth.PrincipalFromContext(r.Context())
 		slug := chi.URLParam(r, "slug")
+		if !checkAPIKeyModelScope(w, p, slug, false) {
+			return
+		}
 		rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
 		if err != nil {
 			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "failed to read request body")

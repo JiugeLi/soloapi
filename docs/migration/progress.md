@@ -30,15 +30,30 @@
 - **LED-01 (`LED-01a..d`)** — Verified against local PostgreSQL `soloapi_test` (`migrations/0008`, `PricingSnapshot` pinned at admission on `wallet_holds`, explicit `intended_charge_nano_usd` & `undercollected_nano_usd` across `wallet_holds`/`ledger_entries`/`request_logs`, fixed cache & integer rounding examples, concurrent duplicate task settlement, and restart recovery).
 - **GW-01 (`GW-01a..e`)** — Verified against local PostgreSQL `soloapi_test` (`migrations/0009`, `/v1/messages/count_tokens`, `/v1/images/{generations,edits}`, `/v1/audio/{speech,transcriptions}`, durable `/v1/videos` lifecycle + restart reconciliation, multipart 413 limits, and independent Tool/MCP/Agent contracts).
 - **GW-02 (`GW-02a..e`)** — Verified against local PostgreSQL `soloapi_test` (`internal/gateway/{compaction,affinity,selector,gateway,routing_safety_test}.go`, `internal/analytics/analytics.go`: configurable <=272k input token limit, optional context compaction preserving tool-call/tool-result pairs with fallback, anomalous usage capping & `usage_anomaly` audit trace, named `solo-auto-<slug>` routing profiles, seeded session/cache affinity, stuck-loop escalation, simulator/live parity, and no retry after stream headers).
+- **OPS-01 (`OPS-01a..d`)** — Verified against local PostgreSQL `soloapi_test` (`migrations/0010_api_key_lifecycle_and_pricing.sql`, `internal/capability/`, `internal/auth/`, `internal/gateway/`, `web/app/pages/{admin/providers.vue,portal/keys.vue}`: manual provider cooldown reset + probe recovery + secret masking, immediate capability pricing edits + per-app `price_override` & allow/deny bindings, API key patch/rotate/`expires_at`/`allowed_models` enforcement, and multi-instance immediate revocation/disablement).
 
 ### Matrix Counts
-- **Verified**: 33 (`PAY-01a..f`, `PAY-02a..f`, `TEN-01a..d`, `DEP-01a..c`, `LED-01a..d`, `GW-01a..e`, `GW-02a..e`)
+- **Verified**: 37 (`PAY-01a..f`, `PAY-02a..f`, `TEN-01a..d`, `DEP-01a..c`, `LED-01a..d`, `GW-01a..e`, `GW-02a..e`, `OPS-01a..d`)
 - **Implemented, verification pending**: 1 (`TEN-01e` — pending Playwright two-tab check in `UI-01b`)
-- **Open**: 25
+- **Open**: 21
 - **Blocked**: 0
 - **Excluded with reason**: 8
 
 ## Verification Log
+### Phase 3B — OPS-01
+- `go vet ./...`: passed (exit 0)
+- `TEST_DATABASE_URL="postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_test?sslmode=disable" go test -race -p 1 -count=1 ./...`:
+  - `cmd/cli`: pass (`1.023s`)
+  - `cmd/server`: pass (`2.236s`)
+  - `internal/account`: pass (`9.762s`)
+  - `internal/billing`: pass (`2.505s`)
+  - `internal/capability`: pass (`3.989s`)
+  - `internal/deploy`: pass (`6.488s`)
+  - `internal/gateway`: pass (`27.674s`)
+  - `internal/gateway/protocol`: pass (`1.021s`)
+  - `internal/payment`: pass (`10.900s`)
+- `cd web && npm run typecheck && npm run generate`: passed (`8.29s` typecheck, `7.77s` generate, 22 routes)
+
 ### Phase 3A — GW-02
 - `go vet ./...`: passed (exit 0)
 - `TEST_DATABASE_URL="postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_test?sslmode=disable" go test -race -p 1 -count=1 ./...`:
@@ -114,11 +129,12 @@
 - `343bab8`: Phase 2 (`DEP-01`) versioned Cloudflare Worker deployments and verified remote rollback.
 - `b147864`: Phase 2 (`LED-01`) admission pricing pinning, explicit undercollection accounting, and ledger integrity.
 - `3bcc77c`: Phase 3A (`GW-01`) `/v1/messages/count_tokens`, images, audio, durable videos, and multipart limits.
-- Pending GW-02 commit (`internal/gateway/{compaction,affinity,selector,gateway,routing_safety_test}.go`, `internal/analytics/analytics.go`).
+- `ed2b2d0`: Phase 3A (`GW-02`) input token ceiling, context compaction, usage anomaly capping, affinity, and routing profiles.
+- Pending OPS-01 commit (`migrations/0010_api_key_lifecycle_and_pricing.sql`, `internal/{auth,capability,gateway}/`, `web/app/pages/{admin/providers.vue,portal/keys.vue}`).
 
 ## Unresolved Issues & Sandbox Notes
 - Disposable local PostgreSQL `soloapi_test` is PostgreSQL 18.7; CI runs PostgreSQL 17.
 - Live Stripe / WeChat Pay / Cloudflare sandbox credentials are not configured in this local environment; Phase 1/2 provider flows were verified using local HTTP/crypto fixtures, with live external sandbox confirmation remaining in the manual sandbox checklist.
 
 ## Next ID
-- **OPS-01** (`OPS-01a..d`), **OPS-02**, **OPS-03**
+- **OPS-02** (`OPS-02a..e`), **OPS-03**

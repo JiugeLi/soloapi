@@ -61,8 +61,33 @@ type Principal struct {
 	SessionID         uuid.UUID `json:"session_id,omitempty"`
 	APIKeyID          uuid.UUID `json:"api_key_id,omitempty"`
 	Scopes            []string  `json:"scopes,omitempty"`
+	AllowedModels     []string  `json:"allowed_models,omitempty"`
 	DailyLimitNanoUSD *int64    `json:"daily_limit_nano_usd,omitempty"`
 	RPMLimit          *int      `json:"rpm_limit,omitempty"`
+}
+
+// AllowsModel reports whether the API key permits invoking slug (empty allowed_models means unrestricted).
+func (p Principal) AllowsModel(slug string) bool {
+	if len(p.AllowedModels) == 0 {
+		return true
+	}
+	target := strings.ToLower(strings.TrimSpace(slug))
+	if target == "" {
+		return false
+	}
+	for _, pat := range p.AllowedModels {
+		pat = strings.ToLower(strings.TrimSpace(pat))
+		if pat == "" {
+			continue
+		}
+		if pat == "*" || pat == target {
+			return true
+		}
+		if strings.HasSuffix(pat, "*") && strings.HasPrefix(target, strings.TrimSuffix(pat, "*")) {
+			return true
+		}
+	}
+	return false
 }
 
 // HasSystemPermission returns true if the principal is owner or holds perm as admin.
@@ -413,7 +438,7 @@ func (s *Service) AuthenticateSession(ctx context.Context, rawToken string) (Pri
 	return p, nil
 }
 
-// AuthenticateAPIKey validates a gateway API key and checks active user/app state.
+// AuthenticateAPIKey validates a gateway API key and checks active user/app state and expiration.
 func (s *Service) AuthenticateAPIKey(ctx context.Context, rawKey string) (Principal, error) {
 	var (
 		p          Principal
@@ -423,17 +448,18 @@ func (s *Service) AuthenticateAPIKey(ctx context.Context, rawKey string) (Princi
 	err := s.pool.QueryRow(ctx, `
 		SELECT u.id, k.workspace_id, k.app_id, u.email, u.display_name,
 			u.system_role, u.system_permissions, u.status, a.status,
-			k.id, k.scopes, k.daily_limit_nano_usd, k.rpm_limit
+			k.id, k.scopes, k.allowed_models, k.daily_limit_nano_usd, k.rpm_limit
 		FROM api_keys k
 		JOIN users u ON u.id = k.user_id
 		JOIN apps a ON a.id = k.app_id
 		WHERE k.key_hash = $1
 		  AND k.is_active = true
 		  AND k.revoked_at IS NULL
+		  AND (k.expires_at IS NULL OR k.expires_at > NOW())
 	`, crypto.HashToken(rawKey)).Scan(
 		&p.UserID, &p.WorkspaceID, &p.AppID, &p.Email, &p.DisplayName,
 		&p.SystemRole, &p.SystemPermissions, &userStatus, &appStatus,
-		&p.APIKeyID, &p.Scopes, &p.DailyLimitNanoUSD, &p.RPMLimit,
+		&p.APIKeyID, &p.Scopes, &p.AllowedModels, &p.DailyLimitNanoUSD, &p.RPMLimit,
 	)
 	if err != nil {
 		return Principal{}, err
