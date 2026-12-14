@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { Principal, PortalContext } from '~/composables/useSoloApi'
 
-const { api, hasPermission, canAccessAdmin, refreshAuth, workspaceSlug, setWorkspaceSlug, memberships, activeWorkspaceRole, logout } = useSoloApi()
+const { api, hasPermission, canAccessAdmin, refreshAuth, workspaceSlug, setWorkspaceSlug, memberships, activeWorkspaceRole, logout, token } = useSoloApi()
 const { t, isZh, toggleLocale } = useI18nText()
 const route = useRoute()
 const router = useRouter()
@@ -103,7 +103,20 @@ async function handleSwitchWorkspace(newSlug: string) {
   await router.replace(route.fullPath)
 }
 
+async function handleWorkspacesChanged() {
+  if (user.value) await loadShellWorkspaces(user.value)
+}
+
+onBeforeUnmount(() => {
+  if (import.meta.client) window.removeEventListener('soloapi:workspaces-changed', handleWorkspacesChanged)
+})
+
 onMounted(async () => {
+  if (import.meta.client) window.addEventListener('soloapi:workspaces-changed', handleWorkspacesChanged)
+  if (!token.value) {
+    await router.replace('/login')
+    return
+  }
   try {
     const me = await refreshAuth()
     user.value = me.user
@@ -192,14 +205,14 @@ async function handleLogout() {
 
     <!-- Main Workspace -->
     <div class="lg:pl-[224px] flex flex-col min-h-screen">
-      <header class="sticky top-0 z-10 h-14 bg-white/90 backdrop-blur border-b border-slate-200/80 px-4 sm:px-6 flex items-center justify-between">
-        <div class="flex items-center gap-3">
-          <UButton class="lg:hidden" data-testid="mobile-menu-btn" icon="i-lucide-menu" variant="ghost" color="neutral" size="sm" @click="sidebarOpen = true" />
-          <div class="flex items-center gap-2">
+      <header class="sticky top-0 z-10 h-14 bg-white/90 backdrop-blur border-b border-slate-200/80 px-3 sm:px-6 flex items-center justify-between gap-2">
+        <div class="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
+          <UButton class="lg:hidden shrink-0" data-testid="mobile-menu-btn" icon="i-lucide-menu" variant="ghost" color="neutral" size="sm" @click="sidebarOpen = true" />
+          <div class="flex items-center gap-1.5 sm:gap-2 min-w-0">
             <select
               v-if="accessibleWorkspaces.length > 1"
               :value="workspace?.slug || workspaceSlug"
-              class="console-select text-xs py-1 px-2"
+              class="console-select text-xs py-1 px-2 w-[104px] sm:w-auto sm:max-w-[200px]"
               data-testid="workspace-switcher"
               @change="handleSwitchWorkspace(($event.target as HTMLSelectElement).value)"
             >
@@ -207,32 +220,32 @@ async function handleLogout() {
                 {{ ws.name }} ({{ ws.slug }})
               </option>
             </select>
-            <UBadge color="primary" variant="subtle" size="sm">
+            <UBadge class="hidden sm:inline-flex shrink-0" color="primary" variant="subtle" size="sm">
               {{ workspace?.is_default ? (isZh ? '主域名默认空间' : 'Default Workspace') : workspace?.slug }}
             </UBadge>
-            <span class="hidden sm:inline text-xs text-slate-400">One Core · PostgreSQL · solo-auto</span>
+            <span class="hidden xl:inline text-xs text-slate-400 truncate">One Core · PostgreSQL · solo-auto</span>
           </div>
         </div>
 
-        <div class="flex items-center gap-2.5">
+        <div class="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
           <UButton size="xs" variant="outline" color="neutral" icon="i-lucide-languages" data-testid="locale-toggle" @click="toggleLocale">
             {{ t('language') }}
           </UButton>
-          <div class="flex items-center gap-2 pl-2 border-l border-slate-200">
+          <div class="flex items-center gap-2 pl-1 sm:pl-2 border-l border-slate-200">
             <div class="w-7 h-7 rounded-full bg-blue-600 text-white text-xs font-semibold flex items-center justify-center">
               {{ avatarChar }}
             </div>
-            <div class="hidden sm:block text-left leading-tight">
+            <div class="hidden md:block text-left leading-tight">
               <div class="text-xs font-medium text-slate-800">{{ user?.display_name || user?.email }}</div>
               <div class="text-[10px] text-slate-400 uppercase">{{ activeWorkspaceRole || user?.system_role }}</div>
             </div>
-            <UButton size="xs" variant="ghost" color="error" icon="i-lucide-log-out" @click="handleLogout" />
+            <UButton size="xs" variant="ghost" color="error" icon="i-lucide-log-out" :aria-label="isZh ? '退出登录' : 'Sign Out'" @click="handleLogout" />
           </div>
         </div>
       </header>
 
       <main class="console-content flex-1 p-4 sm:p-6 max-w-7xl w-full mx-auto">
-        <div :key="workspace?.workspace_id || workspaceSlug">
+        <div v-if="user" :key="workspace?.workspace_id || workspaceSlug">
           <slot />
         </div>
       </main>

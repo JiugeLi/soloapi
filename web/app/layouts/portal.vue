@@ -1,13 +1,12 @@
 <script setup lang="ts">
-import type { PortalContext, Principal } from '~/composables/useSoloApi'
+import type { Principal } from '~/composables/useSoloApi'
 
-const { api, logout } = useSoloApi()
+const { api, refreshAuth, canAccessAdmin, logout, token, currentWorkspace: workspace } = useSoloApi()
 const { t, isZh, toggleLocale } = useI18nText()
 const route = useRoute()
 const router = useRouter()
 
 const user = ref<Principal | null>(null)
-const workspace = ref<PortalContext | null>(null)
 const sidebarOpen = ref(false)
 
 const navGroups = computed(() => [
@@ -40,6 +39,7 @@ const navGroups = computed(() => [
     label: t('portalGroupAccount'),
     items: [
       { label: t('portalAccount'), to: '/portal/account', icon: 'i-lucide-user' },
+      { label: t('portalJoin'), to: '/portal/invitations', icon: 'i-lucide-user-plus' },
     ],
   },
 ])
@@ -56,9 +56,12 @@ onMounted(async () => {
       await router.replace('/setup')
       return
     }
-    const me = await api<{ user: Principal; workspace: PortalContext }>('/api/v1/auth/me')
+    if (!token.value) {
+      await router.replace('/login')
+      return
+    }
+    const me = await refreshAuth()
     user.value = me.user
-    workspace.value = me.workspace
   } catch {
     await router.replace('/login')
   }
@@ -104,7 +107,7 @@ async function handleLogout() {
         </div>
       </nav>
 
-      <div v-if="user && (user.system_role === 'owner' || user.system_role === 'admin')" class="p-3 border-t border-slate-100">
+      <div v-if="user && canAccessAdmin(user)" class="p-3 border-t border-slate-100">
         <UButton to="/admin/providers" variant="soft" color="primary" block size="sm" icon="i-lucide-shield-check">
           {{ t('adminConsole') }}
         </UButton>
@@ -155,7 +158,7 @@ async function handleLogout() {
       </header>
 
       <main class="console-content flex-1 p-4 sm:p-6 max-w-6xl w-full mx-auto">
-        <slot />
+        <slot v-if="user" />
       </main>
     </div>
   </div>

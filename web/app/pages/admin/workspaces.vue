@@ -63,6 +63,8 @@ async function createWorkspace() {
     wsForm.custom_domain = ''
     await refreshAuth()
     await load()
+    if (import.meta.client) window.dispatchEvent(new Event('soloapi:workspaces-changed'))
+    noticeMsg.value = isZh.value ? 'Workspace 已创建' : 'Workspace created'
   } catch (e: any) {
     errorMsg.value = e.message
   }
@@ -160,6 +162,7 @@ async function acceptInvitation() {
     await refreshAuth()
     noticeMsg.value = isZh.value ? '已接受空间邀请' : 'Workspace invitation accepted'
     await load()
+    if (import.meta.client) window.dispatchEvent(new Event('soloapi:workspaces-changed'))
   } catch (e: any) {
     errorMsg.value = e.message
   }
