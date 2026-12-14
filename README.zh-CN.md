@@ -1,0 +1,223 @@
+# SoloAPI
+
+[English](README.md) · **简体中文**
+
+**把你的 Agent 做成可以收费的 SaaS 产品。下一个产品，复用同一套基础设施。**
+
+SoloAPI 是面向 AI 应用与 Agent Harness 的开源 SaaS 底座，支持自托管。开发者可以保留已有的 Agent、工作流和产品界面，通过 SoloAPI 统一管理模型网关、智能路由、能力调用、订单、计费与运营分析。推出新产品时，团队可以直接复用这些能力。
+
+无论是用 LangGraph 编排工作流，还是围绕 Pi、DeepSeek、OpenCode 或 Claude Code 构建 Agent，都可以在应用侧通过网关 API 或外部 Agent 接口对接 SoloAPI。具体运行时的适配由应用负责，开发者可以独立调整业务逻辑，保留已有的用户与计费体系。
+
+借助 **SoloAPI CLI**，你可以在终端检查服务、试用模型、管理应用和查看用量。核心服务可通过 Go 与 PostgreSQL 或 Docker Compose 部署到自己的服务器。工作区支持绑定自定义域名，应用也可选择发布到 Cloudflare Workers。
+
+[本地开发](#本地开发) · [Docker Compose 部署](#docker-compose-部署) · [完整验证](#完整验证) · [贡献者与编程智能体指南](AGENTS.md)
+
+> **使用 AI 编程工具开发本项目时**，请先阅读 [AGENTS.md](AGENTS.md)，了解架构约束、开发优先级、验收标准与交接要求。如果工具不会自动加载项目规则，请将这两份文件一起提供给它。
+
+## 系统架构
+
+应用决定如何完成任务。SoloAPI 负责接入、路由和记账，多个应用可以共享同一套服务。
+
+```mermaid
+flowchart TD
+    A["PPT 生成应用"] --> G["SoloAPI 网关 · 鉴权与智能路由"]
+    B["文本应用"] --> G
+    G --> U["模型、工具、MCP 与外部 Agent"]
+    G --> L["任务预算与结算"]
+    C["控制台与 CLI"] --> M["应用、订单与运营管理"]
+    L --> P[("PostgreSQL · 业务数据与账本")]
+    M --> P
+```
+
+## 一份 PPT 如何交付与对账
+
+以一次成功任务为例。应用验证文件质量，SoloAPI 将多次模型调用归入同一笔任务结算。
+
+```mermaid
+sequenceDiagram
+    participant U as 用户
+    participant A as PPT 应用
+    participant S as SoloAPI
+    participant M as 模型服务
+    U->>A: 提交主题
+    A->>S: 创建任务并预留预算
+    S-->>A: 返回任务 ID
+    loop 先生成大纲，再生成各页内容
+        A->>S: 携带同一任务 ID 调用
+        S->>M: 路由请求
+        M-->>S: 返回内容与用量
+        S-->>A: 返回内容
+    end
+    A->>A: 生成并校验 PPT 文件
+    A->>S: 完成任务
+    S->>S: 结算任务并释放剩余预留
+    A-->>U: 提供下载
+```
+
+对账时，用任务 ID 核对各次调用的用量和最终扣款，另行确认用户能够下载有效文件。
+
+## 应用与底座如何分工
+
+| 应用负责 | SoloAPI 提供 |
+| --- | --- |
+| 品牌、界面和用户体验 | 工作区、应用、SoloMux 门户、用户和 API 密钥 |
+| Agent 框架、提示词、工具选择和工作流编排 | 模型、工具、MCP 和外部 Agent 的统一网关 |
+| 判断结果是否合格、何时交付 | 按请求结算、任务预算预留、通过 `X-SoloAPI-Task-Id` 归集用量 |
+| 产品定价与客户服务 | 订单、余额、账本与运营日志 |
+
+例如，PPT 应用先生成大纲，再生成幻灯片。应用负责验证文件能否打开，并交付给正确的用户。SoloAPI 将两次调用归入同一个任务预算。同一套系统还可以运行按请求计费的文本应用，两个应用都能复用钱包功能。
+
+## 产品目标与验收
+
+以下是开发验收目标。完成快速开始只能确认服务连通，付费交付还需单独验证。
+
+1. **30 分钟内完成首次测试交付。** 准备好可运行的 Agent 和沙箱凭据，从安装前开始计时，记录新开发者完成初始化、获取测试权益、提交任务、取回有效结果和对账的全过程。记录失败和人工干预，区分开发者实测与脚本测试。
+2. **每一笔扣费都能解释。** 从测试订单或权益追溯到任务、各次调用、用量和最终账目。重放失败场景，验证重试不会重复扣费。缺失的上游成本标为未知。
+3. **第二个产品无需修改核心代码。** 通过公开接口配置独立应用，验证不同应用中使用同一邮箱的用户无法越权访问其他客户的结果或消费额度。接入过程无需直接修改数据库或依赖私有示例代码。
+
+自主迭代时，首先保护用户数据与资金，再解决首次交付中最早出现且有证据的障碍。随后验证跨产品复用、改善运营体验，最后扩展发布和搜索发现能力。详见[验收场景](AGENTS.md#reference-journeys-and-acceptance)。
+
+## 核心架构
+
+1. **一个核心服务**。Go 模块化单体，入口为 `cmd/server`。
+2. **一个权威数据库**。PostgreSQL 保存业务与账本数据。
+3. **一个网关**。`/v1/*` 统一接入模型、工具、MCP 和外部 Agent，通过 `solo-auto` 实现智能路由。
+4. **一套账本**。以整数纳美元记账，1 美元等于 1,000,000,000 纳美元。通过数据库事务保障请求级和任务级结算的一致性。
+5. **自主部署**。核心服务可用 Docker Compose 或独立二进制配合 PostgreSQL 运行。`internal/deploy` 可将应用发布到 Cloudflare Workers，核心服务运行无需依赖 Cloudflare。
+6. **统一用户与门户**。每个工作区内置 SoloMux 门户应用，提供用量、订单、余额和 API 密钥管理，也支持自定义应用。默认工作区使用主域名，其他工作区通过 `custom_domain` 关联域名。门户和应用用户共用 `users` 表，通过 `owner` 和 `admin` 等角色管理权限。
+
+## 本地开发
+
+准备 Go 1.24 或更高版本、运行中的 PostgreSQL、Node.js 22、npm 和 OpenSSL。以下命令在仓库根目录的 POSIX Shell 中执行。默认开发连接使用本地数据库 `soloapi`，用户名与密码均为 `soloapi`。请先创建对应数据库和角色，或改用自己的开发库。服务启动时自动执行迁移。
+
+### 1. 启动 Go 核心服务
+
+首次初始化时生成并妥善保存开发密钥。已有实例须沿用原密钥。加载前检查环境文件，含特殊字符的值须按 Shell 规则加引号。
+
+```bash
+if [ ! -e .env ]; then
+  (umask 077 && key=$(openssl rand -hex 32) &&
+    sed "s/^MASTER_ENCRYPTION_KEY=.*/MASTER_ENCRYPTION_KEY=$key/" .env.example > .env)
+fi
+# 按需修改 .env 中的 DATABASE_URL，再导出环境变量。
+set -a
+. ./.env
+set +a
+go run ./cmd/server
+```
+
+### 2. 启动 Nuxt UI 控制台与 SoloMux 门户
+
+在仓库根目录打开第二个终端。
+
+```bash
+cd web
+npm ci
+npm run dev
+```
+
+访问 [初始化页面](http://127.0.0.1:3000/setup)，创建所有者账号和默认工作区。
+
+### 3. 用 CLI 验证连通性
+
+保持前两个服务运行，在仓库根目录打开第三个终端。CLI 默认连接 `http://127.0.0.1:8080`。先检查服务健康状态和初始化状态。
+
+```bash
+go build -o soloapi ./cmd/cli
+./soloapi doctor
+```
+
+调用受保护的接口前，请配置供应商和模型路由，授予应用相应权限，按需准备测试额度，并在终端中安全设置 `SOLOAPI_API_KEY`。建议使用测试供应商，真实调用可能产生费用。多媒体示例需要上游支持相应能力。
+
+```bash
+./soloapi models
+./soloapi chat --model solo-auto --stream "Hello SoloAPI"
+./soloapi image generate --prompt "Isometric server rack"
+./soloapi audio speech --model tts-1 --input "Hello" --output out.mp3
+./soloapi video create --model sora-2 --prompt "Dawn skyline"
+```
+
+CLI 还提供以下命令组。
+
+- 账号与密钥管理 `auth {login,me,keys}`
+- 产品与应用管理 `product|app {list,create,rotate-token,runtime-config}`
+- 运营查询 `ops {overview,wallet,logs,providers,capabilities,workspaces,users,orders,packages,plans,subscriptions}`
+
+## Docker Compose 部署
+
+```bash
+# 从密钥管理工具导出持久保存的 64 位十六进制密钥。
+# 新实例可用 openssl rand -hex 32 生成一次。
+: "${MASTER_ENCRYPTION_KEY:?Export the original or newly generated key first}"
+docker compose -f deploy/docker-compose.yml up -d --build
+```
+
+默认访问 [初始化页面](http://localhost/setup)。使用 CLI 时，在对应终端执行 `export SOLOAPI_URL=http://localhost`。Compose 默认通过 80 端口提供 Web 代理。请在受控环境中完成初始化，替换开发凭据后再对外开放。
+
+如需启用 Redis 加速，执行以下命令。
+
+```bash
+REDIS_URL=redis://redis:6379/0 docker compose -f deploy/docker-compose.yml --profile redis up -d --build
+```
+
+## Redis 可选加速与故障处理
+
+单实例可以不设置 `REDIS_URL`。配置后，Redis 为多实例提供协调，相关操作的超时上限为 500 毫秒。认证与资金数据仍以 PostgreSQL 为准。
+
+| 子系统 | 启用 Redis 后 | Redis 不可用或超时 |
+| --- | --- | --- |
+| 网关每分钟请求限制（`internal/gateway/ratelimit.go`） | 通过 Lua 原子执行 `INCR` 与 `EXPIRE`，在实例间共享 `soloapi:rl:v1:*` 计数 | 退回各实例本地固定窗口，数据库仍执行每日金额限制 |
+| 路由与定价缓存（`internal/capability`） | 通过 `soloapi:cap:v1:epoch` 同步缓存失效 | 使用有效期 10 秒的本地缓存并查询 PostgreSQL |
+| 供应商冷却（`internal/capability`） | 通过 `soloapi:cap:v1:cooldown:<id>` 同步冷却与手动重置 | 结合本地记录和 `providers.cooldown_until` |
+| API 密钥、会话与撤销（`internal/auth`） | 直接查询 PostgreSQL，不缓存到 Redis | 不受影响，撤销或禁用的密钥立即失效 |
+| 钱包、预留与每日限额（`internal/billing`） | 在 PostgreSQL 事务中操作 `wallets`、`wallet_holds` 与 `ledger_entries` | 仍执行 `daily_limit_nano_usd` 和可用余额限制 |
+
+## 请求结算
+
+按 Token 计价的请求根据上游返回的用量结算。实际费用超过预留金额时，可使用钱包中未预留的余额补足。请求日志会记录实扣金额及限额情况。任务预算是硬上限，成功的子调用累计计入任务，完成任务时从钱包扣款。
+
+流式响应中断时，按中断前收到的 Token 用量结算。若缺少用量，系统报错并释放预留，不扣 Token 费用。按次定价的模型流未完整结束时也会释放预留。若已发送响应头，结算错误会记录在请求日志和 HTTP 尾字段 `X-SoloAPI-Stream-Error` 中。
+
+## 为一个模型供应商配置多把密钥
+
+进入 **Admin → Providers**，编辑供应商，添加带名称的上游密钥并保存。更换时可在同一次编辑中添加新密钥，并为旧密钥选择 **Remove on save**。模型和路由继续使用原供应商配置。
+
+SoloAPI 加密保存密钥，并在可用密钥间轮换。遇到凭据拒绝或上游限流时，先尝试同一供应商的其他密钥，再切换供应商路由。如果上游返回 `Retry-After`，受限密钥会按其指示冷却。切换发生在向客户端发送响应之前，成功请求只计费一次。
+
+供应商 API 创建时接受 `credentials`，更新时接受 `add_credentials` 和 `remove_credential_ids`。响应只返回有效凭据的名称与 ID。旧版单密钥配置仍可使用。
+
+## 多个供应商共用一个公开模型 ID
+
+在 **Admin → Providers** 中，将不同供应商的模型导入同一模型池。每条路由可以使用各自的上游模型 ID，客户端始终以模型池的公开 ID 作为 `model`。在 **Admin → Router** 中，可按供应商优先级、配置的最低采购成本、较低实测延迟或权重分配请求。
+
+系统跳过仍在冷却的密钥。若供应商明确拒绝某把密钥访问指定模型，网关会先尝试当前路由的其他可用密钥，再切换路由。该拒绝仅暂时影响对应密钥与路由组合。所有切换均发生在响应开始前。
+
+## 每日限额、升级与恢复
+
+API 密钥每日限额按预留发生时的 UTC 日期计算，包括进行中的预留和实际扣款。无法预留时返回 HTTP 402 和 `daily_limit_exceeded`。上报用量超出预留时，实扣金额受该密钥剩余额度约束，并保留其他预留。创建任务的密钥会预留完整任务预算。受限密钥只能使用由自己创建的任务。
+
+### 数据库升级
+
+从 `migrations/0001_init.sql` 到 `0014_request_log_indexes_and_captures.sql` 的迁移采用增量、幂等设计。`cmd/server` 启动时通过 `db.Migrate` 自动执行。升级生产环境前，先使用 `deploy/backup.sh` 备份 PostgreSQL。
+
+### 后台恢复与分析对账
+
+1. **过期预留**。`internal/billing` 在启动时及此后每分钟检查一次，结算已记录的请求或任务费用，或释放过期预留和额度。
+2. **异步视频与订单过期**。`internal/gateway` 和 `internal/payment` 在重启后核对未完成的 `/v1/videos` 任务，并自动关闭过期的 `pending` 结账订单。
+3. **请求日志与采集保留**。`internal/analytics` 在队列饱和时同步写入 `request_logs`，或回退到 `request_log_outbox`。后台每 2 秒及正常关闭时处理待写记录。脱敏会话采集默认关闭（`session_capture_enabled = false`），开启后记录到期会定期清理。
+4. **按小时重建汇总**。手动或定时调用 `POST /api/v1/analytics/rollups/rebuild`，可按 `workspace_id`、`from`、`to` 限定范围。系统从 `request_logs` 幂等重建 `usage_hourly_rollups`，并与 `ledger_entries` 核对总额。
+
+## 完整验证
+
+**仅使用可清空的独立测试数据库。** [浏览器测试](scripts/test-browser-e2e.mjs) 会级联清空数据表。请为以下示例单独创建空库 `soloapi_test`，安装 `psql` 和 Chrome 或 Chromium，必要时设置 `PLAYWRIGHT_CHROME_PATH`。确认集成测试实际执行并记录跳过项。浏览器测试覆盖初始化、导航和部分隔离场景，完整商业交付仍需另行对账。
+
+```bash
+go version
+go vet ./...
+TEST_DATABASE_URL="postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_test?sslmode=disable" go test -race -p 1 -count=1 ./...
+cd web
+npm ci
+npm run typecheck
+npm run generate
+TEST_DATABASE_URL="postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_test?sslmode=disable" npm run test:e2e
+```
