@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/JiugeLi/soloapi/internal/auth"
+	"github.com/JiugeLi/soloapi/internal/crypto"
 	"github.com/JiugeLi/soloapi/internal/db"
 	"github.com/JiugeLi/soloapi/internal/httpx"
 )
@@ -50,6 +51,8 @@ func (h *Handler) RegisterRoutes(r chi.Router, authSvc *auth.Service) {
 		// Apps inside a workspace (built-in SoloMux + custom Apps)
 		pr.Get("/api/v1/workspaces/{workspaceId}/apps", h.handleListApps(authSvc))
 		pr.Post("/api/v1/workspaces/{workspaceId}/apps", h.handleCreateApp(authSvc))
+		pr.Patch("/api/v1/workspaces/{workspaceId}/apps/{appId}", h.handleUpdateApp(authSvc))
+		pr.Post("/api/v1/workspaces/{workspaceId}/apps/{appId}/rotate-runtime-token", h.handleRotateAppRuntimeToken(authSvc))
 
 		// Unified Users & Granular RBAC
 		pr.Get("/api/v1/users", h.handleListUsers(authSvc))
@@ -352,22 +355,154 @@ func (h *Handler) handleCreateApp(authSvc *auth.Service) http.HandlerFunc {
 			settingsBytes, _ = json.Marshal(body.Settings)
 		}
 
+		rawSuffix, err := crypto.RandomHex(24)
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		rawToken := "rt-solo-" + rawSuffix
 		appID := uuid.New()
 		_, err = h.pool.Exec(r.Context(), `
-			INSERT INTO apps (id, workspace_id, slug, name, kind, is_default, settings, status)
-			VALUES ($1, $2, $3, $4, 'app', false, $5, 'active')
-		`, appID, wsID, slug, name, settingsBytes)
+			INSERT INTO apps (id, workspace_id, slug, name, kind, is_default, runtime_token_hash, settings, status)
+			VALUES ($1, $2, $3, $4, 'app', false, $5, $6, 'active')
+		`, appID, wsID, slug, name, crypto.HashToken(rawToken), settingsBytes)
 		if err != nil {
 			httpx.WriteError(w, http.StatusBadRequest, "create_app_failed", err.Error())
 			return
 		}
 		httpx.WriteJSON(w, http.StatusCreated, map[string]any{
-			"id":           appID,
-			"workspace_id": wsID,
-			"slug":         slug,
-			"name":         name,
-			"kind":         "app",
-			"is_default":   false,
+			"id":            appID,
+			"workspace_id":  wsID,
+			"slug":          slug,
+			"name":          name,
+			"kind":          "app",
+			"is_default":    false,
+			"status":        "active",
+			"runtime_token": rawToken,
+		})
+	}
+}
+
+func (h *Handler) handleUpdateApp(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		wsID, err := uuid.Parse(chi.URLParam(r, "workspaceId"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspaceId")
+			return
+		}
+		appID, err := uuid.Parse(chi.URLParam(r, "appId"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid appId")
+			return
+		}
+		if _, ok := h.requireWorkspaceAccess(w, r, authSvc, wsID, auth.WorkspaceActionManage); !ok {
+			return
+		}
+
+		var body struct {
+			Name     *string        `json:"name"`
+			Settings map[string]any `json:"settings"`
+			Status   *string        `json:"status"`
+		}
+		if err := httpx.DecodeJSON(w, r, &body); err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+
+		var isDefault bool
+		if err := h.pool.QueryRow(r.Context(), `SELECT is_default FROM apps WHERE id = $1 AND workspace_id = $2`, appID, wsID).Scan(&isDefault); err != nil {
+			if err == pgx.ErrNoRows {
+				httpx.WriteError(w, http.StatusNotFound, "not_found", "app not found")
+				return
+			}
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+
+		var statusArg *string
+		if body.Status != nil {
+			st := strings.ToLower(strings.TrimSpace(*body.Status))
+			if st != "active" && st != "disabled" {
+				httpx.WriteError(w, http.StatusBadRequest, "bad_request", "status must be active or disabled")
+				return
+			}
+			if isDefault && st == "disabled" {
+				httpx.WriteError(w, http.StatusBadRequest, "bad_request", "cannot disable default SoloMux app")
+				return
+			}
+			statusArg = &st
+		}
+
+		var settingsBytes []byte
+		if body.Settings != nil {
+			settingsBytes, err = json.Marshal(body.Settings)
+			if err != nil {
+				httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid settings")
+				return
+			}
+		}
+
+		var item appItem
+		err = h.pool.QueryRow(r.Context(), `
+			UPDATE apps
+			SET
+				name = COALESCE(NULLIF(TRIM($3), ''), name),
+				settings = CASE WHEN $4::jsonb IS NULL THEN settings ELSE COALESCE(settings, '{}'::jsonb) || $4::jsonb END,
+				status = COALESCE($5, status),
+				updated_at = NOW()
+			WHERE id = $1 AND workspace_id = $2
+			RETURNING id, workspace_id, slug, name, kind, is_default, settings, status, created_at
+		`, appID, wsID, body.Name, settingsBytes, statusArg).Scan(
+			&item.ID, &item.WorkspaceID, &item.Slug, &item.Name, &item.Kind,
+			&item.IsDefault, &item.Settings, &item.Status, &item.CreatedAt,
+		)
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "update_app_failed", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, item)
+	}
+}
+
+func (h *Handler) handleRotateAppRuntimeToken(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		wsID, err := uuid.Parse(chi.URLParam(r, "workspaceId"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspaceId")
+			return
+		}
+		appID, err := uuid.Parse(chi.URLParam(r, "appId"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid appId")
+			return
+		}
+		if _, ok := h.requireWorkspaceAccess(w, r, authSvc, wsID, auth.WorkspaceActionManage); !ok {
+			return
+		}
+
+		rawSuffix, err := crypto.RandomHex(24)
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		rawToken := "rt-solo-" + rawSuffix
+		tag, err := h.pool.Exec(r.Context(), `
+			UPDATE apps
+			SET runtime_token_hash = $3, updated_at = NOW()
+			WHERE id = $1 AND workspace_id = $2
+		`, appID, wsID, crypto.HashToken(rawToken))
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "rotate_runtime_token_failed", err.Error())
+			return
+		}
+		if tag.RowsAffected() == 0 {
+			httpx.WriteError(w, http.StatusNotFound, "not_found", "app not found")
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{
+			"app_id":        appID,
+			"workspace_id":  wsID,
+			"runtime_token": rawToken,
 		})
 	}
 }

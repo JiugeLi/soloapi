@@ -12,6 +12,7 @@ const wsForm = reactive({ slug: '', name: '', custom_domain: '', brand_name: 'So
 const appForm = reactive({ workspace_id: '', slug: '', name: '' })
 const inviteForm = reactive<Record<string, { email: string; role: string; expires_in_hours: number }>>({})
 const latestInviteToken = ref('')
+const latestRuntimeToken = ref('')
 const acceptToken = ref('')
 const errorMsg = ref('')
 const noticeMsg = ref('')
@@ -70,13 +71,46 @@ async function createWorkspace() {
 async function createApp() {
   errorMsg.value = ''
   noticeMsg.value = ''
+  latestRuntimeToken.value = ''
   try {
-    await api(`/api/v1/workspaces/${appForm.workspace_id}/apps`, {
+    const res = await api<{ runtime_token?: string; name: string }>(`/api/v1/workspaces/${appForm.workspace_id}/apps`, {
       method: 'POST',
       body: JSON.stringify({ slug: appForm.slug, name: appForm.name }),
     })
+    latestRuntimeToken.value = res.runtime_token || ''
+    noticeMsg.value = isZh.value ? `已创建 App「${res.name}」` : `App ${res.name} created`
     appForm.slug = ''
     appForm.name = ''
+    await load()
+  } catch (e: any) {
+    errorMsg.value = e.message
+  }
+}
+
+async function rotateRuntimeToken(wsID: string, appID: string) {
+  errorMsg.value = ''
+  noticeMsg.value = ''
+  latestRuntimeToken.value = ''
+  try {
+    const res = await api<{ runtime_token: string }>(`/api/v1/workspaces/${wsID}/apps/${appID}/rotate-runtime-token`, {
+      method: 'POST',
+    })
+    latestRuntimeToken.value = res.runtime_token
+    noticeMsg.value = isZh.value ? 'Runtime Token 已轮换' : 'Runtime token rotated'
+  } catch (e: any) {
+    errorMsg.value = e.message
+  }
+}
+
+async function toggleAppStatus(wsID: string, app: any) {
+  errorMsg.value = ''
+  noticeMsg.value = ''
+  const nextStatus = app.status === 'active' ? 'disabled' : 'active'
+  try {
+    await api(`/api/v1/workspaces/${wsID}/apps/${app.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status: nextStatus }),
+    })
     await load()
   } catch (e: any) {
     errorMsg.value = e.message
@@ -192,6 +226,7 @@ function canManageOwner(wsID: string): boolean {
     <UAlert v-if="errorMsg" color="error" :title="errorMsg" />
     <UAlert v-if="noticeMsg" color="success" :title="noticeMsg" />
     <UAlert v-if="latestInviteToken" color="info" :title="(isZh ? '一次性邀请令牌（请复制给受邀用户）：' : 'One-time invite token: ') + latestInviteToken" />
+    <UAlert v-if="latestRuntimeToken" color="info" :title="(isZh ? '一次性 App Runtime Token（请妥善保存）：' : 'One-time App Runtime Token: ') + latestRuntimeToken" />
 
     <UCard>
       <template #header><h2 class="font-semibold text-slate-900">{{ isZh ? '接受空间邀请' : 'Accept Workspace Invitation' }}</h2></template>
@@ -241,12 +276,27 @@ function canManageOwner(wsID: string): boolean {
           </div>
         </template>
         <div class="divide-y divide-slate-100">
-          <div v-for="a in (appsByWs[ws.id] || [])" :key="a.id" class="flex items-center justify-between text-sm py-2">
-            <div>
+          <div v-for="a in (appsByWs[ws.id] || [])" :key="a.id" class="flex flex-wrap items-center justify-between gap-2 text-sm py-2">
+            <div class="space-x-2">
               <span class="font-medium text-slate-900">{{ a.name }}</span>
-              <span class="text-xs text-slate-400 ml-2 font-mono">{{ a.id }}</span>
+              <span class="text-xs text-slate-400 font-mono">{{ a.id }}</span>
+              <UBadge :color="a.kind === 'solomux' ? 'info' : 'neutral'" size="xs">{{ a.kind }}</UBadge>
+              <UBadge :color="a.status === 'active' ? 'success' : 'error'" size="xs" variant="subtle">{{ a.status }}</UBadge>
             </div>
-            <UBadge :color="a.kind === 'solomux' ? 'info' : 'neutral'" size="xs">{{ a.kind }}</UBadge>
+            <div class="flex items-center gap-1.5">
+              <UButton size="xs" variant="soft" icon="i-lucide-refresh-cw" @click="rotateRuntimeToken(ws.id, a.id)">
+                {{ isZh ? '轮换 Runtime Token' : 'Rotate Runtime Token' }}
+              </UButton>
+              <UButton
+                v-if="!a.is_default"
+                size="xs"
+                variant="ghost"
+                :color="a.status === 'active' ? 'warning' : 'success'"
+                @click="toggleAppStatus(ws.id, a)"
+              >
+                {{ a.status === 'active' ? (isZh ? '停用' : 'Disable') : (isZh ? '启用' : 'Enable') }}
+              </UButton>
+            </div>
           </div>
         </div>
 
