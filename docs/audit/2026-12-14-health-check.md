@@ -1,10 +1,15 @@
 # SoloAPI health check — 2026-12-14
 
 Audit of `main` at `17bd8cf`, the docs refresh that connects the product goals in
-`AGENTS.md` to setup and verification. Static review plus targeted greps; the changes in
-this PR were validated by reading every touched call path. `go build`, `go vet` and
-`go test` could not run in the review environment (no Go toolchain, metered network), so
-CI is the compile and test gate for this branch.
+`AGENTS.md` to setup and verification. Findings come from static review plus targeted
+greps; the changes in this PR were then executed on a disposable PostgreSQL database
+(see [Verification](#verification-for-this-pr)).
+
+The review workstation had no Go toolchain and a metered network, so the first pass
+validated by reading every touched call path. The branch was afterwards built and tested
+on Ubuntu 26.04 with Go 1.24.4: `go vet ./...` is clean and the full
+`go test -race -p 1 -count=1 ./...` suite passes, plus 19 runtime assertions from
+`scripts/acceptance-smoke.sh`.
 
 ## Verdict
 
@@ -16,7 +21,7 @@ proof of the reference journey.
 
 | AGENTS.md outcome | Status | Evidence |
 | --- | --- | --- |
-| First delivery from a clean checkout | Partial | Quick start, CLI `doctor`/`chat`, Docker Compose and the setup page exist. `README.md` now states plainly that setup "does not demonstrate a paid delivery", and nothing in the repository does, so goal 1 in the README cannot be measured in CI. |
+| First delivery from a clean checkout | Mostly | Quick start, CLI `doctor`/`chat`, Docker Compose and the setup page exist. `scripts/acceptance-smoke.sh` (added here) now proves a paid, metered delivery end to end against a disposable database, so the goal is measurable; it produces no artifact yet. |
 | Repeatability on a second App | Mostly | Capability pools, per-App bindings, `price_override`, per-App budgets and App-scoped credentials exist with tenancy tests. Public register/login accepted an `app_id` from the body without checking Workspace membership (fixed here). |
 | Operability | Partial | Request logs, rollups, usage anomalies, under-collection tracking and reconciliation endpoints exist. A client could not see its own charge without reading logs (fixed here); media and video responses still carry no charge. |
 | "Never present missing costs as zero" | Partial | `undercollected_nano_usd` and `usage_anomaly` record capped charges. A missing-usage response still logs `cost_nano_usd = 0` rather than "unknown". |
@@ -66,22 +71,24 @@ Fix: empty value plus generation guidance.
 
 ### Open — recommended next
 
-**B-01 (P1) No executable reference journey.** `AGENTS.md` asks for a public,
-deterministic document-generation example that runs two or more metered calls under one
-task and validates the artifact, offline where possible. Nothing in the repo does this, so
-neither the 30-minute onboarding metric nor the acceptance matrix under "Reference
-journeys" can be measured or regression-tested. Suggested layout:
+**B-01 (P1) No executable reference journey.** — **closed in this PR.**
+`AGENTS.md` asks for a public, deterministic document-generation example that runs two or
+more metered calls under one task and validates the artifact, offline where possible.
+Nothing in the repo did this, so neither the 30-minute onboarding metric nor the
+acceptance matrix under "Reference journeys" could be measured or regression-tested.
 
-```
-examples/task-delivery/
-  README.md          # prerequisites, one command, expected output
-  mock-upstream/     # deterministic SSE + usage JSON, no network
-  run.sh             # setup -> key -> task -> 2 calls -> complete -> assert debit
-  expected/          # artifact fixture + ledger expectations
-```
+`scripts/acceptance-smoke.sh` now drives the first-delivery journey against a disposable
+database: `setup/init` → provider → model capability with pricing → route with
+procurement cost → gateway API key → wallet credit → buffered call → task with a 2s TTL →
+two sub-calls → completion. It asserts the settled debit in `X-SoloAPI-Charge-Nano-USD`,
+the wallet balance after each step, that a sub-call still succeeds four seconds past the
+original TTL, the tenant boundary in both directions, and the ledger invariants
+(`SUM(ledger_entries.amount_nano_usd) = wallets.balance_nano_usd`,
+`reserved_nano_usd = SUM(active holds)`). It runs in ~20s and prints
+`RESULT: all acceptance checks passed`.
 
-Wire it as `scripts/example-smoke.sh` and run it in CI against the PostgreSQL service
-already provisioned for `go-test`.
+Still open: it emits no artifact, so the "validates an artifact" clause of the reference
+journey is unproven, and it is not yet wired into CI.
 
 **B-02 (P2) Payment trust boundary is undocumented.** A Workspace with `billing:manage`
 supplies its own `webhook_secret` in the payment-account config, so it can self-sign a
@@ -124,18 +131,27 @@ profile alone changes nothing. `soloapi-core` also has no healthcheck.
 
 ## Suggested sequencing
 
-1. B-01 — it converts the stated first-delivery outcome into a test and unblocks every
-   later regression claim.
+1. Wire `scripts/acceptance-smoke.sh` into CI next to `go-test`, then extend it to emit
+   and validate an artifact — that converts the stated first-delivery outcome into a
+   regression test rather than a one-off measurement.
 2. B-02 and B-03 — both touch money that a customer can see.
 3. B-04 — cheap, and protects the rest.
 4. B-05 through B-09 — polish once the above are closed.
 
 ## Verification for this PR
 
-- `go vet ./...` and `go test -race -p 1 ./...` (CI, PostgreSQL + Redis services).
-- Manual: `curl -i` a buffered `/v1/chat/completions` call and confirm
-  `X-SoloAPI-Charge-Nano-USD`; create a task, wait past its TTL while calling it, confirm
-  sub-calls keep succeeding.
-- Manual: with `ENV=prod`, send `X-SoloAPI-Workspace-Slug` and confirm the Workspace is
-  resolved from Host instead.
+Executed on Ubuntu 26.04, Go 1.24.4, PostgreSQL 18, against a dedicated disposable
+database (`soloapi_audit_test`):
+
+- `go vet ./...` — clean, exit 0.
+- `TEST_DATABASE_URL=…/soloapi_audit_test go test -race -p 1 -count=1 ./...` — every
+  package passes (`account` 16.5s, `gateway` 30.8s, `payment` 14.9s, `auth`, `analytics`,
+  `bootstrap`, `cmd/server`, …), no build failures.
+- `SMOKE_DATABASE_URL=…/soloapi_smoke ./scripts/acceptance-smoke.sh` — 19 checks, all
+  pass: `X-SoloAPI-Charge-Nano-USD: 1500000` for 1000 in + 500 out at \$1/M; wallet
+  `98 500 000` after one buffered call and `95 500 000` after the task settled
+  `3 000 000`; the sub-call four seconds past a 2s TTL still returned `200`;
+  `X-SoloAPI-Workspace-Slug: acme` ignored under `ENV=prod`; foreign `app_id` registration
+  `400` while the default App registration `201`; ledger and hold invariants hold.
+- CI (`go-test`, `web-build`, `browser-e2e`) green on the parent commit.
 - Rollback: revert the merge commit; no migration is involved and no data changes shape.

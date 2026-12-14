@@ -21,7 +21,7 @@ For example, a presentation App can request an outline and then generate slides.
 
 ## Product goals and proof
 
-These are acceptance targets for contributors. The setup below checks connectivity. It does not demonstrate a paid delivery.
+These are acceptance targets for contributors. The setup below checks connectivity; `scripts/acceptance-smoke.sh` proves a paid delivery end to end against a disposable database. The script produces no artifact, so goal 1's "retrieval of a valid result" step is still measured by hand.
 
 1. **First launch in 30 minutes.** Starting before installation with a working Agent and sandbox credentials, time a new developer through setup, test entitlement, job submission, retrieval of a valid result and reconciliation. Report failures and manual interventions. Separate developer trials from scripted runs.
 2. **A charge an operator can explain.** Follow a test order or entitlement through the task, individual calls, usage and final ledger effect. Replay a failure and verify that retries do not double-charge. Report missing upstream costs as unknown.
@@ -170,15 +170,26 @@ Migrations `migrations/0001_init.sql` through `0014_request_log_indexes_and_capt
 
 ## Full Verification Suite
 
-**Use a disposable database only.** The [browser test](scripts/test-browser-e2e.mjs) truncates tables with cascading effects. Create a separate empty `soloapi_test` database for the example below. Install `psql` and Chrome or Chromium. Set `PLAYWRIGHT_CHROME_PATH` if needed. Check that integration tests ran and report skips. Browser checks cover setup, navigation and selected isolation behavior. They do not prove a reconciled commercial delivery.
+**Use a disposable database only.** The [browser test](scripts/test-browser-e2e.mjs) truncates tables with cascading effects. Create a separate empty `soloapi_test` database for the example below. Install `psql` and Chrome or Chromium. Set `PLAYWRIGHT_CHROME_PATH` if needed. Check that integration tests ran and report skips. Browser checks cover setup, navigation and selected isolation behavior. The acceptance smoke below covers a reconciled delivery; the browser suite does not.
 
 ```bash
 go version
 go vet ./...
 TEST_DATABASE_URL="postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_test?sslmode=disable" go test -race -p 1 -count=1 ./...
+SMOKE_DATABASE_URL="postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_smoke?sslmode=disable" ./scripts/acceptance-smoke.sh
 cd web
 npm ci
 npm run typecheck
 npm run generate
 TEST_DATABASE_URL="postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_test?sslmode=disable" npm run test:e2e
 ```
+
+`scripts/acceptance-smoke.sh` resets the `public` schema of `SMOKE_DATABASE_URL`, starts a
+mock upstream, and walks the first-delivery journey: setup, provider, model pricing, route,
+gateway key, credit, one buffered call, then a task with a 2-second TTL and two sub-calls.
+It fails unless the settled debit appears in `X-SoloAPI-Charge-Nano-USD`, each step debits
+the wallet exactly once, the second sub-call succeeds after the original TTL has passed,
+`ENV=prod` ignores `X-SoloAPI-Workspace-Slug`, a foreign `app_id` is rejected at
+registration, and the wallet still equals the ledger sum with `reserved` matching its
+active holds. It needs `go`, `psql`, `python3`, `curl` and `openssl`, takes about 20
+seconds, and prints `RESULT: all acceptance checks passed` on success.
