@@ -36,10 +36,11 @@ type PaymentEvent struct {
 
 // WebhookResult summarizes the outcome of processing an inbound Stripe or WeChat notification.
 type WebhookResult struct {
-	Received bool           `json:"received"`
-	Ignored  bool           `json:"ignored,omitempty"`
-	Order    *RechargeOrder `json:"order,omitempty"`
-	Refund   *PaymentRefund `json:"refund,omitempty"`
+	Received     bool              `json:"received"`
+	Ignored      bool              `json:"ignored,omitempty"`
+	Order        *RechargeOrder    `json:"order,omitempty"`
+	Refund       *PaymentRefund    `json:"refund,omitempty"`
+	Subscription *UserSubscription `json:"subscription,omitempty"`
 }
 
 type accountCandidate struct {
@@ -166,6 +167,19 @@ func (s *Service) VerifyAndApplyStripeWebhook(ctx context.Context, accountOrWebh
 		var sess stripeCheckoutSession
 		if err := json.Unmarshal(event.Data.Object, &sess); err != nil {
 			return WebhookResult{}, fmt.Errorf("invalid checkout session object: %w", err)
+		}
+		if strings.EqualFold(sess.Mode, "subscription") {
+			subRef := sess.Metadata["subscription_id"]
+			if strings.TrimSpace(subRef) == "" {
+				subRef = sess.ClientReferenceID
+			}
+			sub, err := s.bindStripeCheckoutSubscription(ctx, acct.WorkspaceID, subRef, string(sess.Subscription), string(sess.Customer))
+			if err != nil {
+				s.recordWebhookOutcome(ctx, acct.ID, "stripe", event.ID, event.Type, "failed", err.Error(), nil, sess.ID, "", "", &sess.AmountTotal, strings.ToUpper(sess.Currency), rawBody)
+				return WebhookResult{}, err
+			}
+			s.recordWebhookOutcome(ctx, acct.ID, "stripe", event.ID, event.Type, "applied", "", nil, sess.ID, "", "", &sess.AmountTotal, strings.ToUpper(sess.Currency), rawBody)
+			return WebhookResult{Received: true, Subscription: sub}, nil
 		}
 		if !strings.EqualFold(sess.PaymentStatus, "paid") {
 			s.recordWebhookOutcome(ctx, acct.ID, "stripe", event.ID, event.Type, "ignored", "payment_status is not paid", nil, sess.ID, string(sess.PaymentIntent), "", &sess.AmountTotal, strings.ToUpper(sess.Currency), rawBody)
@@ -323,6 +337,148 @@ func (s *Service) VerifyAndApplyStripeWebhook(ctx context.Context, accountOrWebh
 		}
 		s.recordWebhookOutcome(ctx, acct.ID, "stripe", event.ID, event.Type, "applied", "", oid, "", string(rf.PaymentIntent), rf.ID, &rf.Amount, strings.ToUpper(rf.Currency), rawBody)
 		return WebhookResult{Received: true, Order: &order, Refund: ref}, nil
+
+	case "invoice.paid", "invoice.payment_succeeded":
+		var inv struct {
+			ID           string           `json:"id"`
+			Subscription stripeFlexibleID `json:"subscription"`
+			AmountPaid   int64            `json:"amount_paid"`
+			Currency     string           `json:"currency"`
+			PeriodStart  int64            `json:"period_start"`
+			PeriodEnd    int64            `json:"period_end"`
+			Parent       struct {
+				SubscriptionDetails struct {
+					Subscription stripeFlexibleID `json:"subscription"`
+					Metadata     map[string]string `json:"metadata"`
+				} `json:"subscription_details"`
+			} `json:"parent"`
+			Lines struct {
+				Data []struct {
+					Period struct {
+						Start int64 `json:"start"`
+						End   int64 `json:"end"`
+					} `json:"period"`
+					Metadata map[string]string `json:"metadata"`
+				} `json:"data"`
+			} `json:"lines"`
+			SubscriptionDetails struct {
+				Metadata map[string]string `json:"metadata"`
+			} `json:"subscription_details"`
+		}
+		if err := json.Unmarshal(event.Data.Object, &inv); err != nil {
+			return WebhookResult{}, fmt.Errorf("invalid stripe invoice object: %w", err)
+		}
+		provSubID := string(inv.Subscription)
+		if provSubID == "" {
+			provSubID = string(inv.Parent.SubscriptionDetails.Subscription)
+		}
+		fallbackSubID := inv.SubscriptionDetails.Metadata["subscription_id"]
+		if fallbackSubID == "" {
+			fallbackSubID = inv.Parent.SubscriptionDetails.Metadata["subscription_id"]
+		}
+		if fallbackSubID == "" && len(inv.Lines.Data) > 0 {
+			fallbackSubID = inv.Lines.Data[0].Metadata["subscription_id"]
+		}
+		var pStart, pEnd *time.Time
+		startUnix, endUnix := inv.PeriodStart, inv.PeriodEnd
+		if len(inv.Lines.Data) > 0 && inv.Lines.Data[0].Period.End > 0 {
+			startUnix = inv.Lines.Data[0].Period.Start
+			endUnix = inv.Lines.Data[0].Period.End
+		}
+		if startUnix > 0 {
+			t := time.Unix(startUnix, 0).UTC()
+			pStart = &t
+		}
+		if endUnix > 0 {
+			t := time.Unix(endUnix, 0).UTC()
+			pEnd = &t
+		}
+		sub, err := s.settleSubscriptionInvoicePaid(ctx, acct.WorkspaceID, "stripe", inv.ID, provSubID, fallbackSubID, inv.AmountPaid, strings.ToUpper(inv.Currency), pStart, pEnd)
+		if err != nil {
+			if errors.Is(err, ErrSubscriptionNotFound) {
+				s.recordWebhookOutcome(ctx, acct.ID, "stripe", event.ID, event.Type, "ignored", err.Error(), nil, "", "", "", &inv.AmountPaid, strings.ToUpper(inv.Currency), rawBody)
+				return WebhookResult{Received: true, Ignored: true}, nil
+			}
+			s.recordWebhookOutcome(ctx, acct.ID, "stripe", event.ID, event.Type, "failed", err.Error(), nil, "", "", "", &inv.AmountPaid, strings.ToUpper(inv.Currency), rawBody)
+			return WebhookResult{}, err
+		}
+		s.recordWebhookOutcome(ctx, acct.ID, "stripe", event.ID, event.Type, "applied", "", nil, "", "", "", &inv.AmountPaid, strings.ToUpper(inv.Currency), rawBody)
+		return WebhookResult{Received: true, Subscription: sub}, nil
+
+	case "invoice.payment_failed":
+		var inv struct {
+			ID           string           `json:"id"`
+			Subscription stripeFlexibleID `json:"subscription"`
+			AmountDue    int64            `json:"amount_due"`
+			Currency     string           `json:"currency"`
+			Parent       struct {
+				SubscriptionDetails struct {
+					Subscription stripeFlexibleID  `json:"subscription"`
+					Metadata     map[string]string `json:"metadata"`
+				} `json:"subscription_details"`
+			} `json:"parent"`
+			SubscriptionDetails struct {
+				Metadata map[string]string `json:"metadata"`
+			} `json:"subscription_details"`
+		}
+		if err := json.Unmarshal(event.Data.Object, &inv); err != nil {
+			return WebhookResult{}, fmt.Errorf("invalid stripe failed invoice object: %w", err)
+		}
+		provSubID := string(inv.Subscription)
+		if provSubID == "" {
+			provSubID = string(inv.Parent.SubscriptionDetails.Subscription)
+		}
+		fallbackSubID := inv.SubscriptionDetails.Metadata["subscription_id"]
+		if fallbackSubID == "" {
+			fallbackSubID = inv.Parent.SubscriptionDetails.Metadata["subscription_id"]
+		}
+		sub, err := s.reconcileStripeInvoiceFailed(ctx, acct.WorkspaceID, inv.ID, provSubID, fallbackSubID, inv.AmountDue, strings.ToUpper(inv.Currency))
+		if err != nil {
+			if errors.Is(err, ErrSubscriptionNotFound) {
+				s.recordWebhookOutcome(ctx, acct.ID, "stripe", event.ID, event.Type, "ignored", err.Error(), nil, "", "", "", &inv.AmountDue, strings.ToUpper(inv.Currency), rawBody)
+				return WebhookResult{Received: true, Ignored: true}, nil
+			}
+			s.recordWebhookOutcome(ctx, acct.ID, "stripe", event.ID, event.Type, "failed", err.Error(), nil, "", "", "", &inv.AmountDue, strings.ToUpper(inv.Currency), rawBody)
+			return WebhookResult{}, err
+		}
+		s.recordWebhookOutcome(ctx, acct.ID, "stripe", event.ID, event.Type, "applied", "", nil, "", "", "", &inv.AmountDue, strings.ToUpper(inv.Currency), rawBody)
+		return WebhookResult{Received: true, Subscription: sub}, nil
+
+	case "customer.subscription.updated", "customer.subscription.deleted":
+		var subObj struct {
+			ID                 string            `json:"id"`
+			Status             string            `json:"status"`
+			CancelAtPeriodEnd  bool              `json:"cancel_at_period_end"`
+			CurrentPeriodStart int64             `json:"current_period_start"`
+			CurrentPeriodEnd   int64             `json:"current_period_end"`
+			Metadata           map[string]string `json:"metadata"`
+		}
+		if err := json.Unmarshal(event.Data.Object, &subObj); err != nil {
+			return WebhookResult{}, fmt.Errorf("invalid stripe subscription object: %w", err)
+		}
+		var pStart, pEnd *time.Time
+		if subObj.CurrentPeriodStart > 0 {
+			t := time.Unix(subObj.CurrentPeriodStart, 0).UTC()
+			pStart = &t
+		}
+		if subObj.CurrentPeriodEnd > 0 {
+			t := time.Unix(subObj.CurrentPeriodEnd, 0).UTC()
+			pEnd = &t
+		}
+		sub, err := s.reconcileStripeSubscriptionSync(
+			ctx, acct.WorkspaceID, subObj.ID, subObj.Metadata["subscription_id"],
+			subObj.Status, subObj.CancelAtPeriodEnd, pStart, pEnd, event.Type == "customer.subscription.deleted",
+		)
+		if err != nil {
+			if errors.Is(err, ErrSubscriptionNotFound) {
+				s.recordWebhookOutcome(ctx, acct.ID, "stripe", event.ID, event.Type, "ignored", err.Error(), nil, "", "", "", nil, "", rawBody)
+				return WebhookResult{Received: true, Ignored: true}, nil
+			}
+			s.recordWebhookOutcome(ctx, acct.ID, "stripe", event.ID, event.Type, "failed", err.Error(), nil, "", "", "", nil, "", rawBody)
+			return WebhookResult{}, err
+		}
+		s.recordWebhookOutcome(ctx, acct.ID, "stripe", event.ID, event.Type, "applied", "", nil, "", "", "", nil, "", rawBody)
+		return WebhookResult{Received: true, Subscription: sub}, nil
 
 	default:
 		s.recordWebhookOutcome(ctx, acct.ID, "stripe", event.ID, event.Type, "ignored", "", nil, "", "", "", nil, "", rawBody)

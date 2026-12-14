@@ -656,32 +656,42 @@ func (h *Handler) dispatchModel(
 	hasTask := taskID != uuid.Nil
 
 	var hold billing.WalletHold
+	var quotaHold *billing.QuotaHold
 	effCap := target.Capability
 	if !hasTask {
-		reserveAmt := target.Capability.UnitPriceNanoUSD
-		if reserveAmt <= 0 {
-			reserveAmt = defaultModelReserveNanoUSD
-		}
-		pinned := snapshotForCapability(target.Capability)
-		hold, err = h.ledger.Reserve(r.Context(), billing.ReserveInput{
-			APIKeyID:       p.APIKeyID,
-			WorkspaceID:    p.WorkspaceID,
-			AppID:          p.AppID,
-			UserID:         p.UserID,
-			HoldType:       billing.HoldRequest,
-			AmountNanoUSD:  reserveAmt,
-			IdempotencyKey: requestReserveIdempotencyKey(r, p),
-			PinnedPricing:  &pinned,
-		})
-		if err != nil {
-			if !writeReserveBudgetError(w, err) {
-				httpx.WriteError(w, http.StatusInternalServerError, "reserve_failed", err.Error())
-			}
+		qHold, qErr := h.ledger.ReserveQuota(r.Context(), p.WorkspaceID, p.AppID, p.UserID, slug, "quota:"+requestReserveIdempotencyKey(r, p))
+		if qErr != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "reserve_failed", qErr.Error())
 			return
 		}
-		effCap = applyPinnedPricing(effCap, hold.PinnedPricing)
-		stopLease := h.ledger.KeepRequestHoldAlive(r.Context(), hold.ID)
-		defer stopLease()
+		if qHold != nil {
+			quotaHold = qHold
+		} else {
+			reserveAmt := target.Capability.UnitPriceNanoUSD
+			if reserveAmt <= 0 {
+				reserveAmt = defaultModelReserveNanoUSD
+			}
+			pinned := snapshotForCapability(target.Capability)
+			hold, err = h.ledger.Reserve(r.Context(), billing.ReserveInput{
+				APIKeyID:       p.APIKeyID,
+				WorkspaceID:    p.WorkspaceID,
+				AppID:          p.AppID,
+				UserID:         p.UserID,
+				HoldType:       billing.HoldRequest,
+				AmountNanoUSD:  reserveAmt,
+				IdempotencyKey: requestReserveIdempotencyKey(r, p),
+				PinnedPricing:  &pinned,
+			})
+			if err != nil {
+				if !writeReserveBudgetError(w, err) {
+					httpx.WriteError(w, http.StatusInternalServerError, "reserve_failed", err.Error())
+				}
+				return
+			}
+			effCap = applyPinnedPricing(effCap, hold.PinnedPricing)
+			stopLease := h.ledger.KeepRequestHoldAlive(r.Context(), hold.ID)
+			defer stopLease()
+		}
 	}
 
 	ordered := OrderCandidatesWithAffinity(target.Candidates, target.Capability.RoutingStrategy, clientProto, h.metrics, h.negCache, affinityID)
@@ -767,7 +777,9 @@ func (h *Handler) dispatchModel(
 	}
 
 	if resp == nil {
-		if !hasTask {
+		if quotaHold != nil {
+			_ = h.ledger.ReleaseQuota(context.Background(), quotaHold.ID)
+		} else if !hasTask {
 			h.releaseRequestHold(reqID, hold.ID)
 		}
 		msg := "all upstream providers failed"
@@ -788,6 +800,9 @@ func (h *Handler) dispatchModel(
 	w.Header().Set("X-SoloAPI-Resolved-Model", slug)
 	w.Header().Set("X-SoloAPI-Upstream-Protocol", string(usedProto))
 	w.Header().Set("X-SoloAPI-Routing-Strategy", target.Capability.RoutingStrategy)
+	if quotaHold != nil {
+		w.Header().Set("X-SoloAPI-Billing-Source", "quota")
+	}
 	if autoReason != "" {
 		w.Header().Set("X-SoloAPI-Route-Model", slug)
 		w.Header().Set("X-SoloAPI-Auto-Reason", autoReason)
@@ -804,7 +819,12 @@ func (h *Handler) dispatchModel(
 				anomalyRaw, _ = json.Marshal(anomaly)
 			}
 		}
-		billingErr := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, resp.StatusCode, start, ttfbMS, usage, true, streamErr, anomalyRaw)
+		var billingErr error
+		if quotaHold != nil {
+			billingErr = h.finalizeQuotaBillingAndLog(p, reqID, taskID, quotaHold.ID, effCap, usedCand, resp.StatusCode, start, ttfbMS, usage, streamErr, anomalyRaw)
+		} else {
+			billingErr = h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, resp.StatusCode, start, ttfbMS, usage, true, streamErr, anomalyRaw)
+		}
 		switch {
 		case billingErr != nil:
 			_, code := gatewayResultError(billingErr)
@@ -817,7 +837,9 @@ func (h *Handler) dispatchModel(
 
 	respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if readErr != nil {
-		if !hasTask {
+		if quotaHold != nil {
+			_ = h.ledger.ReleaseQuota(context.Background(), quotaHold.ID)
+		} else if !hasTask {
 			h.releaseRequestHold(reqID, hold.ID)
 		}
 		h.enqueueLog(p, reqID, taskID, effCap, usedCand.ProviderSlug, http.StatusBadGateway, start, ttfbMS, 0, 0, 0, 0, 0, readErr.Error())
@@ -845,7 +867,12 @@ func (h *Handler) dispatchModel(
 			anomalyRaw, _ = json.Marshal(anomaly)
 		}
 	}
-	if err := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, resp.StatusCode, start, ttfbMS, usage, true, nil, anomalyRaw); err != nil {
+	if quotaHold != nil {
+		if err := h.finalizeQuotaBillingAndLog(p, reqID, taskID, quotaHold.ID, effCap, usedCand, resp.StatusCode, start, ttfbMS, usage, nil, anomalyRaw); err != nil {
+			writeGatewayResultError(w, err)
+			return
+		}
+	} else if err := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, resp.StatusCode, start, ttfbMS, usage, true, nil, anomalyRaw); err != nil {
 		writeGatewayResultError(w, err)
 		return
 	}
@@ -1108,6 +1135,61 @@ var errMissingUsage = errors.New("upstream did not report token usage")
 func hasTokenPricing(capItem capability.Capability) bool {
 	return capItem.InputPriceNanoUSD > 0 || capItem.OutputPriceNanoUSD > 0 ||
 		capItem.CacheReadPriceNanoUSD > 0 || capItem.CacheWritePriceNanoUSD > 0
+}
+
+func calcProcurementCost(capItem capability.Capability, usedCand capability.RouteCandidate, usage protocol.Usage) int64 {
+	if capItem.Kind != "model" {
+		return capItem.ProcurementNanoUSD
+	}
+	if usedCand.ProcurementInputNanoUSD > 0 || usedCand.ProcurementOutputNanoUSD > 0 || usedCand.ProcurementCacheReadNanoUSD > 0 || usedCand.ProcurementCacheWriteNanoUSD > 0 {
+		return CalcTokenAmountNanoUSD(usage, usedCand.ProcurementInputNanoUSD, usedCand.ProcurementOutputNanoUSD, usedCand.ProcurementCacheReadNanoUSD, usedCand.ProcurementCacheWriteNanoUSD)
+	}
+	if capItem.ProcurementNanoUSD > 0 {
+		return (int64(usage.InputTokens+usage.OutputTokens) * capItem.ProcurementNanoUSD) / 1_000_000
+	}
+	return 0
+}
+
+func (h *Handler) finalizeQuotaBillingAndLog(
+	p auth.Principal,
+	reqID string,
+	taskID, quotaHoldID uuid.UUID,
+	capItem capability.Capability,
+	usedCand capability.RouteCandidate,
+	statusCode int,
+	start time.Time,
+	ttfbMS int,
+	usage protocol.Usage,
+	streamErr error,
+	anomalyRaw []byte,
+) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var (
+		cost       int64
+		logErr     error
+		quotaErr   error
+	)
+	if statusCode < 400 && streamErr == nil {
+		cost = calcProcurementCost(capItem, usedCand, usage)
+		quotaErr = h.ledger.SettleQuota(ctx, quotaHoldID)
+	} else {
+		quotaErr = h.ledger.ReleaseQuota(ctx, quotaHoldID)
+	}
+	if streamErr != nil {
+		logErr = fmt.Errorf("upstream stream incomplete: %w", streamErr)
+	}
+	if quotaErr != nil {
+		slog.Error("gateway quota settlement failed", "request_id", reqID, "quota_hold_id", quotaHoldID, "error", quotaErr)
+		logErr = errors.Join(logErr, fmt.Errorf("quota settlement: %w", quotaErr))
+	}
+	var msg string
+	if logErr != nil {
+		msg = logErr.Error()
+	}
+	h.enqueueLogWithAnomaly(p, reqID, taskID, capItem, usedCand.ProviderSlug, statusCode, start, ttfbMS, usage.InputTokens, usage.OutputTokens, 0, 0, cost, anomalyRaw, msg)
+	return quotaErr
 }
 
 func (h *Handler) finalizeBillingAndLog(

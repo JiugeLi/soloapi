@@ -138,7 +138,10 @@ func (l *Ledger) RunHoldRecovery(ctx context.Context) {
 	for ctx.Err() == nil {
 		sweepCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		recovered, err := l.RecoverStaleHolds(sweepCtx)
+		qRecovered, qErr := l.ReclaimExpiredQuotaHolds(sweepCtx)
 		cancel()
+		err = errors.Join(err, qErr)
+		recovered += qRecovered
 		if err != nil && ctx.Err() == nil {
 			slog.Error("wallet hold recovery failed", "error", err)
 		}

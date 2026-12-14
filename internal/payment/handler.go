@@ -38,6 +38,16 @@ func (s *Service) RegisterRoutes(r chi.Router, authSvc *auth.Service) {
 		pr.Post("/api/v1/payment/packages", s.handleCreatePackage(authSvc))
 		pr.Patch("/api/v1/payment/packages/{packageId}", s.handleUpdatePackage(authSvc))
 		pr.Delete("/api/v1/payment/packages/{packageId}", s.handleArchivePackage(authSvc))
+
+		pr.Get("/api/v1/payment/plans", s.handleListPlans(authSvc))
+		pr.Post("/api/v1/payment/plans", s.handleCreatePlan(authSvc))
+		pr.Patch("/api/v1/payment/plans/{planId}", s.handleUpdatePlan(authSvc))
+		pr.Delete("/api/v1/payment/plans/{planId}", s.handleArchivePlan(authSvc))
+		pr.Get("/api/v1/payment/subscriptions", s.handleListSubscriptions(authSvc))
+		pr.Post("/api/v1/payment/subscriptions", s.handleSubscribe)
+		pr.Post("/api/v1/payment/subscriptions/{subscriptionId}/cancel", s.handleCancelSubscription(authSvc))
+		pr.Post("/api/v1/payment/subscriptions/{subscriptionId}/resume", s.handleResumeSubscription(authSvc))
+
 		pr.Get("/api/v1/payment/accounts", s.handleListAccounts(authSvc))
 		pr.Post("/api/v1/payment/accounts", s.handleCreateAccount(authSvc))
 		pr.Patch("/api/v1/payment/accounts/{accountId}", s.handleUpdateAccount(authSvc))
@@ -237,6 +247,321 @@ func (s *Service) handleArchivePackage(authSvc *auth.Service) http.HandlerFunc {
 			return
 		}
 		httpx.WriteJSON(w, http.StatusOK, pkg)
+	}
+}
+
+func (s *Service) handleListPlans(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		wsID := p.WorkspaceID
+		if qWS := strings.TrimSpace(r.URL.Query().Get("workspace_id")); qWS != "" {
+			resolvedWS, err := auth.ResolveTargetWorkspace(r, p, qWS)
+			if err != nil {
+				httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
+				return
+			}
+			wsID = resolvedWS
+		}
+		includeArchived := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_archived")), "true") || strings.TrimSpace(r.URL.Query().Get("include_archived")) == "1"
+		if includeArchived || wsID != p.WorkspaceID {
+			if _, ok := s.requireBillingAccess(w, r, authSvc, wsID); !ok {
+				return
+			}
+		}
+		appID := p.AppID
+		if q := strings.TrimSpace(r.URL.Query().Get("app_id")); q != "" {
+			parsed, err := uuid.Parse(q)
+			if err != nil {
+				httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid app_id")
+				return
+			}
+			appID = parsed
+		} else if includeArchived {
+			appID = uuid.Nil
+		}
+		plans, err := s.ListPlans(r.Context(), wsID, appID, includeArchived)
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"plans": plans})
+	}
+}
+
+func (s *Service) handleCreatePlan(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		var body struct {
+			WorkspaceID          string `json:"workspace_id"`
+			AppID                string `json:"app_id"`
+			Slug                 string `json:"slug"`
+			Name                 string `json:"name"`
+			Description          string `json:"description"`
+			BillingInterval      string `json:"billing_interval"`
+			PriceMinor           int64  `json:"price_minor"`
+			Currency             string `json:"currency"`
+			MonthlyCreditNanoUSD int64  `json:"monthly_credit_nano_usd"`
+			MonthlyRequestQuota  int    `json:"monthly_request_quota"`
+			ProviderPriceID      string `json:"provider_price_id"`
+		}
+		if err := httpx.DecodeJSON(w, r, &body); err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		wsID, err := auth.ResolveTargetWorkspace(r, p, body.WorkspaceID)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
+			return
+		}
+		if _, ok := s.requireBillingAccess(w, r, authSvc, wsID); !ok {
+			return
+		}
+		appID := p.AppID
+		if body.AppID != "" {
+			parsed, err := uuid.Parse(body.AppID)
+			if err != nil {
+				httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid app_id")
+				return
+			}
+			var belongs bool
+			if err := s.pool.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM apps WHERE id = $1 AND workspace_id = $2)`, parsed, wsID).Scan(&belongs); err != nil || !belongs {
+				httpx.WriteError(w, http.StatusForbidden, "forbidden", "app belongs to another workspace")
+				return
+			}
+			appID = parsed
+		} else if wsID != p.WorkspaceID {
+			if err := s.pool.QueryRow(r.Context(), `SELECT id FROM apps WHERE workspace_id = $1 AND is_default = true`, wsID).Scan(&appID); err != nil {
+				httpx.WriteError(w, http.StatusNotFound, "not_found", "default app not found in workspace")
+				return
+			}
+		}
+		plan, err := s.CreatePlan(r.Context(), CreatePlanInput{
+			WorkspaceID:          wsID,
+			AppID:                appID,
+			Slug:                 body.Slug,
+			Name:                 body.Name,
+			Description:          body.Description,
+			BillingInterval:      body.BillingInterval,
+			PriceMinor:           body.PriceMinor,
+			Currency:             body.Currency,
+			MonthlyCreditNanoUSD: body.MonthlyCreditNanoUSD,
+			MonthlyRequestQuota:  body.MonthlyRequestQuota,
+			ProviderPriceID:      body.ProviderPriceID,
+		})
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "create_plan_failed", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusCreated, plan)
+	}
+}
+
+func (s *Service) handleUpdatePlan(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		planID, err := uuid.Parse(chi.URLParam(r, "planId"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid planId")
+			return
+		}
+		wsID, ok := s.workspaceForTableID(w, r, `SELECT workspace_id FROM membership_plans WHERE id = $1`, planID, ErrPlanNotFound.Error())
+		if !ok {
+			return
+		}
+		if _, ok := s.requireBillingAccess(w, r, authSvc, wsID); !ok {
+			return
+		}
+		var body UpdatePlanInput
+		if err := httpx.DecodeJSON(w, r, &body); err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		plan, err := s.UpdatePlan(r.Context(), wsID, planID, body)
+		if err != nil {
+			switch {
+			case errors.Is(err, ErrPlanNotFound):
+				httpx.WriteError(w, http.StatusNotFound, "not_found", err.Error())
+			case errors.Is(err, ErrPlanArchived):
+				httpx.WriteError(w, http.StatusConflict, "plan_archived", err.Error())
+			default:
+				httpx.WriteError(w, http.StatusBadRequest, "update_plan_failed", err.Error())
+			}
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, plan)
+	}
+}
+
+func (s *Service) handleArchivePlan(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		planID, err := uuid.Parse(chi.URLParam(r, "planId"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid planId")
+			return
+		}
+		wsID, ok := s.workspaceForTableID(w, r, `SELECT workspace_id FROM membership_plans WHERE id = $1`, planID, ErrPlanNotFound.Error())
+		if !ok {
+			return
+		}
+		if _, ok := s.requireBillingAccess(w, r, authSvc, wsID); !ok {
+			return
+		}
+		plan, err := s.ArchivePlan(r.Context(), wsID, planID)
+		if err != nil {
+			if errors.Is(err, ErrPlanNotFound) {
+				httpx.WriteError(w, http.StatusNotFound, "not_found", err.Error())
+				return
+			}
+			httpx.WriteError(w, http.StatusInternalServerError, "archive_plan_failed", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, plan)
+	}
+}
+
+func (s *Service) handleListSubscriptions(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("scope")), "workspace") {
+			wsID, err := auth.ResolveTargetWorkspace(r, p, r.URL.Query().Get("workspace_id"))
+			if err != nil {
+				httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
+				return
+			}
+			if _, ok := s.requireBillingAccess(w, r, authSvc, wsID); !ok {
+				return
+			}
+			subs, err := s.ListSubscriptions(r.Context(), wsID, nil)
+			if err != nil {
+				httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+				return
+			}
+			httpx.WriteJSON(w, http.StatusOK, map[string]any{"subscriptions": subs})
+			return
+		}
+		uid := p.UserID
+		subs, err := s.ListSubscriptions(r.Context(), p.WorkspaceID, &uid)
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"subscriptions": subs})
+	}
+}
+
+func (s *Service) handleSubscribe(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	var body struct {
+		PlanID     string `json:"plan_id"`
+		Provider   string `json:"provider"`
+		ReturnPath string `json:"return_path"`
+	}
+	if err := httpx.DecodeJSON(w, r, &body); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	planID, err := uuid.Parse(strings.TrimSpace(body.PlanID))
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid plan_id")
+		return
+	}
+	res, err := s.Subscribe(r.Context(), SubscribeInput{
+		WorkspaceID: p.WorkspaceID,
+		AppID:       p.AppID,
+		UserID:      p.UserID,
+		PlanID:      planID,
+		Provider:    body.Provider,
+		ReturnPath:  body.ReturnPath,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrPlanNotFound):
+			httpx.WriteError(w, http.StatusNotFound, "not_found", err.Error())
+		case errors.Is(err, ErrPlanArchived), errors.Is(err, ErrSubscriptionConflict):
+			httpx.WriteError(w, http.StatusConflict, "subscription_conflict", err.Error())
+		default:
+			httpx.WriteError(w, http.StatusBadRequest, "subscribe_failed", err.Error())
+		}
+		return
+	}
+	httpx.WriteJSON(w, http.StatusCreated, res)
+}
+
+func (s *Service) handleCancelSubscription(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		subID, err := uuid.Parse(chi.URLParam(r, "subscriptionId"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid subscriptionId")
+			return
+		}
+		subWS, ok := s.workspaceForTableID(w, r, `SELECT workspace_id FROM user_subscriptions WHERE id = $1`, subID, ErrSubscriptionNotFound.Error())
+		if !ok {
+			return
+		}
+		canBilling, _ := authSvc.CanAccessWorkspace(r.Context(), p, subWS, "billing:manage")
+		var userFilter *uuid.UUID
+		if !canBilling {
+			if subWS != p.WorkspaceID {
+				httpx.WriteError(w, http.StatusForbidden, "forbidden", "subscription belongs to another workspace")
+				return
+			}
+			uid := p.UserID
+			userFilter = &uid
+		}
+		var body struct {
+			Immediate bool `json:"immediate"`
+		}
+		if r.ContentLength > 0 {
+			_ = httpx.DecodeJSON(w, r, &body)
+		}
+		sub, err := s.CancelSubscription(r.Context(), subWS, subID, userFilter, body.Immediate)
+		if err != nil {
+			if errors.Is(err, ErrSubscriptionNotFound) {
+				httpx.WriteError(w, http.StatusNotFound, "not_found", err.Error())
+				return
+			}
+			httpx.WriteError(w, http.StatusBadRequest, "cancel_subscription_failed", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, sub)
+	}
+}
+
+func (s *Service) handleResumeSubscription(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		subID, err := uuid.Parse(chi.URLParam(r, "subscriptionId"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid subscriptionId")
+			return
+		}
+		subWS, ok := s.workspaceForTableID(w, r, `SELECT workspace_id FROM user_subscriptions WHERE id = $1`, subID, ErrSubscriptionNotFound.Error())
+		if !ok {
+			return
+		}
+		canBilling, _ := authSvc.CanAccessWorkspace(r.Context(), p, subWS, "billing:manage")
+		var userFilter *uuid.UUID
+		if !canBilling {
+			if subWS != p.WorkspaceID {
+				httpx.WriteError(w, http.StatusForbidden, "forbidden", "subscription belongs to another workspace")
+				return
+			}
+			uid := p.UserID
+			userFilter = &uid
+		}
+		sub, err := s.ResumeSubscription(r.Context(), subWS, subID, userFilter)
+		if err != nil {
+			switch {
+			case errors.Is(err, ErrSubscriptionNotFound):
+				httpx.WriteError(w, http.StatusNotFound, "not_found", err.Error())
+			case errors.Is(err, ErrSubscriptionInvalidState):
+				httpx.WriteError(w, http.StatusConflict, "invalid_subscription_state", err.Error())
+			default:
+				httpx.WriteError(w, http.StatusBadRequest, "resume_subscription_failed", err.Error())
+			}
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, sub)
 	}
 }
 

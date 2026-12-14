@@ -24,8 +24,10 @@ func (l *Ledger) RegisterRoutes(r chi.Router, authSvc *auth.Service) {
 		pr.Get("/api/v1/billing/ledger", l.handleListLedger)
 		pr.Post("/api/v1/billing/redeem", l.handleRedeemCode)
 		pr.Get("/api/v1/billing/redemptions", l.handleListRedemptions(authSvc))
+		pr.Get("/api/v1/billing/quota-grants", l.handleListQuotaGrants(authSvc))
 
 		pr.Post("/api/v1/billing/credit", l.handleAdminCredit(authSvc))
+		pr.Post("/api/v1/billing/quota-grants", l.handleCreateQuotaGrant(authSvc))
 		pr.Get("/api/v1/billing/redemption-codes", l.handleListRedemptionCodes(authSvc))
 		pr.Post("/api/v1/billing/redemption-codes", l.handleCreateRedemptionCode(authSvc))
 		pr.Post("/api/v1/billing/redemption-codes/bulk", l.handleBulkCreateRedemptionCodes(authSvc))
@@ -405,5 +407,139 @@ func (l *Ledger) handleUpdateRedemptionCode(authSvc *auth.Service) http.HandlerF
 			return
 		}
 		httpx.WriteJSON(w, http.StatusOK, item)
+	}
+}
+
+func (l *Ledger) handleListQuotaGrants(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("scope")), "workspace") {
+			wsID, err := auth.ResolveTargetWorkspace(r, p, r.URL.Query().Get("workspace_id"))
+			if err != nil {
+				httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
+				return
+			}
+			if _, ok := l.requireBillingAccess(w, r, authSvc, wsID); !ok {
+				return
+			}
+			var userID *uuid.UUID
+			if qUser := strings.TrimSpace(r.URL.Query().Get("user_id")); qUser != "" {
+				parsed, err := uuid.Parse(qUser)
+				if err != nil {
+					httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid user_id")
+					return
+				}
+				userID = &parsed
+			}
+			var appID uuid.UUID
+			if qApp := strings.TrimSpace(r.URL.Query().Get("app_id")); qApp != "" {
+				parsed, err := uuid.Parse(qApp)
+				if err != nil {
+					httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid app_id")
+					return
+				}
+				appID = parsed
+			}
+			grants, err := l.ListQuotaGrants(r.Context(), wsID, appID, userID)
+			if err != nil {
+				httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+				return
+			}
+			httpx.WriteJSON(w, http.StatusOK, map[string]any{"quota_grants": grants})
+			return
+		}
+		userID := p.UserID
+		grants, err := l.ListQuotaGrants(r.Context(), p.WorkspaceID, p.AppID, &userID)
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"quota_grants": grants})
+	}
+}
+
+func (l *Ledger) handleCreateQuotaGrant(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		var body struct {
+			WorkspaceID   string     `json:"workspace_id"`
+			AppID         string     `json:"app_id"`
+			UserID        string     `json:"user_id"`
+			Name          string     `json:"name"`
+			LimitCount    int        `json:"limit_count"`
+			AllowedModels []string   `json:"allowed_models"`
+			ExpiresAt     *time.Time `json:"expires_at"`
+		}
+		if err := httpx.DecodeJSON(w, r, &body); err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		wsID, err := auth.ResolveTargetWorkspace(r, p, body.WorkspaceID)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
+			return
+		}
+		if _, ok := l.requireBillingAccess(w, r, authSvc, wsID); !ok {
+			return
+		}
+		appID := p.AppID
+		if body.AppID != "" {
+			parsed, err := uuid.Parse(body.AppID)
+			if err != nil {
+				httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid app_id")
+				return
+			}
+			var belongs bool
+			if err := l.pool.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM apps WHERE id = $1 AND workspace_id = $2)`, parsed, wsID).Scan(&belongs); err != nil || !belongs {
+				httpx.WriteError(w, http.StatusForbidden, "forbidden", "app does not belong to target workspace")
+				return
+			}
+			appID = parsed
+		} else if wsID != p.WorkspaceID {
+			if err := l.pool.QueryRow(r.Context(), `SELECT id FROM apps WHERE workspace_id = $1 AND is_default = true`, wsID).Scan(&appID); err != nil {
+				httpx.WriteError(w, http.StatusNotFound, "not_found", "default app not found in workspace")
+				return
+			}
+		}
+
+		userID := p.UserID
+		if body.UserID != "" {
+			parsed, err := uuid.Parse(body.UserID)
+			if err != nil {
+				httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid user_id")
+				return
+			}
+			var userWS, userApp uuid.UUID
+			if err := l.pool.QueryRow(r.Context(), `SELECT workspace_id, app_id FROM users WHERE id = $1`, parsed).Scan(&userWS, &userApp); err != nil {
+				httpx.WriteError(w, http.StatusNotFound, "not_found", "target user not found")
+				return
+			}
+			if userWS != wsID {
+				httpx.WriteError(w, http.StatusForbidden, "forbidden", "target user belongs to another workspace")
+				return
+			}
+			if body.AppID == "" {
+				appID = userApp
+			} else if userApp != appID {
+				httpx.WriteError(w, http.StatusBadRequest, "bad_request", "target user does not belong to app_id")
+				return
+			}
+			userID = parsed
+		}
+
+		grant, err := l.CreateQuotaGrant(r.Context(), CreateQuotaGrantInput{
+			WorkspaceID:   wsID,
+			AppID:         appID,
+			UserID:        userID,
+			Name:          body.Name,
+			LimitCount:    body.LimitCount,
+			AllowedModels: body.AllowedModels,
+			ExpiresAt:     body.ExpiresAt,
+		})
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusCreated, grant)
 	}
 }

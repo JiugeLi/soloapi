@@ -32,15 +32,31 @@
 - **GW-02 (`GW-02a..e`)** — Verified against local PostgreSQL `soloapi_test` (`internal/gateway/{compaction,affinity,selector,gateway,routing_safety_test}.go`, `internal/analytics/analytics.go`: configurable <=272k input token limit, optional context compaction preserving tool-call/tool-result pairs with fallback, anomalous usage capping & `usage_anomaly` audit trace, named `solo-auto-<slug>` routing profiles, seeded session/cache affinity, stuck-loop escalation, simulator/live parity, and no retry after stream headers).
 - **OPS-01 (`OPS-01a..d`)** — Verified against local PostgreSQL `soloapi_test` (`migrations/0010_api_key_lifecycle_and_pricing.sql`, `internal/capability/`, `internal/auth/`, `internal/gateway/`, `web/app/pages/{admin/providers.vue,portal/keys.vue}`: manual provider cooldown reset + probe recovery + secret masking, immediate capability pricing edits + per-app `price_override` & allow/deny bindings, API key patch/rotate/`expires_at`/`allowed_models` enforcement, and multi-instance immediate revocation/disablement).
 - **OPS-02a..d** — Verified against local PostgreSQL `soloapi_test` (`migrations/0011_accounts_commerce_and_redemptions.sql`: rate-limited single-use email verification & password reset revoking prior sessions, active session management, user status disable/enable, non-destructive `solomux_config` merge & gateway `default_model` resolution, credit package edit/soft-archive preserving historical order snapshots, bulk redemption codes, disable/expiry, and admin/user redemption history).
+- **OPS-02e** — Verified against local PostgreSQL `soloapi_test` (`migrations/0012_quotas_memberships_and_subscriptions.sql`: quota grant reserve/settle/release integrated in gateway dispatcher & stale quota hold reclamation, membership plans, Stripe/manual subscriptions, renewal, cancel/resume, overdue `past_due`, duplicate invoice deduplication, and active/past_due purchase blocks).
 
 ### Matrix Counts
-- **Verified**: 41 (`PAY-01a..f`, `PAY-02a..f`, `TEN-01a..d`, `DEP-01a..c`, `LED-01a..d`, `GW-01a..e`, `GW-02a..e`, `OPS-01a..d`, `OPS-02a..d`)
+- **Verified**: 42 (`PAY-01a..f`, `PAY-02a..f`, `TEN-01a..d`, `DEP-01a..c`, `LED-01a..d`, `GW-01a..e`, `GW-02a..e`, `OPS-01a..d`, `OPS-02a..e`)
 - **Implemented, verification pending**: 1 (`TEN-01e` — pending Playwright two-tab check in `UI-01b`)
-- **Open**: 17
+- **Open**: 16
 - **Blocked**: 0
 - **Excluded with reason**: 8
 
 ## Verification Log
+### Phase 3B — OPS-02e
+- `go vet ./...`: passed (exit 0)
+- `TEST_DATABASE_URL="postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_test?sslmode=disable" go test -race -p 1 -count=1 ./...`:
+  - `cmd/cli`: pass (`1.025s`)
+  - `cmd/server`: pass (`2.242s`)
+  - `internal/account`: pass (`13.907s`)
+  - `internal/auth`: pass (`7.850s`)
+  - `internal/billing`: pass (`4.425s`)
+  - `internal/capability`: pass (`4.031s`)
+  - `internal/deploy`: pass (`6.611s`)
+  - `internal/gateway`: pass (`30.101s`)
+  - `internal/gateway/protocol`: pass (`1.022s`)
+  - `internal/payment`: pass (`15.153s`)
+- `cd web && npm run typecheck && npm run generate`: passed (`8.66s` typecheck, `7.94s` generate, 22 routes)
+
 ### Phase 3B — OPS-02a..d
 - `go vet ./...`: passed (exit 0)
 - `TEST_DATABASE_URL="postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_test?sslmode=disable" go test -race -p 1 -count=1 ./...`:
@@ -147,11 +163,12 @@
 - `3bcc77c`: Phase 3A (`GW-01`) `/v1/messages/count_tokens`, images, audio, durable videos, and multipart limits.
 - `ed2b2d0`: Phase 3A (`GW-02`) input token ceiling, context compaction, usage anomaly capping, affinity, and routing profiles.
 - `0d3a3ce`: Phase 3B (`OPS-01`) provider cooldown reset, app price overrides, API key lifecycle/rotation/scopes, and cross-instance revocation.
-- Pending OPS-02a..d commit (`migrations/0011_accounts_commerce_and_redemptions.sql`, `cmd/server/main.go`, `internal/{config,auth,account,gateway,payment,billing}/`, `web/app/`).
+- `13098db`: Phase 3B (`OPS-02a..d`) email verification, password recovery, sessions, user status, default model, package soft-archive, and bulk redemption codes.
+- Pending OPS-02e commit (`migrations/0012_quotas_memberships_and_subscriptions.sql`, `internal/{billing,gateway,payment}/`).
 
 ## Unresolved Issues & Sandbox Notes
 - Disposable local PostgreSQL `soloapi_test` is PostgreSQL 18.7; CI runs PostgreSQL 17.
 - Live Stripe / WeChat Pay / Cloudflare sandbox credentials are not configured in this local environment; Phase 1/2 provider flows were verified using local HTTP/crypto fixtures, with live external sandbox confirmation remaining in the manual sandbox checklist.
 
 ## Next ID
-- **OPS-02e** (quota grants, memberships, subscriptions), **OPS-03**
+- **OPS-03** (`OPS-03a..c`)

@@ -101,14 +101,32 @@ type stripeCheckoutInput struct {
 type stripeCheckoutSession struct {
 	ID                 string            `json:"id"`
 	URL                string            `json:"url"`
+	Mode               string            `json:"mode"`
 	Status             string            `json:"status"`
 	PaymentStatus      string            `json:"payment_status"`
 	PaymentIntent      stripeFlexibleID  `json:"payment_intent"`
+	Subscription       stripeFlexibleID  `json:"subscription"`
+	Customer           stripeFlexibleID  `json:"customer"`
 	AmountTotal        int64             `json:"amount_total"`
 	Currency           string            `json:"currency"`
 	ClientReferenceID  string            `json:"client_reference_id"`
 	Metadata           map[string]string `json:"metadata"`
 	PresentmentDetails map[string]any    `json:"presentment_details,omitempty"`
+}
+
+type stripeSubscriptionCheckoutInput struct {
+	SubscriptionID  string
+	WorkspaceID     string
+	AppID           string
+	UserID          string
+	PlanName        string
+	ProviderPriceID string
+	Interval        string
+	Currency        string
+	PriceMinor      int64
+	SuccessURL      string
+	CancelURL       string
+	IdempotencyKey  string
 }
 
 type stripeRefundInput struct {
@@ -277,6 +295,78 @@ func stripeExpireCheckoutSession(ctx context.Context, client *http.Client, baseU
 		&sess,
 	)
 	return sess, err
+}
+
+func stripeCreateSubscriptionCheckoutSession(ctx context.Context, client *http.Client, baseURL, secretKey string, in stripeSubscriptionCheckoutInput) (stripeCheckoutSession, error) {
+	form := url.Values{}
+	form.Set("mode", "subscription")
+	form.Set("success_url", in.SuccessURL)
+	form.Set("cancel_url", in.CancelURL)
+	form.Set("client_reference_id", in.SubscriptionID)
+	form.Set("metadata[subscription_id]", in.SubscriptionID)
+	form.Set("metadata[workspace_id]", in.WorkspaceID)
+	form.Set("metadata[app_id]", in.AppID)
+	form.Set("metadata[user_id]", in.UserID)
+	form.Set("subscription_data[metadata][subscription_id]", in.SubscriptionID)
+	form.Set("subscription_data[metadata][workspace_id]", in.WorkspaceID)
+	form.Set("line_items[0][quantity]", "1")
+	if strings.TrimSpace(in.ProviderPriceID) != "" {
+		form.Set("line_items[0][price]", strings.TrimSpace(in.ProviderPriceID))
+	} else {
+		interval := in.Interval
+		if interval != "year" {
+			interval = "month"
+		}
+		form.Set("line_items[0][price_data][currency]", strings.ToLower(in.Currency))
+		form.Set("line_items[0][price_data][unit_amount]", strconv.FormatInt(in.PriceMinor, 10))
+		form.Set("line_items[0][price_data][recurring][interval]", interval)
+		form.Set("line_items[0][price_data][product_data][name]", in.PlanName)
+	}
+
+	var sess stripeCheckoutSession
+	err := doStripeFormRequest(
+		ctx,
+		client,
+		http.MethodPost,
+		baseURL+"/v1/checkout/sessions",
+		secretKey,
+		"soloapi-stripe-sub-checkout-"+in.IdempotencyKey,
+		form,
+		&sess,
+	)
+	return sess, err
+}
+
+func stripeUpdateSubscriptionCancelAtPeriodEnd(ctx context.Context, client *http.Client, baseURL, secretKey, subID string, cancelAtPeriodEnd bool) error {
+	form := url.Values{}
+	if cancelAtPeriodEnd {
+		form.Set("cancel_at_period_end", "true")
+	} else {
+		form.Set("cancel_at_period_end", "false")
+	}
+	return doStripeFormRequest(
+		ctx,
+		client,
+		http.MethodPost,
+		baseURL+"/v1/subscriptions/"+url.PathEscape(subID),
+		secretKey,
+		"",
+		form,
+		nil,
+	)
+}
+
+func stripeCancelSubscriptionImmediate(ctx context.Context, client *http.Client, baseURL, secretKey, subID string) error {
+	return doStripeFormRequest(
+		ctx,
+		client,
+		http.MethodDelete,
+		baseURL+"/v1/subscriptions/"+url.PathEscape(subID),
+		secretKey,
+		"",
+		nil,
+		nil,
+	)
 }
 
 func stripeCreateRefund(ctx context.Context, client *http.Client, baseURL, secretKey string, in stripeRefundInput) (stripeRefundResp, error) {
