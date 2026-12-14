@@ -29,6 +29,7 @@ import (
 	"github.com/JiugeLi/soloapi/internal/capability"
 	"github.com/JiugeLi/soloapi/internal/db"
 	"github.com/JiugeLi/soloapi/internal/gateway"
+	"github.com/JiugeLi/soloapi/internal/gateway/protocol"
 	"github.com/JiugeLi/soloapi/migrations"
 )
 
@@ -1411,4 +1412,247 @@ func TestRenameProviderKeepsExistingModelRoute(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	env.logger.Close(ctx)
+}
+
+func TestCalcTokenAmountNanoUSD_FixedExamples(t *testing.T) {
+	// Rates: $3 / 1M input, $15 / 1M output, $0.30 / 1M cache read, $3.75 / 1M cache write
+	const (
+		inRate         int64 = 3_000_000_000
+		outRate        int64 = 15_000_000_000
+		cacheReadRate  int64 = 300_000_000
+		cacheWriteRate int64 = 3_750_000_000
+	)
+	cases := []struct {
+		name  string
+		usage protocol.Usage
+		inR, outR, readR, writeR int64
+		want  int64
+	}{
+		{
+			name:  "plain input and output tokens",
+			usage: protocol.Usage{InputTokens: 1000, OutputTokens: 500},
+			inR:   inRate, outR: outRate, readR: cacheReadRate, writeR: cacheWriteRate,
+			want:  3_000_000 + 7_500_000, // 10_500_000
+		},
+		{
+			name:  "cache read subset subtracted from input tokens",
+			usage: protocol.Usage{InputTokens: 1000, OutputTokens: 100, CacheReadTokens: 800},
+			inR:   inRate, outR: outRate, readR: cacheReadRate, writeR: cacheWriteRate,
+			// 200*3e9 + 800*3e8 + 100*15e9 = 600_000 + 240_000 + 1_500_000
+			want:  2_340_000,
+		},
+		{
+			name:  "cache read plus cache write subset subtraction",
+			usage: protocol.Usage{InputTokens: 1000, OutputTokens: 200, CacheReadTokens: 500, CacheCreationTokens: 300},
+			inR:   inRate, outR: outRate, readR: cacheReadRate, writeR: cacheWriteRate,
+			// 200*3e9 + 500*3e8 + 300*3.75e9 + 200*15e9 = 600_000 + 150_000 + 1_125_000 + 3_000_000
+			want:  4_875_000,
+		},
+		{
+			name:  "cache tokens exceeding input tokens clamp cleanly",
+			usage: protocol.Usage{InputTokens: 500, OutputTokens: 0, CacheReadTokens: 900, CacheCreationTokens: 200},
+			inR:   inRate, outR: outRate, readR: cacheReadRate, writeR: cacheWriteRate,
+			// 500*3e8 / 1e6
+			want:  150_000,
+		},
+		{
+			name:  "integer truncating division floors fractional nano-USD",
+			usage: protocol.Usage{InputTokens: 1, OutputTokens: 0},
+			inR:   1_999_999, outR: 0, readR: 0, writeR: 0,
+			want:  1,
+		},
+		{
+			name:  "sub-nano-USD product truncates to 0",
+			usage: protocol.Usage{InputTokens: 1, OutputTokens: 0},
+			inR:   999_999, outR: 0, readR: 0, writeR: 0,
+			want:  0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := gateway.CalcTokenAmountNanoUSD(tc.usage, tc.inR, tc.outR, tc.readR, tc.writeR)
+			if got != tc.want {
+				t.Fatalf("got %d nano-USD, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAdmissionPricingPinnedAcrossMidFlightUpdate(t *testing.T) {
+	env := setupGatewayEnv(t)
+	ctx := context.Background()
+
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var callNum atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := callNum.Add(1)
+		if n == 1 {
+			entered <- struct{}{}
+			<-release
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-pin","object":"chat.completion","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1000,"completion_tokens":500}}`)
+	}))
+	defer upstream.Close()
+
+	provID := createProvider(t, env, "pin-prov", "openai", upstream.URL, "sk-pin")
+	capID := createCapability(t, env, map[string]any{
+		"kind":                  "model",
+		"slug":                  "pin-model",
+		"name":                  "Pinned Model",
+		"input_price_nano_usd":  1_000_000_000,
+		"output_price_nano_usd": 2_000_000_000,
+	})
+	createRoute(t, env, capID, provID, "pin-up", "/v1/chat/completions", 10)
+
+	var (
+		wg   sync.WaitGroup
+		rec1 *httptest.ResponseRecorder
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		rec1 = reqJSON(t, env.handler, http.MethodPost, "/v1/chat/completions", env.apiKey, map[string]string{
+			"Idempotency-Key": "midflight-k1",
+		}, map[string]any{
+			"model":    "pin-model",
+			"messages": []map[string]string{{"role": "user", "content": "slow"}},
+		})
+	}()
+
+	<-entered
+	// Update capability pricing 10x while Request 1 is mid-flight!
+	patchRec := reqJSON(t, env.handler, http.MethodPatch, "/api/v1/capabilities/"+capID, env.sessToken, nil, map[string]any{
+		"input_price_nano_usd":  10_000_000_000,
+		"output_price_nano_usd": 20_000_000_000,
+	})
+	if patchRec.Code != http.StatusOK {
+		close(release)
+		wg.Wait()
+		t.Fatalf("patch capability failed: %d %s", patchRec.Code, patchRec.Body.String())
+	}
+	close(release)
+	wg.Wait()
+
+	if rec1 == nil || rec1.Code != http.StatusOK {
+		t.Fatalf("request 1 failed: %v", rec1)
+	}
+
+	// Request 1 should settle at original admission pricing: 1000*1e9/1e6 + 500*2e9/1e6 = 2_000_000
+	w1, err := env.ledger.GetWallet(ctx, env.wsID, env.appID, env.userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spent1 := 10*billing.NanoUSDPerUSD - w1.BalanceNanoUSD
+	if spent1 != 2_000_000 {
+		t.Fatalf("expected request 1 to settle at pinned admission price 2_000_000, got %d", spent1)
+	}
+
+	// Request 2 should pick up new 10x pricing: 20_000_000
+	rec2 := reqJSON(t, env.handler, http.MethodPost, "/v1/chat/completions", env.apiKey, nil, map[string]any{
+		"model":    "pin-model",
+		"messages": []map[string]string{{"role": "user", "content": "fast"}},
+	})
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("request 2 failed: %d %s", rec2.Code, rec2.Body.String())
+	}
+	w2, err := env.ledger.GetWallet(ctx, env.wsID, env.appID, env.userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spent2 := w1.BalanceNanoUSD - w2.BalanceNanoUSD
+	if spent2 != 20_000_000 {
+		t.Fatalf("expected request 2 to settle at new price 20_000_000, got %d", spent2)
+	}
+
+	logCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	env.logger.Close(logCtx)
+}
+
+func TestGatewayUndercollectionExplicitlyRecorded(t *testing.T) {
+	env := setupGatewayEnv(t)
+	ctx := context.Background()
+
+	// Create a second user with exact $0.002 balance (2_000_000 nano-USD)
+	authSvc := auth.NewService(env.pool)
+	u2, tok2, err := authSvc.Register(ctx, env.wsID, env.appID, "lowbal@test.dev", "LowBalPass123!", "LowBal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyRec := reqJSON(t, env.handler, http.MethodPost, "/api/v1/api-keys", tok2, nil, map[string]any{"name": "lowbal-key"})
+	if keyRec.Code != http.StatusCreated {
+		t.Fatalf("create key2: %d %s", keyRec.Code, keyRec.Body.String())
+	}
+	var key2 struct{ Key string `json:"key"` }
+	_ = json.Unmarshal(keyRec.Body.Bytes(), &key2)
+
+	wallet2, err := env.ledger.Credit(ctx, billing.CreditInput{
+		WorkspaceID: env.wsID, AppID: env.appID, UserID: u2.UserID,
+		AmountNanoUSD: 2_000_000, IdempotencyKey: "lowbal-seed",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// Usage = 1000*3e9/1e6 + 200*10e9/1e6 = 3_000_000 + 2_000_000 = 5_000_000 nano-USD ($0.005)
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-uc","object":"chat.completion","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1000,"completion_tokens":200}}`)
+	}))
+	defer upstream.Close()
+
+	provID := createProvider(t, env, "uc-prov", "openai", upstream.URL, "sk-uc")
+	capID := createCapability(t, env, map[string]any{
+		"kind":                  "model",
+		"slug":                  "uc-model",
+		"name":                  "Undercollection Model",
+		"unit_price_nano_usd":   1_000_000,
+		"input_price_nano_usd":  3_000_000_000,
+		"output_price_nano_usd": 10_000_000_000,
+	})
+	createRoute(t, env, capID, provID, "uc-up", "/v1/chat/completions", 10)
+
+	rec := reqJSON(t, env.handler, http.MethodPost, "/v1/chat/completions", key2.Key, nil, map[string]any{
+		"model":    "uc-model",
+		"messages": []map[string]string{{"role": "user", "content": "overage"}},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on capped overage, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	gotW, err := env.ledger.GetWallet(ctx, env.wsID, env.appID, u2.UserID)
+	if err != nil || gotW.BalanceNanoUSD != 0 || gotW.ReservedNanoUSD != 0 {
+		t.Fatalf("expected 0 balance/reserved, got %+v err=%v", gotW, err)
+	}
+	if err := env.ledger.ReconcileWallet(ctx, wallet2.ID); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	var intended, actual, undercollected int64
+	if err := env.pool.QueryRow(ctx, `
+		SELECT intended_charge_nano_usd, actual_nano_usd, undercollected_nano_usd
+		FROM wallet_holds WHERE wallet_id = $1
+	`, wallet2.ID).Scan(&intended, &actual, &undercollected); err != nil {
+		t.Fatalf("query hold undercollection: %v", err)
+	}
+	if intended != 5_000_000 || actual != 2_000_000 || undercollected != 3_000_000 {
+		t.Fatalf("unexpected wallet_hold undercollection: intended=%d actual=%d undercollected=%d", intended, actual, undercollected)
+	}
+
+	logCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	env.logger.Close(logCtx)
+
+	var logCharge, logUnder int64
+	if err := env.pool.QueryRow(ctx, `
+		SELECT charge_nano_usd, undercollected_nano_usd
+		FROM request_logs WHERE user_id = $1
+	`, u2.UserID).Scan(&logCharge, &logUnder); err != nil {
+		t.Fatalf("query request_logs undercollection: %v", err)
+	}
+	if logCharge != 2_000_000 || logUnder != 3_000_000 {
+		t.Fatalf("unexpected request_logs undercollection: charge=%d undercollected=%d", logCharge, logUnder)
+	}
 }

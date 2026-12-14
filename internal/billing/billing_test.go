@@ -2,9 +2,13 @@ package billing_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -357,5 +361,212 @@ func TestSettlementPreservesOtherReservations(t *testing.T) {
 	var debits int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM ledger_entries WHERE wallet_id = $1 AND entry_type = 'settle'`, wallet.ID).Scan(&debits); err != nil || debits != 2 {
 		t.Fatalf("expected one debit per hold, got %d, %v", debits, err)
+	}
+}
+
+func TestMigration0008UpgradeFrom0007(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		dsn = "postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_test?sslmode=disable"
+	}
+	ctx := context.Background()
+	pool, err := db.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect test db: %v", err)
+	}
+	defer pool.Close()
+
+	if _, err := pool.Exec(ctx, `DROP SCHEMA public CASCADE; CREATE SCHEMA public;`); err != nil {
+		t.Fatalf("reset schema: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`); err != nil {
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	entries, err := fs.ReadDir(migrations.FS, ".")
+	if err != nil {
+		t.Fatalf("read migrations dir: %v", err)
+	}
+	var pre []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") && e.Name() < "0008" {
+			pre = append(pre, e.Name())
+		}
+	}
+	sort.Strings(pre)
+	for _, fname := range pre {
+		raw, err := migrations.FS.ReadFile(fname)
+		if err != nil {
+			t.Fatalf("read %s: %v", fname, err)
+		}
+		if _, err := pool.Exec(ctx, string(raw)); err != nil {
+			t.Fatalf("apply %s: %v", fname, err)
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, fname); err != nil {
+			t.Fatalf("record %s: %v", fname, err)
+		}
+	}
+
+	if err := db.Migrate(ctx, pool, migrations.FS); err != nil {
+		t.Fatalf("upgrade to 0008: %v", err)
+	}
+
+	var holdCols, logCols int
+	_ = pool.QueryRow(ctx, `SELECT COUNT(*) FROM information_schema.columns WHERE table_name='wallet_holds' AND column_name IN ('pinned_pricing','intended_charge_nano_usd','undercollected_nano_usd')`).Scan(&holdCols)
+	_ = pool.QueryRow(ctx, `SELECT COUNT(*) FROM information_schema.columns WHERE table_name='request_logs' AND column_name = 'undercollected_nano_usd'`).Scan(&logCols)
+	if holdCols != 3 || logCols != 1 {
+		t.Fatalf("unexpected 0008 columns: holdCols=%d logCols=%d", holdCols, logCols)
+	}
+}
+
+func TestPinnedPricingAndExplicitUndercollection(t *testing.T) {
+	pool, wsID, appID, userID := setupTestDB(t)
+	ctx := context.Background()
+	ledger := billing.NewLedger(pool)
+
+	wallet, err := ledger.Credit(ctx, billing.CreditInput{
+		WorkspaceID: wsID, AppID: appID, UserID: userID,
+		AmountNanoUSD: 2_000_000, IdempotencyKey: "undercoll-seed",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snap := billing.PricingSnapshot{
+		Kind:                   "model",
+		PricingUnit:            "token",
+		InputPriceNanoUSD:      1_000_000_000,
+		OutputPriceNanoUSD:     2_000_000_000,
+		CacheReadPriceNanoUSD:  100_000_000,
+		CacheWritePriceNanoUSD: 1_250_000_000,
+	}
+	hold, err := ledger.Reserve(ctx, billing.ReserveInput{
+		WorkspaceID: wsID, AppID: appID, UserID: userID,
+		HoldType: billing.HoldRequest, AmountNanoUSD: 1_000_000,
+		IdempotencyKey: "pin-hold-1", PinnedPricing: &snap,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hold.PinnedPricing == nil || hold.PinnedPricing.InputPriceNanoUSD != 1_000_000_000 {
+		t.Fatalf("expected pinned pricing on reserve, got %+v", hold.PinnedPricing)
+	}
+	// Duplicate Reserve returns original pinned pricing
+	dupHold, err := ledger.Reserve(ctx, billing.ReserveInput{
+		WorkspaceID: wsID, AppID: appID, UserID: userID,
+		HoldType: billing.HoldRequest, AmountNanoUSD: 1_000_000,
+		IdempotencyKey: "pin-hold-1",
+	})
+	if err != nil || dupHold.PinnedPricing == nil || dupHold.PinnedPricing.OutputPriceNanoUSD != 2_000_000_000 {
+		t.Fatalf("expected pinned pricing preserved on duplicate reserve, got %+v err=%v", dupHold.PinnedPricing, err)
+	}
+
+	// Settle $0.005 against $0.002 wallet -> $0.002 actual, $0.003 undercollected
+	settled, err := ledger.SettleHold(ctx, hold.ID, 5_000_000, "settle-undercoll-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if settled.IntendedChargeNanoUSD != 5_000_000 || settled.ActualNanoUSD != 2_000_000 || settled.UndercollectedNanoUSD != 3_000_000 {
+		t.Fatalf("unexpected undercollection settlement: %+v", settled)
+	}
+
+	got, err := ledger.GetWallet(ctx, wsID, appID, userID)
+	if err != nil || got.BalanceNanoUSD != 0 || got.ReservedNanoUSD != 0 {
+		t.Fatalf("expected 0 balance/reserved, got %+v err=%v", got, err)
+	}
+	if err := ledger.ReconcileWallet(ctx, wallet.ID); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	var metaRaw []byte
+	if err := pool.QueryRow(ctx, `SELECT metadata FROM ledger_entries WHERE idempotency_key = 'settle-undercoll-1'`).Scan(&metaRaw); err != nil {
+		t.Fatalf("query ledger metadata: %v", err)
+	}
+	var meta map[string]int64
+	_ = json.Unmarshal(metaRaw, &meta)
+	if meta["intended_charge_nano_usd"] != 5_000_000 || meta["undercollected_nano_usd"] != 3_000_000 {
+		t.Fatalf("unexpected undercollection ledger metadata: %v", meta)
+	}
+}
+
+func TestTaskHoldDuplicateCompleteAndRestartRecovery(t *testing.T) {
+	pool, wsID, appID, userID := setupTestDB(t)
+	ctx := context.Background()
+	ledger := billing.NewLedger(pool)
+
+	wallet, err := ledger.Credit(ctx, billing.CreditInput{
+		WorkspaceID: wsID, AppID: appID, UserID: userID,
+		AmountNanoUSD: 5_000_000, IdempotencyKey: "dup-task-seed",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	taskHold, err := ledger.Reserve(ctx, billing.ReserveInput{
+		WorkspaceID: wsID, AppID: appID, UserID: userID,
+		HoldType: billing.HoldTask, AmountNanoUSD: 2_000_000,
+		IdempotencyKey: "task-dup-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.ConsumeTaskHold(ctx, billing.ConsumeTaskHoldInput{
+		HoldID: taskHold.ID, CapabilityKind: "tool", CapabilitySlug: "search",
+		RequestID: "sub-1", ChargeNanoUSD: 300_000, CostNanoUSD: 100_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s, err := ledger.SettleHold(ctx, taskHold.ID, -1, "settle-task:"+taskHold.ID.String())
+			if err != nil || s.ActualNanoUSD != 300_000 {
+				t.Errorf("concurrent task settle failed: %+v err=%v", s, err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Create two expired holds simulating mid-flight worker crash:
+	// 1) settling with pending_charge_nano_usd=250_000, 2) active with no charge
+	crashSettling, err := ledger.Reserve(ctx, billing.ReserveInput{
+		WorkspaceID: wsID, AppID: appID, UserID: userID,
+		HoldType: billing.HoldRequest, AmountNanoUSD: 500_000,
+		IdempotencyKey: "crash-settling",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	crashActive, err := ledger.Reserve(ctx, billing.ReserveInput{
+		WorkspaceID: wsID, AppID: appID, UserID: userID,
+		HoldType: billing.HoldRequest, AmountNanoUSD: 400_000,
+		IdempotencyKey: "crash-active",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE wallet_holds SET status='settling', pending_charge_nano_usd=250000, expires_at=NOW()-INTERVAL '1 minute' WHERE id=$1`, crashSettling.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE wallet_holds SET expires_at=NOW()-INTERVAL '1 minute' WHERE id=$1`, crashActive.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate fresh worker process running RecoverStaleHolds
+	freshLedger := billing.NewLedger(pool)
+	recovered, err := freshLedger.RecoverStaleHolds(ctx)
+	if err != nil || recovered != 2 {
+		t.Fatalf("expected 2 recovered holds, got %d err=%v", recovered, err)
+	}
+
+	got, err := ledger.GetWallet(ctx, wsID, appID, userID)
+	// 5_000_000 - 300_000 (task) - 250_000 (crashSettling) = 4_450_000, reserved = 0
+	if err != nil || got.BalanceNanoUSD != 4_450_000 || got.ReservedNanoUSD != 0 {
+		t.Fatalf("expected balance=4450000 reserved=0, got %+v err=%v", got, err)
+	}
+	if err := ledger.ReconcileWallet(ctx, wallet.ID); err != nil {
+		t.Fatalf("reconcile after restart recovery: %v", err)
 	}
 }

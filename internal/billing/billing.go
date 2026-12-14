@@ -68,24 +68,40 @@ type LedgerEntry struct {
 	CreatedAt           time.Time       `json:"created_at"`
 }
 
+// PricingSnapshot captures capability sale and fallback procurement rates at hold admission
+// so in-flight requests and retries settle at their original pricing.
+type PricingSnapshot struct {
+	Kind                    string `json:"kind"`
+	PricingUnit             string `json:"pricing_unit"`
+	InputPriceNanoUSD       int64  `json:"input_price_nano_usd"`
+	OutputPriceNanoUSD      int64  `json:"output_price_nano_usd"`
+	CacheReadPriceNanoUSD   int64  `json:"cache_read_price_nano_usd"`
+	CacheWritePriceNanoUSD  int64  `json:"cache_write_price_nano_usd"`
+	UnitPriceNanoUSD        int64  `json:"unit_price_nano_usd"`
+	ProcurementNanoUSD      int64  `json:"procurement_nano_usd"`
+}
+
 // WalletHold represents a request or task budget reservation.
 type WalletHold struct {
-	APIKeyID        *uuid.UUID `json:"api_key_id,omitempty"`
-	pendingCharge   *int64
-	ID              uuid.UUID  `json:"id"`
-	WalletID        uuid.UUID  `json:"wallet_id"`
-	WorkspaceID     uuid.UUID  `json:"workspace_id"`
-	AppID           uuid.UUID  `json:"app_id"`
-	UserID          uuid.UUID  `json:"user_id"`
-	HoldType        HoldType   `json:"hold_type"`
-	IdempotencyKey  string     `json:"idempotency_key"`
-	ReservedNanoUSD int64      `json:"reserved_nano_usd"`
-	ConsumedNanoUSD int64      `json:"consumed_nano_usd"`
-	ActualNanoUSD   int64      `json:"actual_nano_usd"`
-	Status          string     `json:"status"`
-	ExpiresAt       time.Time  `json:"expires_at"`
-	SettledAt       *time.Time `json:"settled_at,omitempty"`
-	CreatedAt       time.Time  `json:"created_at"`
+	APIKeyID              *uuid.UUID       `json:"api_key_id,omitempty"`
+	pendingCharge         *int64
+	ID                    uuid.UUID        `json:"id"`
+	WalletID              uuid.UUID        `json:"wallet_id"`
+	WorkspaceID           uuid.UUID        `json:"workspace_id"`
+	AppID                 uuid.UUID        `json:"app_id"`
+	UserID                uuid.UUID        `json:"user_id"`
+	HoldType              HoldType         `json:"hold_type"`
+	IdempotencyKey        string           `json:"idempotency_key"`
+	ReservedNanoUSD       int64            `json:"reserved_nano_usd"`
+	ConsumedNanoUSD       int64            `json:"consumed_nano_usd"`
+	IntendedChargeNanoUSD int64            `json:"intended_charge_nano_usd"`
+	ActualNanoUSD         int64            `json:"actual_nano_usd"`
+	UndercollectedNanoUSD int64            `json:"undercollected_nano_usd"`
+	PinnedPricing         *PricingSnapshot `json:"pinned_pricing,omitempty"`
+	Status                string           `json:"status"`
+	ExpiresAt             time.Time        `json:"expires_at"`
+	SettledAt             *time.Time       `json:"settled_at,omitempty"`
+	CreatedAt             time.Time        `json:"created_at"`
 }
 
 // Ledger encapsulates all atomic PostgreSQL wallet and ledger operations.
@@ -259,6 +275,7 @@ type ReserveInput struct {
 	AmountNanoUSD  int64
 	IdempotencyKey string
 	TTL            time.Duration
+	PinnedPricing  *PricingSnapshot
 }
 
 // Reserve atomically locks the wallet row, checks available balance, and creates a hold.
@@ -334,14 +351,23 @@ func (l *Ledger) Reserve(ctx context.Context, in ReserveInput) (WalletHold, erro
 			return fmt.Errorf("increment reserved_nano_usd: %w", err)
 		}
 
+		var pinnedBytes []byte
+		if in.PinnedPricing != nil {
+			b, err := json.Marshal(in.PinnedPricing)
+			if err != nil {
+				return fmt.Errorf("marshal pinned_pricing: %w", err)
+			}
+			pinnedBytes = b
+		}
+
 		hold, err = scanWalletHold(tx.QueryRow(ctx, `
 			INSERT INTO wallet_holds (
 				id, wallet_id, workspace_id, app_id, user_id,
-				hold_type, idempotency_key, reserved_nano_usd, status, expires_at, api_key_id, created_at
-			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'active',$9,$10,$11)
+				hold_type, idempotency_key, reserved_nano_usd, pinned_pricing, status, expires_at, api_key_id, created_at
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'active',$10,$11,$12)
 			RETURNING `+walletHoldColumns,
 			uuid.New(), walletID, in.WorkspaceID, in.AppID, in.UserID, string(in.HoldType),
-			in.IdempotencyKey, in.AmountNanoUSD, createdAt.Add(in.TTL), keyID, createdAt,
+			in.IdempotencyKey, in.AmountNanoUSD, pinnedBytes, createdAt.Add(in.TTL), keyID, createdAt,
 		))
 		if err != nil {
 			return fmt.Errorf("insert wallet_hold: %w", err)
@@ -450,6 +476,8 @@ func settleHoldTx(ctx context.Context, tx pgx.Tx, hold *WalletHold, charge int64
 		charge = hold.ConsumedNanoUSD
 	}
 
+	intendedCharge := max(0, charge)
+
 	var balance, reserved int64
 	if err := tx.QueryRow(ctx, `
 		SELECT balance_nano_usd, reserved_nano_usd
@@ -464,7 +492,7 @@ func settleHoldTx(ctx context.Context, tx pgx.Tx, hold *WalletHold, charge int64
 	if balance <= newReserved {
 		charge = 0
 	} else {
-		charge = max(0, min(charge, balance-newReserved))
+		charge = max(0, min(intendedCharge, balance-newReserved))
 	}
 	if hold.APIKeyID != nil && charge > 0 {
 		remaining, err := remainingKeySpend(ctx, tx, *hold.APIKeyID, hold.WalletID, hold.CreatedAt, hold.ID)
@@ -473,6 +501,7 @@ func settleHoldTx(ctx context.Context, tx pgx.Tx, hold *WalletHold, charge int64
 		}
 		charge = min(charge, remaining)
 	}
+	undercollected := max(0, intendedCharge-charge)
 	newBalance := balance - charge
 
 	if _, err := tx.Exec(ctx, `
@@ -483,15 +512,23 @@ func settleHoldTx(ctx context.Context, tx pgx.Tx, hold *WalletHold, charge int64
 		return fmt.Errorf("update wallet on settle: %w", err)
 	}
 
-	if charge > 0 {
+	if charge > 0 || undercollected > 0 {
+		ledgerMeta := []byte("{}")
+		if undercollected > 0 {
+			ledgerMeta, _ = json.Marshal(map[string]any{
+				"intended_charge_nano_usd": intendedCharge,
+				"actual_charge_nano_usd":   charge,
+				"undercollected_nano_usd":  undercollected,
+			})
+		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO ledger_entries (
 				id, wallet_id, workspace_id, app_id, user_id,
 				entry_type, amount_nano_usd, balance_after_nano_usd,
 				idempotency_key, reference_type, reference_id, metadata
-			) VALUES ($1,$2,$3,$4,$5,'settle',$6,$7,$8,'wallet_hold',$9,'{}'::jsonb)
+			) VALUES ($1,$2,$3,$4,$5,'settle',$6,$7,$8,'wallet_hold',$9,$10)
 		`, uuid.New(), hold.WalletID, hold.WorkspaceID, hold.AppID, hold.UserID,
-			-charge, newBalance, idempotencyKey, hold.ID.String(),
+			-charge, newBalance, idempotencyKey, hold.ID.String(), ledgerMeta,
 		); err != nil {
 			return fmt.Errorf("insert settle ledger entry: %w", err)
 		}
@@ -499,10 +536,14 @@ func settleHoldTx(ctx context.Context, tx pgx.Tx, hold *WalletHold, charge int64
 
 	if err := tx.QueryRow(ctx, `
 		UPDATE wallet_holds
-		SET status = 'settled', pending_charge_nano_usd = NULL, actual_nano_usd = $2, settled_at = NOW(), updated_at = NOW()
+		SET status = 'settled', pending_charge_nano_usd = NULL,
+			intended_charge_nano_usd = $2, actual_nano_usd = $3, undercollected_nano_usd = $4,
+			settled_at = NOW(), updated_at = NOW()
 		WHERE id = $1
-		RETURNING actual_nano_usd, status, settled_at
-	`, hold.ID, charge).Scan(&hold.ActualNanoUSD, &hold.Status, &hold.SettledAt); err != nil {
+		RETURNING intended_charge_nano_usd, actual_nano_usd, undercollected_nano_usd, status, settled_at
+	`, hold.ID, intendedCharge, charge, undercollected).Scan(
+		&hold.IntendedChargeNanoUSD, &hold.ActualNanoUSD, &hold.UndercollectedNanoUSD, &hold.Status, &hold.SettledAt,
+	); err != nil {
 		return fmt.Errorf("mark hold settled: %w", err)
 	}
 	return nil
@@ -710,16 +751,27 @@ func (l *Ledger) ReconcileWallet(ctx context.Context, walletID uuid.UUID) error 
 
 const walletHoldColumns = `id, wallet_id, workspace_id, app_id, user_id,
 	hold_type, idempotency_key, reserved_nano_usd, consumed_nano_usd,
-	actual_nano_usd, status, expires_at, settled_at, created_at, api_key_id, pending_charge_nano_usd`
+	intended_charge_nano_usd, actual_nano_usd, undercollected_nano_usd,
+	pinned_pricing, status, expires_at, settled_at, created_at, api_key_id, pending_charge_nano_usd`
 
 func scanWalletHold(row pgx.Row) (WalletHold, error) {
-	var hold WalletHold
+	var (
+		hold        WalletHold
+		pinnedBytes []byte
+	)
 	err := row.Scan(
 		&hold.ID, &hold.WalletID, &hold.WorkspaceID, &hold.AppID, &hold.UserID,
 		&hold.HoldType, &hold.IdempotencyKey, &hold.ReservedNanoUSD, &hold.ConsumedNanoUSD,
-		&hold.ActualNanoUSD, &hold.Status, &hold.ExpiresAt, &hold.SettledAt, &hold.CreatedAt,
+		&hold.IntendedChargeNanoUSD, &hold.ActualNanoUSD, &hold.UndercollectedNanoUSD,
+		&pinnedBytes, &hold.Status, &hold.ExpiresAt, &hold.SettledAt, &hold.CreatedAt,
 		&hold.APIKeyID, &hold.pendingCharge,
 	)
+	if err == nil && len(pinnedBytes) > 0 {
+		var snap PricingSnapshot
+		if json.Unmarshal(pinnedBytes, &snap) == nil {
+			hold.PinnedPricing = &snap
+		}
+	}
 	return hold, err
 }
 

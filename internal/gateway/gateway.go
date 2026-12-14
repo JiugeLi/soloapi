@@ -475,11 +475,13 @@ func (h *Handler) dispatchModel(
 	hasTask := taskID != uuid.Nil
 
 	var hold billing.WalletHold
+	effCap := target.Capability
 	if !hasTask {
 		reserveAmt := target.Capability.UnitPriceNanoUSD
 		if reserveAmt <= 0 {
 			reserveAmt = defaultModelReserveNanoUSD
 		}
+		pinned := snapshotForCapability(target.Capability)
 		hold, err = h.ledger.Reserve(r.Context(), billing.ReserveInput{
 			APIKeyID:       p.APIKeyID,
 			WorkspaceID:    p.WorkspaceID,
@@ -487,7 +489,8 @@ func (h *Handler) dispatchModel(
 			UserID:         p.UserID,
 			HoldType:       billing.HoldRequest,
 			AmountNanoUSD:  reserveAmt,
-			IdempotencyKey: "reserve:" + uuid.NewString(),
+			IdempotencyKey: requestReserveIdempotencyKey(r, p),
+			PinnedPricing:  &pinned,
 		})
 		if err != nil {
 			if !writeReserveBudgetError(w, err) {
@@ -495,6 +498,7 @@ func (h *Handler) dispatchModel(
 			}
 			return
 		}
+		effCap = applyPinnedPricing(effCap, hold.PinnedPricing)
 		stopLease := h.ledger.KeepRequestHoldAlive(r.Context(), hold.ID)
 		defer stopLease()
 	}
@@ -588,7 +592,7 @@ func (h *Handler) dispatchModel(
 		if lastErr != nil {
 			msg = lastErr.Error()
 		}
-		h.enqueueLog(p, reqID, taskID, target.Capability, usedCand.ProviderSlug, http.StatusBadGateway, start, 0, 0, 0, 0, 0, msg)
+		h.enqueueLog(p, reqID, taskID, effCap, usedCand.ProviderSlug, http.StatusBadGateway, start, 0, 0, 0, 0, 0, 0, msg)
 		httpx.WriteError(w, http.StatusBadGateway, "upstream_error", msg)
 		return
 	}
@@ -609,7 +613,7 @@ func (h *Handler) dispatchModel(
 	if isStream && resp.StatusCode < 400 && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
 		w.Header().Add("Trailer", "X-SoloAPI-Stream-Error")
 		usage, streamErr := protocol.BridgeSSE(w, resp.StatusCode, resp.Body, usedProto, clientProto, slug)
-		billingErr := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, target.Capability, usedCand, resp.StatusCode, start, ttfbMS, usage, true, streamErr)
+		billingErr := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, resp.StatusCode, start, ttfbMS, usage, true, streamErr)
 		switch {
 		case billingErr != nil:
 			_, code := gatewayResultError(billingErr)
@@ -625,7 +629,7 @@ func (h *Handler) dispatchModel(
 		if !hasTask {
 			h.releaseRequestHold(reqID, hold.ID)
 		}
-		h.enqueueLog(p, reqID, taskID, target.Capability, usedCand.ProviderSlug, http.StatusBadGateway, start, ttfbMS, 0, 0, 0, 0, readErr.Error())
+		h.enqueueLog(p, reqID, taskID, effCap, usedCand.ProviderSlug, http.StatusBadGateway, start, ttfbMS, 0, 0, 0, 0, 0, readErr.Error())
 		httpx.WriteError(w, http.StatusBadGateway, "upstream_read_error", readErr.Error())
 		return
 	}
@@ -642,7 +646,7 @@ func (h *Handler) dispatchModel(
 		}
 	}
 
-	if err := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, target.Capability, usedCand, resp.StatusCode, start, ttfbMS, usage, true, nil); err != nil {
+	if err := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, resp.StatusCode, start, ttfbMS, usage, true, nil); err != nil {
 		writeGatewayResultError(w, err)
 		return
 	}
@@ -740,7 +744,9 @@ func (h *Handler) dispatchNonModel(w http.ResponseWriter, r *http.Request, p aut
 	hasTask := taskID != uuid.Nil
 
 	var hold billing.WalletHold
+	effCap := target.Capability
 	if isBillable && !hasTask && target.Capability.UnitPriceNanoUSD > 0 {
+		pinned := snapshotForCapability(target.Capability)
 		hold, err = h.ledger.Reserve(r.Context(), billing.ReserveInput{
 			APIKeyID:       p.APIKeyID,
 			WorkspaceID:    p.WorkspaceID,
@@ -748,7 +754,8 @@ func (h *Handler) dispatchNonModel(w http.ResponseWriter, r *http.Request, p aut
 			UserID:         p.UserID,
 			HoldType:       billing.HoldRequest,
 			AmountNanoUSD:  target.Capability.UnitPriceNanoUSD,
-			IdempotencyKey: "reserve:" + uuid.NewString(),
+			IdempotencyKey: requestReserveIdempotencyKey(r, p),
+			PinnedPricing:  &pinned,
 		})
 		if err != nil {
 			if !writeReserveBudgetError(w, err) {
@@ -756,6 +763,7 @@ func (h *Handler) dispatchNonModel(w http.ResponseWriter, r *http.Request, p aut
 			}
 			return
 		}
+		effCap = applyPinnedPricing(effCap, hold.PinnedPricing)
 		stopLease := h.ledger.KeepRequestHoldAlive(r.Context(), hold.ID)
 		defer stopLease()
 	}
@@ -812,7 +820,7 @@ func (h *Handler) dispatchNonModel(w http.ResponseWriter, r *http.Request, p aut
 		if lastErr != nil {
 			msg = lastErr.Error()
 		}
-		h.enqueueLog(p, reqID, taskID, target.Capability, usedCand.ProviderSlug, http.StatusBadGateway, start, 0, 0, 0, 0, 0, msg)
+		h.enqueueLog(p, reqID, taskID, effCap, usedCand.ProviderSlug, http.StatusBadGateway, start, 0, 0, 0, 0, 0, 0, msg)
 		httpx.WriteError(w, http.StatusBadGateway, "upstream_error", msg)
 		return
 	}
@@ -829,7 +837,7 @@ func (h *Handler) dispatchNonModel(w http.ResponseWriter, r *http.Request, p aut
 	}
 
 	w.Header().Set("X-Request-Id", reqID)
-	if err := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, target.Capability, usedCand, resp.StatusCode, start, ttfbMS, protocol.Usage{}, isBillable, nil); err != nil {
+	if err := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, resp.StatusCode, start, ttfbMS, protocol.Usage{}, isBillable, nil); err != nil {
 		writeGatewayResultError(w, err)
 		return
 	}
@@ -845,7 +853,9 @@ func (h *Handler) dispatchNonModel(w http.ResponseWriter, r *http.Request, p aut
 
 }
 
-func calcTokenAmountNanoUSD(u protocol.Usage, inPrice, outPrice, cacheReadPrice, cacheWritePrice int64) int64 {
+// CalcTokenAmountNanoUSD computes total token charge/cost using cache-read/cache-write
+// subset subtraction and truncating integer nano-USD arithmetic (per 1M tokens).
+func CalcTokenAmountNanoUSD(u protocol.Usage, inPrice, outPrice, cacheReadPrice, cacheWritePrice int64) int64 {
 	var cacheReadTok, cacheWriteTok int
 	if cacheReadPrice > 0 {
 		cacheReadTok = min(u.CacheReadTokens, u.InputTokens)
@@ -859,6 +869,39 @@ func calcTokenAmountNanoUSD(u protocol.Usage, inPrice, outPrice, cacheReadPrice,
 		int64(cacheReadTok)*cacheReadPrice +
 		int64(cacheWriteTok)*cacheWritePrice +
 		int64(u.OutputTokens)*outPrice) / 1_000_000
+}
+
+func snapshotForCapability(c capability.Capability) billing.PricingSnapshot {
+	return billing.PricingSnapshot{
+		Kind:                   c.Kind,
+		PricingUnit:            c.PricingUnit,
+		InputPriceNanoUSD:      c.InputPriceNanoUSD,
+		OutputPriceNanoUSD:     c.OutputPriceNanoUSD,
+		CacheReadPriceNanoUSD:  c.CacheReadPriceNanoUSD,
+		CacheWritePriceNanoUSD: c.CacheWritePriceNanoUSD,
+		UnitPriceNanoUSD:       c.UnitPriceNanoUSD,
+		ProcurementNanoUSD:     c.ProcurementNanoUSD,
+	}
+}
+
+func applyPinnedPricing(c capability.Capability, snap *billing.PricingSnapshot) capability.Capability {
+	if snap == nil {
+		return c
+	}
+	c.InputPriceNanoUSD = snap.InputPriceNanoUSD
+	c.OutputPriceNanoUSD = snap.OutputPriceNanoUSD
+	c.CacheReadPriceNanoUSD = snap.CacheReadPriceNanoUSD
+	c.CacheWritePriceNanoUSD = snap.CacheWritePriceNanoUSD
+	c.UnitPriceNanoUSD = snap.UnitPriceNanoUSD
+	c.ProcurementNanoUSD = snap.ProcurementNanoUSD
+	return c
+}
+
+func requestReserveIdempotencyKey(r *http.Request, p auth.Principal) string {
+	if raw := strings.TrimSpace(r.Header.Get("Idempotency-Key")); raw != "" {
+		return fmt.Sprintf("reserve:%s:%s:%s:%s", p.WorkspaceID, p.AppID, p.UserID, raw)
+	}
+	return "reserve:" + uuid.NewString()
 }
 
 var errMissingUsage = errors.New("upstream did not report token usage")
@@ -893,19 +936,19 @@ func (h *Handler) finalizeBillingAndLog(
 				if !usage.Reported {
 					usageErr = errMissingUsage
 				}
-				charge = calcTokenAmountNanoUSD(usage, capItem.InputPriceNanoUSD, capItem.OutputPriceNanoUSD, capItem.CacheReadPriceNanoUSD, capItem.CacheWritePriceNanoUSD)
+				charge = CalcTokenAmountNanoUSD(usage, capItem.InputPriceNanoUSD, capItem.OutputPriceNanoUSD, capItem.CacheReadPriceNanoUSD, capItem.CacheWritePriceNanoUSD)
 			} else if streamErr == nil {
 				charge = capItem.UnitPriceNanoUSD
 			}
 			if usedCand.ProcurementInputNanoUSD > 0 || usedCand.ProcurementOutputNanoUSD > 0 || usedCand.ProcurementCacheReadNanoUSD > 0 || usedCand.ProcurementCacheWriteNanoUSD > 0 {
-				cost = calcTokenAmountNanoUSD(usage, usedCand.ProcurementInputNanoUSD, usedCand.ProcurementOutputNanoUSD, usedCand.ProcurementCacheReadNanoUSD, usedCand.ProcurementCacheWriteNanoUSD)
+				cost = CalcTokenAmountNanoUSD(usage, usedCand.ProcurementInputNanoUSD, usedCand.ProcurementOutputNanoUSD, usedCand.ProcurementCacheReadNanoUSD, usedCand.ProcurementCacheWriteNanoUSD)
 			} else if capItem.ProcurementNanoUSD > 0 {
 				cost = (int64(inTok+outTok) * capItem.ProcurementNanoUSD) / 1_000_000
 			}
 		}
 	}
 
-	actual, err := h.settleCharge(reqID, taskID, holdID, capItem, usage, charge, cost)
+	actual, undercollected, err := h.settleCharge(reqID, taskID, holdID, capItem, usage, charge, cost)
 	var logErrors []error
 	if streamErr != nil {
 		logErrors = append(logErrors, fmt.Errorf("upstream stream incomplete: %w", streamErr))
@@ -916,8 +959,8 @@ func (h *Handler) finalizeBillingAndLog(
 	if err != nil {
 		logErrors = append(logErrors, fmt.Errorf("billing settlement: %w", err))
 		slog.Error("gateway billing settlement failed", "request_id", reqID, "task_id", taskID, "hold_id", holdID, "error", err)
-	} else if actual < charge {
-		logErrors = append(logErrors, fmt.Errorf("charge capped at %d of %d nano-USD", actual, charge))
+	} else if undercollected > 0 {
+		logErrors = append(logErrors, fmt.Errorf("charge capped at %d of %d nano-USD (undercollected %d)", actual, charge, undercollected))
 	}
 	resultErr := errors.Join(err, usageErr)
 	if resultErr != nil && streamErr == nil {
@@ -927,11 +970,11 @@ func (h *Handler) finalizeBillingAndLog(
 	if logErr := errors.Join(logErrors...); logErr != nil {
 		message = logErr.Error()
 	}
-	h.enqueueLog(p, reqID, taskID, capItem, usedCand.ProviderSlug, statusCode, start, ttfbMS, inTok, outTok, actual, cost, message)
+	h.enqueueLog(p, reqID, taskID, capItem, usedCand.ProviderSlug, statusCode, start, ttfbMS, inTok, outTok, actual, undercollected, cost, message)
 	return resultErr
 }
 
-func (h *Handler) settleCharge(reqID string, taskID, holdID uuid.UUID, capItem capability.Capability, usage protocol.Usage, charge, cost int64) (int64, error) {
+func (h *Handler) settleCharge(reqID string, taskID, holdID uuid.UUID, capItem capability.Capability, usage protocol.Usage, charge, cost int64) (int64, int64, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if taskID != uuid.Nil && charge > 0 {
@@ -954,12 +997,12 @@ func (h *Handler) settleCharge(reqID string, taskID, holdID uuid.UUID, capItem c
 			Units:          units,
 		})
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
-		return charge, nil
+		return charge, 0, nil
 	}
 	if holdID == uuid.Nil {
-		return 0, nil
+		return 0, 0, nil
 	}
 
 	settled, err := h.ledger.SettleRequestHold(ctx, holdID, charge)
@@ -968,9 +1011,9 @@ func (h *Handler) settleCharge(reqID string, taskID, holdID uuid.UUID, capItem c
 		settled, err = h.ledger.SettleRequestHold(ctx, holdID, charge)
 	}
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return settled.ActualNanoUSD, nil
+	return settled.ActualNanoUSD, settled.UndercollectedNanoUSD, nil
 }
 
 func (h *Handler) releaseRequestHold(reqID string, holdID uuid.UUID) {
@@ -1066,7 +1109,7 @@ func (h *Handler) enqueueLog(
 	statusCode int,
 	start time.Time,
 	ttfbMS, inTok, outTok int,
-	chargeNano, costNano int64,
+	chargeNano, undercollectedNano, costNano int64,
 	errMsg string,
 ) {
 	if h.logger == nil {
@@ -1079,23 +1122,24 @@ func (h *Handler) enqueueLog(
 		taskStr = taskID.String()
 	}
 	h.logger.Enqueue(analytics.RequestLog{
-		RequestID:      reqID,
-		WorkspaceID:    p.WorkspaceID,
-		AppID:          p.AppID,
-		UserID:         &uid,
-		APIKeyID:       &kid,
-		TaskID:         taskStr,
-		CapabilityKind: capItem.Kind,
-		CapabilitySlug: capItem.Slug,
-		ProviderSlug:   providerSlug,
-		StatusCode:     statusCode,
-		LatencyMS:      int(time.Since(start).Milliseconds()),
-		TTFBMS:         ttfbMS,
-		InputTokens:    inTok,
-		OutputTokens:   outTok,
-		ChargeNanoUSD:  chargeNano,
-		CostNanoUSD:    costNano,
-		ErrorMessage:   errMsg,
+		RequestID:             reqID,
+		WorkspaceID:           p.WorkspaceID,
+		AppID:                 p.AppID,
+		UserID:                &uid,
+		APIKeyID:              &kid,
+		TaskID:                taskStr,
+		CapabilityKind:        capItem.Kind,
+		CapabilitySlug:        capItem.Slug,
+		ProviderSlug:          providerSlug,
+		StatusCode:            statusCode,
+		LatencyMS:             int(time.Since(start).Milliseconds()),
+		TTFBMS:                ttfbMS,
+		InputTokens:           inTok,
+		OutputTokens:          outTok,
+		ChargeNanoUSD:         chargeNano,
+		UndercollectedNanoUSD: undercollectedNano,
+		CostNanoUSD:           costNano,
+		ErrorMessage:          errMsg,
 	})
 }
 
