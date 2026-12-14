@@ -28,6 +28,7 @@ import (
 	"github.com/JiugeLi/soloapi/internal/capability"
 	"github.com/JiugeLi/soloapi/internal/gateway/protocol"
 	"github.com/JiugeLi/soloapi/internal/httpx"
+	"github.com/JiugeLi/soloapi/internal/redisx"
 )
 
 const (
@@ -80,6 +81,13 @@ func NewHandler(pool *pgxpool.Pool, store *capability.Store, ledger *billing.Led
 		negCache:      NewProtocolNegativeCache(),
 		client:        &http.Client{Transport: transport},
 		signingSecret: signingSecret,
+	}
+}
+
+// SetRedis enables shared atomic rate limiting using Redis with automatic local fallback.
+func (h *Handler) SetRedis(rc *redisx.Client) {
+	if h != nil && h.limiter != nil {
+		h.limiter.SetRedis(rc)
 	}
 }
 

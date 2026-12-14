@@ -24,6 +24,7 @@ import (
 	"github.com/JiugeLi/soloapi/internal/gateway"
 	"github.com/JiugeLi/soloapi/internal/httpx"
 	"github.com/JiugeLi/soloapi/internal/payment"
+	"github.com/JiugeLi/soloapi/internal/redisx"
 	"github.com/JiugeLi/soloapi/migrations"
 )
 
@@ -69,6 +70,21 @@ func main() {
 		analyticsWriter.RunRollupScheduler(ctx)
 	}()
 	gatewayHandler := gateway.NewHandler(pool, capStore, ledger, analyticsWriter, cfg.MasterEncryptionKey)
+	if cfg.RedisURL != "" {
+		rc, err := redisx.NewClientLazy(cfg.RedisURL)
+		if err != nil {
+			slog.Warn("invalid REDIS_URL; continuing in single-instance memory mode", "error", err)
+		} else {
+			defer rc.Close()
+			if pErr := rc.Ping(ctx); pErr != nil {
+				slog.Warn("redis unreachable at startup; running with resilient PostgreSQL/memory fallback", "error", pErr)
+			} else {
+				slog.Info("redis optional acceleration enabled")
+			}
+			capStore.SetRedis(rc)
+			gatewayHandler.SetRedis(rc)
+		}
+	}
 	videoDone := make(chan struct{})
 	go func() {
 		defer close(videoDone)

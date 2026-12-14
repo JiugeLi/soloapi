@@ -16,6 +16,7 @@ type Config struct {
 	Port                string
 	PublicOrigin        string
 	DatabaseURL         string
+	RedisURL            string
 	MasterEncryptionKey []byte
 	SMTPHost            string
 	SMTPPort            string
@@ -55,6 +56,7 @@ func Load() (Config, error) {
 		Port:                port,
 		PublicOrigin:        publicOrigin,
 		DatabaseURL:         dbURL,
+		RedisURL:            getEnv("REDIS_URL", ""),
 		MasterEncryptionKey: masterKey,
 		SMTPHost:            getEnv("SMTP_HOST", ""),
 		SMTPPort:            getEnv("SMTP_PORT", "587"),

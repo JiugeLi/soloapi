@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/JiugeLi/soloapi/internal/db"
+	"github.com/JiugeLi/soloapi/internal/redisx"
 )
 
 var (
@@ -141,6 +143,7 @@ type cachedModels struct {
 type Store struct {
 	pool      *pgxpool.Pool
 	masterKey []byte
+	redis     *redisx.Client
 
 	mu                   sync.RWMutex
 	routeCache           map[string]cachedTarget
@@ -148,6 +151,7 @@ type Store struct {
 	cooldowns            map[uuid.UUID]time.Time
 	credentialRotation   map[uuid.UUID]*credentialRotation
 	routeCacheGeneration uint64
+	lastEpoch            string
 }
 
 // NewStore creates a capability Store.
@@ -162,12 +166,99 @@ func NewStore(pool *pgxpool.Pool, masterKey []byte) *Store {
 	}
 }
 
+// SetRedis configures optional Redis cache-epoch invalidation and cooldown sync.
+func (s *Store) SetRedis(rc *redisx.Client) {
+	s.mu.Lock()
+	s.redis = rc
+	s.mu.Unlock()
+}
+
 func (s *Store) invalidateCache() {
 	s.mu.Lock()
 	s.routeCache = make(map[string]cachedTarget)
 	s.routeCacheGeneration++
 	s.modelCache = make(map[uuid.UUID]cachedModels)
+	rc := s.redis
 	s.mu.Unlock()
+
+	if rc != nil {
+		rctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		epoch, err := rc.Incr(rctx, "soloapi:cap:v1:epoch")
+		cancel()
+		if err == nil {
+			s.mu.Lock()
+			s.lastEpoch = strconv.FormatInt(epoch, 10)
+			s.mu.Unlock()
+		}
+	}
+}
+
+func (s *Store) syncCacheEpoch(ctx context.Context) {
+	s.mu.RLock()
+	rc := s.redis
+	last := s.lastEpoch
+	s.mu.RUnlock()
+	if rc == nil {
+		return
+	}
+	rctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	val, ok, err := rc.Get(rctx, "soloapi:cap:v1:epoch")
+	cancel()
+	if err != nil || !ok || val == "" || val == last {
+		return
+	}
+	s.mu.Lock()
+	if val != s.lastEpoch {
+		s.routeCache = make(map[string]cachedTarget)
+		s.routeCacheGeneration++
+		s.modelCache = make(map[uuid.UUID]cachedModels)
+		s.lastEpoch = val
+	}
+	s.mu.Unlock()
+}
+
+func (s *Store) redisCooldownUntil(ctx context.Context, providerID uuid.UUID) (time.Time, bool) {
+	s.mu.RLock()
+	rc := s.redis
+	s.mu.RUnlock()
+	if rc == nil {
+		return time.Time{}, false
+	}
+	rctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	val, ok, err := rc.Get(rctx, "soloapi:cap:v1:cooldown:"+providerID.String())
+	cancel()
+	if err != nil || !ok {
+		return time.Time{}, false
+	}
+	ns, err := strconv.ParseInt(val, 10, 64)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return time.Unix(0, ns), true
+}
+
+func (s *Store) setRedisCooldown(providerID uuid.UUID, until time.Time, d time.Duration) {
+	s.mu.RLock()
+	rc := s.redis
+	s.mu.RUnlock()
+	if rc == nil {
+		return
+	}
+	rctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	_ = rc.SetEX(rctx, "soloapi:cap:v1:cooldown:"+providerID.String(), strconv.FormatInt(until.UnixNano(), 10), d+time.Second)
+	cancel()
+}
+
+func (s *Store) clearRedisCooldown(providerID uuid.UUID) {
+	s.mu.RLock()
+	rc := s.redis
+	s.mu.RUnlock()
+	if rc == nil {
+		return
+	}
+	rctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	_ = rc.Del(rctx, "soloapi:cap:v1:cooldown:"+providerID.String())
+	cancel()
 }
 
 // CreateProviderInput defines parameters to register an upstream provider and optional secret.
@@ -721,6 +812,7 @@ func (s *Store) ListAppBindings(ctx context.Context, workspaceID, appID uuid.UUI
 
 // ListSoloAutoModels returns enabled model capabilities for an app that have a solo_auto_tier assigned.
 func (s *Store) ListSoloAutoModels(ctx context.Context, workspaceID, appID uuid.UUID) ([]Capability, error) {
+	s.syncCacheEpoch(ctx)
 	s.mu.RLock()
 	if cached, ok := s.modelCache[appID]; ok && time.Now().Before(cached.expiresAt) {
 		s.mu.RUnlock()
@@ -778,6 +870,7 @@ func (s *Store) ListSoloAutoModels(ctx context.Context, workspaceID, appID uuid.
 // ResolveRoutes loads the capability, checks app access binding, and returns healthy upstream routes.
 // Uses L1 cache for DB lookups and filters out providers in active cooldown.
 func (s *Store) ResolveRoutes(ctx context.Context, workspaceID, appID uuid.UUID, kind, slug string) (ResolvedTarget, error) {
+	s.syncCacheEpoch(ctx)
 	cacheKey := fmt.Sprintf("%s:%s:%s:%s", workspaceID, appID, kind, slug)
 
 	var target ResolvedTarget
@@ -803,6 +896,12 @@ func (s *Store) ResolveRoutes(ctx context.Context, workspaceID, appID uuid.UUID,
 
 	// Annotate cooldown state on candidates; callers prioritize healthy routes and use cooling ones as last resort.
 	now := time.Now()
+	redisCooling := make(map[uuid.UUID]bool, len(target.Candidates))
+	for _, c := range target.Candidates {
+		if until, ok := s.redisCooldownUntil(ctx, c.ProviderID); ok && now.Before(until) {
+			redisCooling[c.ProviderID] = true
+		}
+	}
 	s.mu.RLock()
 	annotated := make([]RouteCandidate, 0, len(target.Candidates))
 	for _, c := range target.Candidates {
@@ -817,6 +916,8 @@ func (s *Store) ResolveRoutes(ctx context.Context, workspaceID, appID uuid.UUID,
 		if until, cooling := s.cooldowns[c.ProviderID]; cooling && now.Before(until) {
 			c.IsCooldown = true
 		} else if c.CooldownUntil != nil && now.Before(*c.CooldownUntil) {
+			c.IsCooldown = true
+		} else if redisCooling[c.ProviderID] {
 			c.IsCooldown = true
 		}
 		annotated = append(annotated, c)
@@ -935,6 +1036,7 @@ func (s *Store) MarkProviderCooldown(ctx context.Context, providerID uuid.UUID, 
 	s.mu.Lock()
 	s.cooldowns[providerID] = until
 	s.mu.Unlock()
+	s.setRedisCooldown(providerID, until, d)
 
 	_, _ = s.pool.Exec(ctx, `
 		UPDATE providers SET health_status = 'cooldown', cooldown_until = $2, updated_at = NOW()
@@ -959,6 +1061,7 @@ func (s *Store) ResetProviderCooldown(ctx context.Context, workspaceID, provider
 	delete(s.cooldowns, providerID)
 	delete(s.credentialRotation, providerID)
 	s.mu.Unlock()
+	s.clearRedisCooldown(providerID)
 	s.invalidateCache()
 	return nil
 }
@@ -976,6 +1079,7 @@ func (s *Store) DeleteProvider(ctx context.Context, workspaceID, providerID uuid
 	delete(s.credentialRotation, providerID)
 	delete(s.cooldowns, providerID)
 	s.mu.Unlock()
+	s.clearRedisCooldown(providerID)
 	s.invalidateCache()
 	return nil
 }
@@ -1194,6 +1298,7 @@ func (s *Store) TestProvider(ctx context.Context, workspaceID, providerID uuid.U
 	s.mu.Lock()
 	delete(s.cooldowns, providerID)
 	s.mu.Unlock()
+	s.clearRedisCooldown(providerID)
 	_, _ = s.pool.Exec(ctx, `
 		UPDATE providers
 		SET health_status = 'healthy',

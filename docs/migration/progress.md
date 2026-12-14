@@ -36,15 +36,33 @@
 - **OPS-03 (`OPS-03a..c`)** — Verified against local PostgreSQL `soloapi_test` (`internal/account/handler.go`, `internal/account/sample_app_test.go`, `web/app/pages/admin/workspaces.vue`, `cmd/cli/main.go`, `cmd/cli/main_test.go`: app update/enable/disable, runtime token issuance & rotation invalidating old tokens, E2E sample app user registration -> credit -> reserve/settle/release -> gateway attribution -> disable block, and full CLI parity across text/image/audio/video/auth/product/ops).
 - **OBS-01 (`OBS-01a..c`)** — Verified against local PostgreSQL `soloapi_test` (`migrations/0013_analytics_rollups_and_outbox.sql`, `internal/analytics/{analytics,rollups,analytics_test}.go`, `internal/account/handler.go`, `cmd/server/main.go`, `web/app/pages/admin/index.vue`: durable synchronous overflow + `request_log_outbox` replay with zero drops under saturation, idempotent `usage_hourly_rollups` rebuild reconciled against settled `ledger_entries`, and separated multi-currency gross/refund/net revenue reporting with documented formulas).
 - **OBS-02 (`OBS-02a..c` Verified; `OBS-02d` Implemented, verification pending)** — Verified against local PostgreSQL `soloapi_test` (`migrations/0014_request_log_indexes_and_captures.sql`, `internal/analytics/{logs_query,capture,logs_capture_test}.go`, `internal/gateway/{gateway,settings}.go`, `web/app/pages/{admin/logs,portal/logs,admin/settings}.vue`: composite indexes, server-side filters/pagination past 200 rows, redacted tenant-scoped CSV/JSONL exports, opt-in session capture off by default with redaction/retention/permissions, and `AbortController` + monotonic `requestSeq` UI guard awaiting Playwright check in Step 4).
+- **RED-01 (`RED-01a..c`)** — Verified against local PostgreSQL `soloapi_test` and in-process RESP2 Redis test server (`internal/redisx/{client,testserver,redisx_test}.go`, `internal/config/config.go`, `internal/gateway/{ratelimit,gateway,redis_test}.go`, `internal/capability/capability.go`, `cmd/server/main.go`, `deploy/docker-compose.yml`, `.env.example`: optional `REDIS_URL`, single-instance fallback without Redis, two-instance atomic RPM rate limiting, cross-instance cache epoch invalidation & provider cooldown sync, strict PostgreSQL-authoritative API key revocation and hard daily spend caps during Redis outage, and seamless recovery on Redis restart).
 
 ### Matrix Counts
-- **Verified**: 51 (`PAY-01a..f`, `PAY-02a..f`, `TEN-01a..d`, `DEP-01a..c`, `LED-01a..d`, `GW-01a..e`, `GW-02a..e`, `OPS-01a..d`, `OPS-02a..e`, `OPS-03a..c`, `OBS-01a..c`, `OBS-02a..c`)
+- **Verified**: 54 (`PAY-01a..f`, `PAY-02a..f`, `TEN-01a..d`, `DEP-01a..c`, `LED-01a..d`, `GW-01a..e`, `GW-02a..e`, `OPS-01a..d`, `OPS-02a..e`, `OPS-03a..c`, `OBS-01a..c`, `OBS-02a..c`, `RED-01a..c`)
 - **Implemented, verification pending**: 2 (`TEN-01e`, `OBS-02d` — pending Playwright checks in `UI-01b`)
-- **Open**: 6
+- **Open**: 3
 - **Blocked**: 0
 - **Excluded with reason**: 8
 
 ## Verification Log
+### Phase 4 — RED-01
+- `go vet ./...`: passed (exit 0)
+- `TEST_DATABASE_URL="postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_test?sslmode=disable" go test -race -p 1 -count=1 ./...`:
+  - `cmd/cli`: pass (`1.040s`)
+  - `cmd/server`: pass (`2.239s`)
+  - `internal/account`: pass (`16.771s`)
+  - `internal/analytics`: pass (`5.957s`)
+  - `internal/auth`: pass (`7.815s`)
+  - `internal/billing`: pass (`4.333s`)
+  - `internal/capability`: pass (`4.067s`)
+  - `internal/deploy`: pass (`6.619s`)
+  - `internal/gateway`: pass (`31.519s`)
+  - `internal/gateway/protocol`: pass (`1.025s`)
+  - `internal/payment`: pass (`14.580s`)
+  - `internal/redisx`: pass (`1.019s`)
+- `cd web && npm run typecheck && npm run generate`: passed (`8.92s` typecheck, `7.97s` generate, 22 routes)
+
 ### Phase 4 — OBS-02
 - `go vet ./...`: passed (exit 0)
 - `TEST_DATABASE_URL="postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_test?sslmode=disable" go test -race -p 1 -count=1 ./...`:
@@ -217,11 +235,12 @@
 - `b8dbb5b`: Phase 3B (`OPS-02e`) quota grants, membership plans, and Stripe/manual recurring subscriptions.
 - `ab408a9`: Phase 3B (`OPS-03`) app update/disable, runtime token rotation, sample app E2E attribution, and CLI command parity.
 - `e128d55`: Phase 4 (`OBS-01`) durable usage outbox, idempotent hourly rollups, and multi-currency financial reporting.
-- Pending OBS-02 commit (`migrations/0014_request_log_indexes_and_captures.sql`, `internal/analytics/`, `internal/gateway/`, `web/app/pages/{admin/logs,portal/logs,admin/settings}.vue`).
+- `564946d`: Phase 4 (`OBS-02`) indexed request log filtering, scoped export, and opt-in redacted session capture.
+- Pending RED-01 commit (`internal/redisx/`, `internal/config/config.go`, `internal/gateway/`, `internal/capability/capability.go`, `cmd/server/main.go`, `deploy/docker-compose.yml`, `.env.example`).
 
 ## Unresolved Issues & Sandbox Notes
 - Disposable local PostgreSQL `soloapi_test` is PostgreSQL 18.7; CI runs PostgreSQL 17.
 - Live Stripe / WeChat Pay / Cloudflare sandbox credentials are not configured in this local environment; Phase 1/2 provider flows were verified using local HTTP/crypto fixtures, with live external sandbox confirmation remaining in the manual sandbox checklist.
 
 ## Next ID
-- **RED-01** (`RED-01a..c`)
+- **UI-01 (`UI-01a..c`), `TEN-01e`, `OBS-02d`, CI & Docs**
