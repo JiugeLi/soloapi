@@ -62,6 +62,12 @@ func main() {
 	analyticsWriter := analytics.NewWriter(pool)
 	gatewayHandler := gateway.NewHandler(pool, capStore, ledger, analyticsWriter, cfg.MasterEncryptionKey)
 	paymentSvc := payment.NewService(pool, ledger, cfg.MasterEncryptionKey)
+	paymentSvc.SetPublicOrigin(cfg.PublicOrigin)
+	expiryDone := make(chan struct{})
+	go func() {
+		defer close(expiryDone)
+		paymentSvc.RunOrderExpiry(ctx)
+	}()
 	deploySvc := deploy.NewService(pool, cfg.MasterEncryptionKey, cfg.PublicOrigin, nil)
 
 	r := chi.NewRouter()
@@ -111,6 +117,7 @@ func main() {
 	}
 	analyticsWriter.Close(shutdownCtx)
 	<-recoveryDone
+	<-expiryDone
 }
 
 func corsMiddleware(next http.Handler) http.Handler {
@@ -119,7 +126,7 @@ func corsMiddleware(next http.Handler) http.Handler {
 		if origin != "" {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, x-api-key, Content-Type, X-SoloAPI-Workspace-Slug, X-SoloAPI-Task-Id, X-SoloAPI-App-Id, Mcp-Session-Id")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, x-api-key, Content-Type, X-SoloAPI-Workspace-Slug, X-SoloAPI-Task-Id, X-SoloAPI-App-Id, Mcp-Session-Id, Idempotency-Key")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, PUT, DELETE, OPTIONS")
 		}
 		if r.Method == http.MethodOptions {

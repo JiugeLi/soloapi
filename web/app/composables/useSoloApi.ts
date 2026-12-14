@@ -86,8 +86,24 @@ export function useSoloApi() {
   }
 
   function formatNanoUSD(nano: number | undefined | null, precision = 4): string {
-    const val = Number(nano || 0) / 1_000_000_000
-    return `$${val.toFixed(precision)}`
+    const raw = Number(nano || 0)
+    const val = Math.abs(raw) / 1_000_000_000
+    const formatted = `$${val.toFixed(precision)}`
+    return raw < 0 ? `-${formatted}` : formatted
+  }
+
+  function createOperationKey(prefix = 'op'): string {
+    const c = globalThis.crypto
+    if (typeof c?.randomUUID === 'function') {
+      return `${prefix}_${c.randomUUID()}`
+    }
+    if (typeof c?.getRandomValues === 'function') {
+      const bytes = new Uint8Array(16)
+      c.getRandomValues(bytes)
+      const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+      return `${prefix}_${hex}`
+    }
+    return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`
   }
 
   async function logout() {
@@ -107,6 +123,7 @@ export function useSoloApi() {
     api,
     hasPermission,
     formatNanoUSD,
+    createOperationKey,
     logout,
   }
 }

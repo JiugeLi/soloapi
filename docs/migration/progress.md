@@ -23,14 +23,36 @@
   - `npm run generate`: passed (`12.6s`, 22 static routes prerendered)
 
 ## Completed IDs
-- None yet (Phase 0 baseline & parity audit complete).
+- **PAY-01 (`PAY-01a..f`)** — Verified against local PostgreSQL `soloapi_test` + local Stripe/WeChat HTTP/crypto fixtures (`go vet ./...`, `go test -race -p 1 -count=1 ./...`, `cd web && npm run typecheck && npm run generate`).
+- **PAY-02 (`PAY-02a..f`)** — Verified against local PostgreSQL `soloapi_test` + local Stripe/WeChat HTTP/crypto fixtures (`go vet ./...`, `go test -race -p 1 -count=1 ./...`, `cd web && npm run typecheck && npm run generate`).
+
+### Matrix Counts
+- **Verified**: 12 (`PAY-01a..f`, `PAY-02a..f`)
+- **Implemented, verification pending**: 0
+- **Open**: 47
+- **Blocked**: 0
+- **Excluded with reason**: 8
+
+## Phase 1 Verification (`PAY-01`, `PAY-02`)
+- `go vet ./...`: passed (exit 0)
+- `TEST_DATABASE_URL="postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_test?sslmode=disable" go test -race -p 1 -count=1 ./...`:
+  - `cmd/cli`: pass (`1.026s`)
+  - `cmd/server`: pass (`2.217s`)
+  - `internal/account`: pass (`4.445s`)
+  - `internal/billing`: pass (`1.950s`)
+  - `internal/deploy`: pass (`2.804s`)
+  - `internal/gateway`: pass (`10.144s`)
+  - `internal/gateway/protocol`: pass (`1.021s`)
+  - `internal/payment`: pass (`12.088s`)
+- `cd web && npm run typecheck && npm run generate`: passed (`8.82s` typecheck, `8.45s` generate, 22 routes)
 
 ## Commits
-- Pending Phase 0 commit (`docs/migration/parity.md`, `docs/migration/progress.md`).
+- `c3db528`: Phase 0 parity matrix and progress tracking baseline (`docs/migration/parity.md`, `docs/migration/progress.md`).
+- Pending Phase 1 commit (`PAY-01`, `PAY-02`).
 
 ## Unresolved Issues & Sandbox Notes
 - Disposable local PostgreSQL `soloapi_test` is PostgreSQL 18.7; CI runs PostgreSQL 17.
-- Live Stripe / WeChat Pay / Cloudflare sandbox credentials are not configured in this local environment; automated tests will verify provider contracts with local cryptographic/HTTP fixtures and record live sandbox confirmation as pending external verification.
+- Live Stripe / WeChat Pay / Cloudflare sandbox credentials are not configured in this local environment; Phase 1 provider flows were verified using local Stripe HTTP fixtures and real WeChat Pay v3 RSA-2048 + AEAD-AES-256-GCM cryptography, with live external sandbox confirmation remaining in the manual sandbox checklist.
 
 ## Next ID
-- **PAY-01** (`PAY-01a..f`) and **PAY-02** (`PAY-02a..f`)
+- **TEN-01** (`TEN-01a..e`), **DEP-01** (`DEP-01a..c`), **LED-01** (`LED-01a..d`)
