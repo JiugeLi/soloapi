@@ -69,7 +69,7 @@ sequenceDiagram
 
 ## 产品目标与验收
 
-以下是开发验收目标。完成快速开始只能确认服务连通，付费交付还需单独验证。
+以下是开发验收目标。完成快速开始只能确认服务连通；`scripts/acceptance-smoke.sh` 会在一次性数据库上跑通一次真实付费交付。该脚本不产出文件，因此目标 1 中「取回有效结果」这一步仍需人工确认。
 
 1. **30 分钟内完成首次测试交付。** 准备好可运行的 Agent 和沙箱凭据，从安装前开始计时，记录新开发者完成初始化、获取测试权益、提交任务、取回有效结果和对账的全过程。记录失败和人工干预，区分开发者实测与脚本测试。
 2. **每一笔扣费都能解释。** 从测试订单或权益追溯到任务、各次调用、用量和最终账目。重放失败场景，验证重试不会重复扣费。缺失的上游成本标为未知。
@@ -209,15 +209,18 @@ API 密钥每日限额按预留发生时的 UTC 日期计算，包括进行中�
 
 ## 完整验证
 
-**仅使用可清空的独立测试数据库。** [浏览器测试](scripts/test-browser-e2e.mjs) 会级联清空数据表。请为以下示例单独创建空库 `soloapi_test`，安装 `psql` 和 Chrome 或 Chromium，必要时设置 `PLAYWRIGHT_CHROME_PATH`。确认集成测试实际执行并记录跳过项。浏览器测试覆盖初始化、导航和部分隔离场景，完整商业交付仍需另行对账。
+**仅使用可清空的独立测试数据库。** [浏览器测试](scripts/test-browser-e2e.mjs) 会级联清空数据表。请为以下示例单独创建空库 `soloapi_test`，安装 `psql` 和 Chrome 或 Chromium，必要时设置 `PLAYWRIGHT_CHROME_PATH`。确认集成测试实际执行并记录跳过项。浏览器测试覆盖初始化、导航和部分隔离场景，不对账商业交付；商业交付由下面的验收脚本覆盖。
 
 ```bash
 go version
 go vet ./...
 TEST_DATABASE_URL="postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_test?sslmode=disable" go test -race -p 1 -count=1 ./...
+SMOKE_DATABASE_URL="postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_smoke?sslmode=disable" ./scripts/acceptance-smoke.sh
 cd web
 npm ci
 npm run typecheck
 npm run generate
 TEST_DATABASE_URL="postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_test?sslmode=disable" npm run test:e2e
 ```
+
+`scripts/acceptance-smoke.sh` 会重置 `SMOKE_DATABASE_URL` 的 `public` schema，启动 mock 上游，走完首次交付链路：初始化、供应商、模型计价、路由、网关 Key、充值、一次缓冲调用，再建一个 TTL 为 2 秒的任务并发出两次子调用。以下任一项不成立即失败：响应头 `X-SoloAPI-Charge-Nano-USD` 与实际结算一致、每一步只扣款一次、2 秒 TTL 过后第二次子调用仍成功、`ENV=prod` 下忽略 `X-SoloAPI-Workspace-Slug`、注册时拒绝其他工作区的 `app_id`、钱包余额等于账本求和且 `reserved` 等于活跃 hold 之和。依赖 `go`、`psql`、`python3`、`curl`、`openssl`，约 20 秒，成功时输出 `RESULT: all acceptance checks passed`，并作为 CI 的 `smoke` job 运行。
