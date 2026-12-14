@@ -1,12 +1,60 @@
 # SoloAPI
 
-**Turn a working Agent into a paid, self-hosted product. Reuse the same infrastructure for your next App.**
+**English** · [简体中文](README.zh-CN.md)
 
-SoloAPI is an open-source Go, PostgreSQL and Nuxt UI platform for independent developers and small teams. Keep your own interface, Agent runtime, workflow and delivery rules. Use SoloAPI for shared access control, model routing, task budgets, usage accounting and operations.
+**Turn your Agent into a paid SaaS product. Reuse the same infrastructure for the next one.**
+
+SoloAPI is an open-source, self-hosted SaaS foundation for AI applications and Agent harnesses. Keep your existing Agent, workflow and user interface. SoloAPI brings together a model gateway, intelligent routing, capability management, orders, billing and operational analytics so you can launch multiple products without rebuilding those systems for each one.
+
+Your App controls orchestration. For a LangGraph workflow or a harness built around Pi, DeepSeek, OpenCode or Claude Code, connect at the App boundary through the gateway API or an external Agent endpoint. This approach keeps runtime-specific integration in your code. It does not assume a bundled adapter for each runtime.
+
+Use the **SoloAPI CLI** to check connectivity, try models, manage Apps and inspect usage. Run Core on your own infrastructure with Go and PostgreSQL or Docker Compose. Map custom domains to Workspaces and optionally publish Apps to Cloudflare Workers.
 
 [Run locally](#quick-start-local-development) · [Docker Compose](#quick-start-docker-compose) · [Verification](#full-verification-suite) · [Contributor and agent guide](AGENTS.md)
 
 > **Working on this repository with a coding agent?** Read [AGENTS.md](AGENTS.md) before editing. It defines the architecture, priority order, acceptance tests and handoff format. If your tool does not load repository instructions automatically, give it both files explicitly.
+
+## Architecture
+
+Each App decides how to complete a job. Apps share SoloAPI for access control, routing and accounting.
+
+```mermaid
+flowchart TD
+    A["Presentation App"] --> G["SoloAPI gateway · Auth and routing"]
+    B["Text App"] --> G
+    G --> U["Models, tools, MCP and external Agents"]
+    G --> L["Task budgets and settlement"]
+    C["Console and CLI"] --> M["Apps, orders and operations"]
+    L --> P[("PostgreSQL · Business data and ledger")]
+    M --> P
+```
+
+## How a presentation gets delivered and reconciled
+
+In this successful example, the App validates the file. SoloAPI groups multiple model calls into one task settlement.
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant A as Presentation App
+    participant S as SoloAPI
+    participant M as Model provider
+    U->>A: Submit topic
+    A->>S: Create task and reserve budget
+    S-->>A: Return task ID
+    loop Outline, then slide content
+        A->>S: Call with the same task ID
+        S->>M: Route request
+        M-->>S: Content and usage
+        S-->>A: Return content
+    end
+    A->>A: Build and validate the file
+    A->>S: Complete task
+    S->>S: Settle task and release unused hold
+    A-->>U: Offer download
+```
+
+Use the task ID to reconcile call usage with the final debit. Separately verify that the user can download a valid file.
 
 ## What belongs where?
 
