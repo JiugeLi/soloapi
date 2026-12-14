@@ -41,7 +41,12 @@ go build -o soloapi ./cmd/cli
 ./soloapi doctor
 SOLOAPI_API_KEY=sk-solo-... ./soloapi models
 SOLOAPI_API_KEY=sk-solo-... ./soloapi chat --model solo-auto --stream "Hello SoloAPI"
+SOLOAPI_API_KEY=sk-solo-... ./soloapi image generate --prompt "Isometric server rack"
+SOLOAPI_API_KEY=sk-solo-... ./soloapi audio speech --model tts-1 --input "Hello" --output out.mp3
+SOLOAPI_API_KEY=sk-solo-... ./soloapi video create --model sora-2 --prompt "Dawn skyline"
 ```
+
+Admin & self-service CLI groups: `auth {login,me,keys}`, `product|app {list,create,rotate-token,runtime-config}`, and `ops {overview,wallet,logs,providers,capabilities,workspaces,users,orders,packages,plans,subscriptions}`.
 
 ## Quick Start (Docker Compose)
 
@@ -49,6 +54,24 @@ SOLOAPI_API_KEY=sk-solo-... ./soloapi chat --model solo-auto --stream "Hello Sol
 export MASTER_ENCRYPTION_KEY=$(openssl rand -hex 32)
 docker compose -f deploy/docker-compose.yml up -d --build
 ```
+
+To enable optional Redis acceleration with Docker Compose:
+
+```bash
+REDIS_URL=redis://redis:6379/0 docker compose -f deploy/docker-compose.yml --profile redis up -d --build
+```
+
+## Optional Redis & Outage Behavior
+
+SoloAPI runs natively in single-instance mode without Redis (`REDIS_URL` unset). Setting `REDIS_URL` enables cross-instance coordination using bounded 500 ms timeouts without introducing a second ledger or stale auth state:
+
+| Subsystem | With `REDIS_URL` Configured | During Redis Outage / Timeout | Authoritative Truth |
+| --- | --- | --- | --- |
+| Gateway RPM Rate Limits (`internal/gateway/ratelimit.go`) | Shared atomic Lua `INCR` + `EXPIRE` window (`soloapi:rl:v1:*`) across instances | Automatic fallback to local per-instance fixed-window limiter (no request stalls) | Optional limiter + PostgreSQL daily USD limit |
+| Capability Route & Pricing Cache (`internal/capability`) | Epoch invalidation (`soloapi:cap:v1:epoch`) propagates updates across instances immediately | Falls back to 10 s local L1 TTL + PostgreSQL query | PostgreSQL `capabilities`, `capability_routes`, `app_capability_bindings` |
+| Provider Cooldowns (`internal/capability`) | Cooldowns (`soloapi:cap:v1:cooldown:<id>`) and manual resets sync immediately across instances | Falls back to local map + PostgreSQL `providers.cooldown_until` | PostgreSQL `providers` |
+| API Keys, Sessions, Revocation (`internal/auth`) | Always queried directly against PostgreSQL (never cached in Redis) | Unaffected; revoked or disabled keys stop working immediately | PostgreSQL `api_keys`, `sessions`, `users` |
+| Wallet Balances, Holds & Daily Limits (`internal/billing`) | Always executed inside PostgreSQL ACID transactions (never cached in Redis) | Unaffected; hard `daily_limit_nano_usd` and available balance caps remain strictly enforced | PostgreSQL `wallets`, `wallet_holds`, `ledger_entries` |
 
 ## Request settlement
 
@@ -70,8 +93,30 @@ In **Admin → Providers**, import each supplier's model into the same model poo
 
 SoloAPI skips routes whose keys are cooling down. If a supplier explicitly rejects the configured model for one key, the gateway tries another eligible key on that route and then moves on to the next supplier. The model rejection temporarily affects only that key and route. Supplier and key retries happen before the response starts.
 
-## Daily API-key limits and hold recovery
+## Daily API-key limits, Upgrades & Recovery Runbooks
 
 A daily API-key limit counts both in-flight reservations and actual debits on the UTC day the funds were reserved. Requests that cannot reserve funds within the limit return HTTP 402 with `daily_limit_exceeded`. If reported usage exceeds its reservation, the debit stays within the key's remaining limit and preserves other active reservations. A task reserves its full budget against the key that created it. A limited key must use tasks created with that key.
 
-Per-key accounting starts with reservations created after migration `0004`. The server checks for stale holds at startup and once a minute. It settles a recorded request charge or a task's consumed budget once, and releases expired holds without recorded usage. A running gateway request renews its hold while it is in flight.
+### Additive Schema Upgrades
+
+Migrations `migrations/0001_init.sql` through `0014_request_log_indexes_and_captures.sql` are strictly additive and idempotent, executed automatically at `cmd/server` startup via `db.Migrate`. Take a PostgreSQL backup (`deploy/backup.sh`) before upgrading production deployments.
+
+### Background Recovery & Analytics Reconciliation
+
+1. **Stale Hold Recovery (`internal/billing`)**: Runs at server startup and every minute to settle recorded request/task charges or release expired holds and quota reservations.
+2. **Async Video & Checkout Expiry (`internal/gateway`, `internal/payment`)**: Reconciles in-flight `/v1/videos` jobs across restarts and expires stale `pending` checkout orders automatically.
+3. **Request Log Outbox & Capture Retention (`internal/analytics`)**: Queue saturation writes synchronously to `request_logs` or falls back to `request_log_outbox`, drained automatically every 2 seconds and on clean shutdown. Opt-in redacted session captures (`session_capture_enabled = false` by default) expire automatically and are purged periodically.
+4. **Idempotent Hourly Rollup Rebuild**: Trigger manually or via cron using `POST /api/v1/analytics/rollups/rebuild` (optionally scoped by `workspace_id`, `from`, `to`) to recompute `usage_hourly_rollups` from `request_logs` and reconcile totals against `ledger_entries`.
+
+## Full Verification Suite
+
+```bash
+go version
+go vet ./...
+TEST_DATABASE_URL="postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_test?sslmode=disable" go test -race -p 1 -count=1 ./...
+cd web
+npm ci
+npm run typecheck
+npm run generate
+TEST_DATABASE_URL="postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_test?sslmode=disable" npm run test:e2e
+```

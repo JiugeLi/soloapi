@@ -136,7 +136,7 @@ async function handleLogout() {
     <div class="lg:pl-[224px] flex flex-col min-h-screen">
       <header class="sticky top-0 z-10 h-14 bg-white/90 backdrop-blur border-b border-slate-200/80 px-4 sm:px-6 flex items-center justify-between">
         <div class="flex items-center gap-3">
-          <UButton class="lg:hidden" icon="i-lucide-menu" variant="ghost" color="neutral" size="sm" @click="sidebarOpen = true" />
+          <UButton class="lg:hidden" data-testid="mobile-menu-btn" icon="i-lucide-menu" variant="ghost" color="neutral" size="sm" @click="sidebarOpen = true" />
           <UBadge color="primary" variant="subtle" size="sm">{{ workspace?.name || 'SoloAPI' }}</UBadge>
           <span v-if="workspace?.solomux_config?.announcement" class="hidden md:inline text-xs text-slate-500 truncate max-w-md">
             {{ workspace.solomux_config.announcement }}
@@ -144,7 +144,7 @@ async function handleLogout() {
         </div>
 
         <div class="flex items-center gap-2.5">
-          <UButton size="xs" variant="outline" color="neutral" icon="i-lucide-languages" @click="toggleLocale">
+          <UButton size="xs" variant="outline" color="neutral" icon="i-lucide-languages" data-testid="locale-toggle" @click="toggleLocale">
             {{ t('language') }}
           </UButton>
           <span class="hidden sm:inline text-xs text-slate-500">{{ user?.email }}</span>

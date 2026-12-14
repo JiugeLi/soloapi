@@ -8,8 +8,12 @@ const wallet = ref<any>(null)
 const apiKeys = ref<any[]>([])
 const caps = ref<any[]>([])
 const logs = ref<any[]>([])
+const loading = ref(true)
+const loadError = ref('')
 
 onMounted(async () => {
+  loading.value = true
+  loadError.value = ''
   try {
     const [wRes, kRes, cRes, lRes] = await Promise.all([
       api('/api/v1/billing/wallet'),
@@ -21,8 +25,10 @@ onMounted(async () => {
     apiKeys.value = kRes.api_keys || []
     caps.value = cRes.capabilities || []
     logs.value = lRes.logs || []
-  } catch {
-    // layout handles auth redirect
+  } catch (e: any) {
+    loadError.value = e?.message || String(e)
+  } finally {
+    loading.value = false
   }
 })
 </script>
@@ -35,6 +41,9 @@ onMounted(async () => {
         {{ isZh ? '欢迎使用 SoloAPI 统一 AI 网关，支持 OpenAI / Responses / Anthropic / MCP / Tool 及 model: "solo-auto"' : 'Welcome to SoloAPI unified AI capability gateway.' }}
       </p>
     </div>
+
+    <UAlert v-if="loadError" color="error" :title="isZh ? '加载总览失败' : 'Failed to load dashboard'" :description="loadError" />
+    <div v-if="loading" class="text-xs text-slate-400">{{ isZh ? '正在加载账户总览…' : 'Loading dashboard…' }}</div>
 
     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
       <UCard>

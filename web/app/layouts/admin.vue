@@ -194,7 +194,7 @@ async function handleLogout() {
     <div class="lg:pl-[224px] flex flex-col min-h-screen">
       <header class="sticky top-0 z-10 h-14 bg-white/90 backdrop-blur border-b border-slate-200/80 px-4 sm:px-6 flex items-center justify-between">
         <div class="flex items-center gap-3">
-          <UButton class="lg:hidden" icon="i-lucide-menu" variant="ghost" color="neutral" size="sm" @click="sidebarOpen = true" />
+          <UButton class="lg:hidden" data-testid="mobile-menu-btn" icon="i-lucide-menu" variant="ghost" color="neutral" size="sm" @click="sidebarOpen = true" />
           <div class="flex items-center gap-2">
             <select
               v-if="accessibleWorkspaces.length > 1"
@@ -215,7 +215,7 @@ async function handleLogout() {
         </div>
 
         <div class="flex items-center gap-2.5">
-          <UButton size="xs" variant="outline" color="neutral" icon="i-lucide-languages" @click="toggleLocale">
+          <UButton size="xs" variant="outline" color="neutral" icon="i-lucide-languages" data-testid="locale-toggle" @click="toggleLocale">
             {{ t('language') }}
           </UButton>
           <div class="flex items-center gap-2 pl-2 border-l border-slate-200">
@@ -232,7 +232,9 @@ async function handleLogout() {
       </header>
 
       <main class="console-content flex-1 p-4 sm:p-6 max-w-7xl w-full mx-auto">
-        <slot />
+        <div :key="workspace?.workspace_id || workspaceSlug">
+          <slot />
+        </div>
       </main>
     </div>
   </div>

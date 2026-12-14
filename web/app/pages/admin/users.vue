@@ -14,15 +14,33 @@ const allPermissions = [
 ]
 
 const users = ref<any[]>([])
+const searchQuery = ref('')
+const loading = ref(false)
 const editingUser = ref<any>(null)
 const editRole = ref<'admin' | 'user'>('admin')
 const editPerms = ref<string[]>([])
 const errorMsg = ref('')
 const notice = ref('')
 
+const filteredUsers = computed(() => {
+  const q = searchQuery.value.trim().toLowerCase()
+  if (!q) return users.value
+  return users.value.filter(u =>
+    `${u.email || ''} ${u.app_name || ''} ${u.system_role || ''} ${u.status || ''}`.toLowerCase().includes(q),
+  )
+})
+
 async function load() {
-  const res = await api<{ users: any[] }>('/api/v1/users')
-  users.value = res.users || []
+  loading.value = true
+  errorMsg.value = ''
+  try {
+    const res = await api<{ users: any[] }>('/api/v1/users')
+    users.value = res.users || []
+  } catch (e: any) {
+    errorMsg.value = e?.message || String(e)
+  } finally {
+    loading.value = false
+  }
 }
 
 onMounted(load)
@@ -65,6 +83,10 @@ async function toggleUserStatus(u: any) {
   errorMsg.value = ''
   notice.value = ''
   const nextStatus = u.status === 'active' ? 'disabled' : 'active'
+  if (nextStatus === 'disabled' && typeof window !== 'undefined') {
+    const msg = isZh.value ? `确认停用用户 ${u.email} 吗？停用后其现有会话与密钥将无法继续使用。` : `Disable user ${u.email}?`
+    if (!window.confirm(msg)) return
+  }
   try {
     await api(`/api/v1/users/${u.id}/status`, {
       method: 'PATCH',
@@ -117,6 +139,15 @@ async function toggleUserStatus(u: any) {
     </UCard>
 
     <UCard>
+      <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <UInput
+          v-model="searchQuery"
+          icon="i-lucide-search"
+          :placeholder="isZh ? '按邮箱 / App / 角色 / 状态筛选…' : 'Filter by email, app, role, or status...'"
+          class="w-72"
+        />
+        <span class="text-xs text-slate-400">{{ filteredUsers.length }} / {{ users.length }}</span>
+      </div>
       <div class="overflow-x-auto">
         <table class="text-sm text-left">
           <thead class="bg-slate-50/80 text-xs text-slate-500 border-b border-slate-200">
@@ -130,7 +161,7 @@ async function toggleUserStatus(u: any) {
             </tr>
           </thead>
           <tbody class="divide-y divide-slate-100">
-            <tr v-for="u in users" :key="u.id" class="hover:bg-slate-50/60">
+            <tr v-for="u in filteredUsers" :key="u.id" class="hover:bg-slate-50/60">
               <td class="px-4 py-3 font-medium">{{ u.email }}</td>
               <td class="px-4 py-3"><UBadge size="xs" variant="subtle">{{ u.app_name }}</UBadge></td>
               <td class="px-4 py-3 font-medium">{{ formatNanoUSD(u.balance_nano_usd) }}</td>
@@ -153,6 +184,12 @@ async function toggleUserStatus(u: any) {
                   {{ u.status === 'active' ? (isZh ? '停用' : 'Disable') : (isZh ? '启用' : 'Enable') }}
                 </UButton>
               </td>
+            </tr>
+            <tr v-if="loading && !users.length">
+              <td colspan="6" class="px-4 py-8 text-center text-slate-400 text-xs">{{ isZh ? '正在加载用户列表…' : 'Loading users…' }}</td>
+            </tr>
+            <tr v-else-if="!loading && !filteredUsers.length">
+              <td colspan="6" class="px-4 py-8 text-center text-slate-400 text-xs">{{ isZh ? '暂无匹配用户' : 'No matching users.' }}</td>
             </tr>
           </tbody>
         </table>

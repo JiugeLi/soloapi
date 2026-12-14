@@ -47,10 +47,12 @@ onMounted(load)
 
 async function addIntegration() {
   errorMsg.value = ''
+  notice.value = ''
   try {
     await api('/api/v1/deploy/integrations', { method: 'POST', body: JSON.stringify(intForm) })
     intForm.account_id = ''
     intForm.api_token = ''
+    notice.value = isZh.value ? 'Cloudflare 账号集成已保存' : 'Cloudflare integration saved'
     await load()
   } catch (e: any) {
     errorMsg.value = e.message
