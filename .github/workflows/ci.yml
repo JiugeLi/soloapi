@@ -46,6 +46,34 @@ jobs:
           TEST_REDIS_URL: redis://127.0.0.1:6379/0
         run: go test -race -p 1 -count=1 ./...
 
+  smoke:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: soloapi
+          POSTGRES_PASSWORD: soloapi
+          POSTGRES_DB: soloapi_smoke
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - name: Install postgresql-client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - name: Run the reference delivery journey
+        env:
+          SMOKE_DATABASE_URL: postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_smoke?sslmode=disable
+        run: ./scripts/acceptance-smoke.sh
+
   web-build:
     runs-on: ubuntu-latest
     steps:

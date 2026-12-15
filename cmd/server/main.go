@@ -51,6 +51,9 @@ func main() {
 	}
 
 	authSvc := auth.NewService(pool)
+	// Production resolves Workspaces from Host / custom_domain only, so an anonymous
+	// caller cannot select another tenant with X-SoloAPI-Workspace-Slug.
+	authSvc.SetDevWorkspaceHeaderEnabled(cfg.Env != "prod")
 	if cfg.SMTPHost != "" {
 		authSvc.SetMailer(auth.NewSMTPMailer(cfg.SMTPHost, cfg.SMTPPort, cfg.SMTPUser, cfg.SMTPPass, cfg.SMTPFrom))
 	}
