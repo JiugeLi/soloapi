@@ -38,6 +38,7 @@ const dict: Record<Lang, Record<string, string>> = {
     portalCredits: '余额与套餐',
     portalRedeem: '兑换码充值',
     portalAccount: '个人设置',
+    portalJoin: '加入空间',
   },
   'en-US': {
     brand: 'SoloAPI',
@@ -74,6 +75,7 @@ const dict: Record<Lang, Record<string, string>> = {
     portalCredits: 'Balance & Packages',
     portalRedeem: 'Redeem Code',
     portalAccount: 'Profile & Password',
+    portalJoin: 'Join Workspace',
   },
 }
 

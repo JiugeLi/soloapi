@@ -268,6 +268,7 @@ async function run() {
       '/portal/logs',
       '/portal/redeem',
       '/portal/account',
+      '/portal/invitations',
     ]
     for (const r of portalRoutes) {
       await tabA.goto(`${BASE_URL}${r}`, { waitUntil: 'networkidle' })
@@ -279,6 +280,8 @@ async function run() {
     await tabA.setViewportSize({ width: 390, height: 844 })
     await tabA.goto(`${BASE_URL}/admin/providers`, { waitUntil: 'networkidle' })
     await tabA.waitForSelector('[data-testid="mobile-menu-btn"]', { timeout: 10000 })
+    const mobileOverflow = await tabA.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 2)
+    assert(!mobileOverflow, 'Horizontal overflow detected on mobile /admin/providers')
     await tabA.click('[data-testid="mobile-menu-btn"]')
     await tabA.waitForTimeout(200)
     await tabA.keyboard.press('Escape')
@@ -410,6 +413,49 @@ async function run() {
     const tableText = (await tabA.locator('[data-testid="admin-logs-table"]').textContent()) || ''
     assert(tableText.includes('req-fast-fresh'), `Expected fast-new row to be visible, got: ${tableText}`)
     assert(!tableText.includes('req-slow-stale'), `Stale response overwrote newer search results: ${tableText}`)
+
+    // 8. Invited user without admin access can accept the workspace invitation from the portal
+    console.log('[e2e] Verifying invited user can accept workspace invitation from portal...')
+    const meRes = await fetch(`${BASE_URL}/api/v1/auth/me`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    })
+    const meJson = await meRes.json()
+    const inviteEmail = `e2e-invitee-${Date.now()}@soloapi.dev`
+    const invRes = await fetch(`${BASE_URL}/api/v1/workspaces/${meJson.workspace.workspace_id}/invitations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify({ email: inviteEmail, role: 'admin', expires_in_hours: 24 }),
+    })
+    assert(invRes.ok, `Expected invitation creation to succeed, got ${invRes.status}`)
+    const invJson = await invRes.json()
+    const inviteToken = invJson.token || invJson.invitation?.token
+    assert(Boolean(inviteToken), 'Invitation response must include one-time token')
+
+    const regRes = await fetch(`${BASE_URL}/api/v1/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: inviteEmail, password: 'InviteePass123!', display_name: 'Invitee' }),
+    })
+    assert(regRes.ok, `Expected invitee registration to succeed, got ${regRes.status}`)
+    const regJson = await regRes.json()
+    const inviteCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+    const invPage = await inviteCtx.newPage()
+    attachMonitors(invPage)
+    await invPage.addInitScript((tok) => {
+      window.localStorage.setItem('soloapi_session_token', tok)
+    }, regJson.token)
+    await invPage.goto(`${BASE_URL}/portal/invitations`, { waitUntil: 'networkidle' })
+    await invPage.waitForSelector('h1', { timeout: 10000 })
+    await invPage.fill('input[placeholder="wsinv_..."]', inviteToken)
+    await invPage.click('button:has-text("加入空间")')
+    await invPage.waitForFunction(
+      () => document.body.innerText.includes('已接受空间邀请'),
+      null,
+      { timeout: 10000 },
+    )
+    const inviteBody = await invPage.locator('body').textContent()
+    assert((inviteBody || '').includes('管理控制台'), 'Workspace admin should see Admin Console entry after accepting invite')
+    await inviteCtx.close()
 
     assert(pageErrors.length === 0, `Uncaught pageerrors: ${pageErrors.join('; ')}`)
     assert(server5xx.length === 0, `Server 5xx responses encountered: ${server5xx.join('; ')}`)
