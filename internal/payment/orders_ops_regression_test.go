@@ -100,6 +100,19 @@ func TestPackageAndPlanListsRespectWorkspaceHeader(t *testing.T) {
 		t.Fatalf("insert app: %v", err)
 	}
 	hdr := map[string]string{"X-SoloAPI-Workspace-Slug": slug}
+	methods := "/api/v1/payment/methods"
+	if got := callJSON(t, env.router, http.MethodGet, methods, env.buyerTok, nil); got.Code != http.StatusOK {
+		t.Fatalf("home workspace methods: got %d", got.Code)
+	}
+	if got := callJSON(t, env.router, http.MethodGet, methods+"?workspace_id="+wsID.String(), env.buyerTok, nil); got.Code != http.StatusForbidden {
+		t.Fatalf("foreign workspace methods by ID: got %d, want 403", got.Code)
+	}
+	if got := callJSONWithHeaders(t, env.router, http.MethodGet, methods, env.buyerTok, hdr, nil); got.Code != http.StatusForbidden {
+		t.Fatalf("foreign workspace methods by slug: got %d, want 403", got.Code)
+	}
+	if got := callJSONWithHeaders(t, env.router, http.MethodGet, methods, env.ownerTok, hdr, nil); got.Code != http.StatusOK {
+		t.Fatalf("owner workspace methods: got %d", got.Code)
+	}
 
 	// Default workspace package must not leak into another workspace's admin listing.
 	otherPkgs := callJSONWithHeaders(t, env.router, http.MethodGet, "/api/v1/payment/packages?include_archived=true", env.ownerTok, hdr, nil)

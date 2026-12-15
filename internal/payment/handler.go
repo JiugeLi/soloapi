@@ -25,7 +25,7 @@ func (s *Service) RegisterRoutes(r chi.Router, authSvc *auth.Service) {
 	r.Group(func(pr chi.Router) {
 		pr.Use(authSvc.RequireAuth)
 
-		pr.Get("/api/v1/payment/methods", s.handleListMethods)
+		pr.Get("/api/v1/payment/methods", s.handleListMethods(authSvc))
 		pr.Get("/api/v1/payment/packages", s.handleListPackages(authSvc))
 		pr.Get("/api/v1/payment/orders", s.handleListOrders(authSvc))
 		pr.Post("/api/v1/payment/orders", s.handleCreateOrder)
@@ -87,19 +87,26 @@ func (s *Service) workspaceForTableID(w http.ResponseWriter, r *http.Request, qu
 	return wsID, true
 }
 
-func (s *Service) handleListMethods(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.PrincipalFromContext(r.Context())
-	wsID, err := auth.ResolveTargetWorkspace(r, p, r.URL.Query().Get("workspace_id"))
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
-		return
+func (s *Service) handleListMethods(authSvc *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		wsID, err := auth.ResolveTargetWorkspace(r, p, r.URL.Query().Get("workspace_id"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
+			return
+		}
+		if wsID != p.WorkspaceID {
+			if _, ok := s.requireBillingAccess(w, r, authSvc, wsID); !ok {
+				return
+			}
+		}
+		methods, err := s.ListEnabledMethods(r.Context(), wsID)
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"methods": methods})
 	}
-	methods, err := s.ListEnabledMethods(r.Context(), wsID)
-	if err != nil {
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"methods": methods})
 }
 
 func (s *Service) handleListPackages(authSvc *auth.Service) http.HandlerFunc {
