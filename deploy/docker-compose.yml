@@ -27,6 +27,7 @@ services:
       PORT: 8080
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-http://localhost}
       DATABASE_URL: postgres://${POSTGRES_USER:-soloapi}:${POSTGRES_PASSWORD:-soloapi}@postgres:5432/${POSTGRES_DB:-soloapi}?sslmode=disable
+      MODEL_REQUEST_MAX_BYTES: ${MODEL_REQUEST_MAX_BYTES:-8388608}
       REDIS_URL: ${REDIS_URL:-}
       MASTER_ENCRYPTION_KEY: ${MASTER_ENCRYPTION_KEY:?MASTER_ENCRYPTION_KEY (64 hex chars) is required}
 

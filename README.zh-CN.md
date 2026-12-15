@@ -165,6 +165,8 @@ REDIS_URL=redis://redis:6379/0 docker compose -f deploy/docker-compose.yml --pro
 
 ## 请求结算
 
+同协议路由保留原生思考参数和附件。Chat 与 Responses 可转换思考强度、图片精度和文件输入，内嵌 Base64 PDF 也可与 Anthropic Messages 双向转换。网关跳过无法表达输入的协议，所有路由均不兼容时返回 HTTP 422（`unsupported_input`）。上传文件的 ID 需要对实际处理请求的上游账号可见。可通过 `MODEL_REQUEST_MAX_BYTES` 调整 JSON 请求体上限，默认 8 MiB，包含 Base64 编码开销。
+
 按 Token 计价的请求根据上游返回的用量结算。实际费用超过预留金额时，可使用钱包中未预留的余额补足。请求日志会记录实扣金额及限额情况。任务预算是硬上限，成功的子调用累计计入任务，完成任务时从钱包扣款。
 
 流式响应中断时，按中断前收到的 Token 用量结算。若缺少用量，系统报错并释放预留，不扣 Token 费用。按次定价的模型流未完整结束时也会释放预留。若已发送响应头，结算错误会记录在请求日志和 HTTP 尾字段 `X-SoloAPI-Stream-Error` 中。

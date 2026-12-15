@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"strings"
 )
@@ -151,6 +152,10 @@ func EncodeOpenAIResponsesRequest(req CanonicalRequest) map[string]any {
 				switch p.Type {
 				case "text":
 					contentArr = append(contentArr, map[string]any{"type": textType, "text": p.Text})
+				case "file":
+					f := maps.Clone(p.File)
+					f["type"] = "input_file"
+					contentArr = append(contentArr, f)
 				case "image_url":
 					u := p.ImageURL
 					if u == "" && p.Base64Data != "" {
@@ -160,7 +165,11 @@ func EncodeOpenAIResponsesRequest(req CanonicalRequest) map[string]any {
 						}
 						u = fmt.Sprintf("data:%s;base64,%s", mt, p.Base64Data)
 					}
-					contentArr = append(contentArr, map[string]any{"type": "input_image", "image_url": u})
+					im := map[string]any{"type": "input_image", "image_url": u}
+					if p.Detail != "" {
+						im["detail"] = p.Detail
+					}
+					contentArr = append(contentArr, im)
 				}
 			}
 			if len(contentArr) > 0 {

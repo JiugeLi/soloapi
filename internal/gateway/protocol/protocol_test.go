@@ -3,9 +3,11 @@ package protocol_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -229,5 +231,86 @@ func TestBridgeSSEPreservesReportedCacheUsageOnInterruption(t *testing.T) {
 				t.Fatal("interrupted stream was marked complete")
 			}
 		})
+	}
+}
+
+func TestMixedInputRoundTrip(t *testing.T) {
+	var chat map[string]any
+	json.Unmarshal([]byte(`{"reasoning_effort":"high","messages":[{"role":"user","content":[{"type":"text","text":"review"},{"type":"image_url","image_url":{"url":"https://example.test/image","detail":"low"}},{"type":"file","file":{"filename":"contract.pdf","file_data":"data:application/pdf;base64,cGRm"}}]}]}`), &chat)
+	payload, err := protocol.TranslateRequest(protocol.ProtocolOpenAIChat, protocol.ProtocolOpenAIResponses, chat, "model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var responses map[string]any
+	if err = json.Unmarshal(payload, &responses); err != nil {
+		t.Fatal(err)
+	}
+	if responses["reasoning"].(map[string]any)["effort"] != "high" {
+		t.Fatal(string(payload))
+	}
+	back, err := protocol.TranslateRequest(protocol.ProtocolOpenAIResponses, protocol.ProtocolOpenAIChat, responses, "model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result map[string]any
+	json.Unmarshal(back, &result)
+	chat["model"] = "model"
+	if !reflect.DeepEqual(chat, result) {
+		t.Fatalf("round trip changed mixed input: %s", back)
+	}
+}
+
+func TestUnsupportedInputRequiresCompatibleRoute(t *testing.T) {
+	chat, resp, anth := protocol.ProtocolOpenAIChat, protocol.ProtocolOpenAIResponses, protocol.ProtocolAnthropicMessages
+	for _, tc := range []struct {
+		src, dst protocol.Protocol
+		body     string
+	}{
+		{resp, chat, `{"reasoning":{"effort":"high","summary":"detailed"}}`},
+		{chat, anth, `{"reasoning_effort":"high"}`},
+		{anth, chat, `{"thinking":{"type":"enabled","budget_tokens":2048}}`},
+		{anth, resp, `{"output_config":{"effort":"high"}}`},
+		{resp, chat, `{"input":[{"role":"user","content":[{"type":"input_image","file_id":"file-image"}]}]}`},
+		{chat, resp, `{"messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"YQ==","format":"wav"}}]}]}`},
+		{anth, resp, `{"messages":[{"role":"user","content":[{"type":"document","source":{"type":"file","file_id":"pdf"}}]}]}`},
+		{resp, anth, `{"input":[{"role":"user","content":[{"type":"input_image","image_url":"https://example.test/i","detail":"high"}]}]}`},
+	} {
+		var raw map[string]any
+		json.Unmarshal([]byte(tc.body), &raw)
+		if _, err := protocol.TranslateRequest(tc.src, tc.dst, raw, "model"); !errors.Is(err, protocol.ErrUnsupportedInput) {
+			t.Errorf("%s -> %s: %v", tc.src, tc.dst, err)
+		}
+		out, err := protocol.TranslateRequest(tc.src, tc.src, raw, "model")
+		var actual map[string]any
+		json.Unmarshal(out, &actual)
+		raw["model"] = "model"
+		if err != nil || !reflect.DeepEqual(raw, actual) {
+			t.Errorf("same protocol lost input: %s %v", out, err)
+		}
+	}
+}
+
+func TestInlinePDFConversion(t *testing.T) {
+	var document map[string]any
+	json.Unmarshal([]byte(`{"model":"model","max_tokens":4096,"messages":[{"role":"user","content":[{"type":"document","title":"contract.pdf","source":{"type":"base64","media_type":"application/pdf","data":"cGRm"}}]}]}`), &document)
+	for _, dst := range []protocol.Protocol{protocol.ProtocolOpenAIChat, protocol.ProtocolOpenAIResponses} {
+		data, err := protocol.TranslateRequest(protocol.ProtocolAnthropicMessages, dst, document, "model")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var file map[string]any
+		json.Unmarshal(data, &file)
+		if !bytes.Contains(data, []byte("data:application/pdf;base64,cGRm")) {
+			t.Fatal(string(data))
+		}
+		data, err = protocol.TranslateRequest(dst, protocol.ProtocolAnthropicMessages, file, "model")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var round map[string]any
+		json.Unmarshal(data, &round)
+		if !reflect.DeepEqual(round["messages"], document["messages"]) {
+			t.Fatalf("PDF round trip changed content: %s", data)
+		}
 	}
 }

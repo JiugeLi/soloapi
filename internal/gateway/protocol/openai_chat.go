@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"strings"
 )
@@ -120,13 +121,20 @@ func parseOpenAIContentParts(content any) []ContentPart {
 			switch tp {
 			case "text", "input_text", "output_text":
 				out = append(out, ContentPart{Type: "text", Text: asString(m["text"])})
+			case "file":
+				f, _ := m["file"].(map[string]any)
+				out = append(out, ContentPart{Type: "file", File: f})
+			case "input_file":
+				f := maps.Clone(m)
+				delete(f, "type")
+				out = append(out, ContentPart{Type: "file", File: f})
 			case "image_url", "input_image":
 				if iu, ok := m["image_url"].(map[string]any); ok {
-					out = append(out, ContentPart{Type: "image_url", ImageURL: asString(iu["url"])})
+					out = append(out, ContentPart{Type: "image_url", ImageURL: asString(iu["url"]), Detail: asString(iu["detail"])})
 				} else if u := asString(m["image_url"]); u != "" {
-					out = append(out, ContentPart{Type: "image_url", ImageURL: u})
+					out = append(out, ContentPart{Type: "image_url", ImageURL: u, Detail: asString(m["detail"])})
 				} else if u := asString(m["url"]); u != "" {
-					out = append(out, ContentPart{Type: "image_url", ImageURL: u})
+					out = append(out, ContentPart{Type: "image_url", ImageURL: u, Detail: asString(m["detail"])})
 				}
 			}
 		}
@@ -152,6 +160,8 @@ func EncodeOpenAIChatRequest(req CanonicalRequest) map[string]any {
 				switch p.Type {
 				case "text":
 					arr = append(arr, map[string]any{"type": "text", "text": p.Text})
+				case "file":
+					arr = append(arr, map[string]any{"type": "file", "file": p.File})
 				case "image_url":
 					u := p.ImageURL
 					if u == "" && p.Base64Data != "" {
@@ -161,7 +171,11 @@ func EncodeOpenAIChatRequest(req CanonicalRequest) map[string]any {
 						}
 						u = fmt.Sprintf("data:%s;base64,%s", mt, p.Base64Data)
 					}
-					arr = append(arr, map[string]any{"type": "image_url", "image_url": map[string]any{"url": u}})
+					im := map[string]any{"url": u}
+					if p.Detail != "" {
+						im["detail"] = p.Detail
+					}
+					arr = append(arr, map[string]any{"type": "image_url", "image_url": im})
 				}
 			}
 			entry["content"] = arr

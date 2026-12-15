@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -493,5 +494,59 @@ func TestNoRetryAfterStreamStart(t *testing.T) {
 	}
 	if primaryCalls.Load() != 1 || backupCalls.Load() != 0 {
 		t.Fatalf("must NEVER retry after stream start: primaryCalls=%d backupCalls=%d", primaryCalls.Load(), backupCalls.Load())
+	}
+}
+
+func TestMixedInputRoutesWithoutLossOrDebitOnRejection(t *testing.T) {
+	env, _ := setupMediaGatewayEnv(t)
+	var lost atomic.Int32
+	wrong := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { lost.Add(1); w.WriteHeader(500) }))
+	defer wrong.Close()
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var got map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Error(err)
+		}
+		expected := map[string]any{"model": "up", "reasoning_effort": "high", "messages": []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": "review"}, map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://example.test/i", "detail": "low"}}, map[string]any{"type": "file", "file": map[string]any{"file_id": "file-contract"}}}}}}
+		if !reflect.DeepEqual(expected, got) {
+			t.Errorf("upstream received %#v", got)
+		}
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":1}}`)
+	}))
+	defer good.Close()
+	capID := createCapability(t, env, map[string]any{"kind": "model", "slug": "mixed", "name": "Mixed", "routing_strategy": "priority", "unit_price_nano_usd": 100})
+	badID := createProvider(t, env, "wrong", "anthropic", wrong.URL, "key")
+	createRouteWithPricing(t, env, capID, badID, "up", "/v1/messages", "anthropic_messages", 0, 0, 1, 1)
+	var payload map[string]any
+	json.Unmarshal([]byte(`{"model":"mixed","reasoning":{"effort":"high"},"input":[{"role":"user","content":[{"type":"input_text","text":"review"},{"type":"input_image","image_url":"https://example.test/i","detail":"low"},{"type":"input_file","file_id":"file-contract"}]}]}`), &payload)
+	wallet := func() billing.Wallet {
+		w, err := env.ledger.GetWallet(context.Background(), env.wsID, env.appID, env.userID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+	before := wallet()
+	rec := reqJSON(t, env.handler, "POST", "/v1/responses", env.apiKey, nil, payload)
+	after := wallet()
+	if rec.Code != 422 || !strings.Contains(rec.Body.String(), "unsupported_input") || before.BalanceNanoUSD != after.BalanceNanoUSD || before.ReservedNanoUSD != after.ReservedNanoUSD {
+		t.Fatalf("rejection %d %s wallets %v %v", rec.Code, rec.Body.String(), before, after)
+	}
+	goodID := createProvider(t, env, "compatible", "openai", good.URL, "key")
+	createRouteWithPricing(t, env, capID, goodID, "up", "/v1/chat/completions", "openai_chat", 0, 0, 2, 1)
+	rec = reqJSON(t, env.handler, "POST", "/v1/responses", env.apiKey, nil, payload)
+	if rec.Code != 200 || lost.Load() != 0 {
+		t.Fatalf("route %d %s incompatible hits %d", rec.Code, rec.Body.String(), lost.Load())
+	}
+}
+
+func TestModelRequestBodyLimit(t *testing.T) {
+	env, gw := setupMediaGatewayEnv(t)
+	gw.SetModelRequestMaxBytes(64)
+	for _, path := range []string{"/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens"} {
+		rec := reqJSON(t, env.handler, http.MethodPost, path, env.apiKey, nil, map[string]any{"model": strings.Repeat("x", 80)})
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Errorf("%s returned %d: %s", path, rec.Code, rec.Body.String())
+		}
 	}
 }
