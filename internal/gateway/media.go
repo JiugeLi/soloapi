@@ -2,11 +2,15 @@ package gateway
 
 import (
 	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"mime"
 	"mime/multipart"
@@ -43,6 +47,13 @@ func (h *Handler) effectiveMaxUploadBytes() int64 {
 	return defaultMaxUploadBytes
 }
 
+func (h *Handler) effectiveModelRequestMaxBytes() int64 {
+	if h != nil && h.modelRequestMaxBytes > 0 {
+		return h.modelRequestMaxBytes
+	}
+	return 8 << 20
+}
+
 func writeAnthropicError(w http.ResponseWriter, status int, errType, message string) {
 	httpx.WriteJSON(w, status, map[string]any{
 		"type": "error",
@@ -53,19 +64,88 @@ func writeAnthropicError(w http.ResponseWriter, status int, errType, message str
 	})
 }
 
-func (h *Handler) readBoundedRequestBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {
-	if r.ContentLength > limit {
-		httpx.WriteError(w, http.StatusRequestEntityTooLarge, "request_entity_too_large", fmt.Sprintf("request body exceeds %d byte limit", limit))
-		return nil, false
+func (h *Handler) decodeBoundedRequestBody(w http.ResponseWriter, r *http.Request, limit int64) (raw []byte, status int, code, msg string, err error) {
+	reqID := requestIDFromRequest(r)
+	w.Header().Set("X-Request-Id", reqID)
+
+	enc := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding")))
+	switch enc {
+	case "", "identity", "gzip", "x-gzip", "deflate":
+	default:
+		return nil, http.StatusUnsupportedMediaType, "unsupported_content_encoding", fmt.Sprintf("unsupported Content-Encoding: %s", enc), fmt.Errorf("unsupported content-encoding %q", enc)
 	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
-	if err != nil {
+
+	if r.ContentLength > limit {
+		return nil, http.StatusRequestEntityTooLarge, "request_entity_too_large", fmt.Sprintf("request body exceeds %d byte limit", limit), fmt.Errorf("content-length %d exceeds limit %d", r.ContentLength, limit)
+	}
+
+	body := r.Body
+	if body == nil {
+		body = http.NoBody
+	}
+	wire, readErr := io.ReadAll(http.MaxBytesReader(w, body, limit))
+	if readErr != nil {
 		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			httpx.WriteError(w, http.StatusRequestEntityTooLarge, "request_entity_too_large", fmt.Sprintf("request body exceeds %d byte limit", limit))
-			return nil, false
+		if errors.As(readErr, &maxErr) {
+			return nil, http.StatusRequestEntityTooLarge, "request_entity_too_large", fmt.Sprintf("request body exceeds %d byte limit", limit), readErr
 		}
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "failed to read request body")
+		return nil, http.StatusBadRequest, "bad_request", "failed to read request body", readErr
+	}
+
+	if enc == "" || enc == "identity" {
+		return wire, 0, "", "", nil
+	}
+
+	var decoded []byte
+	var decErr error
+	switch enc {
+	case "gzip", "x-gzip":
+		gz, gzErr := gzip.NewReader(bytes.NewReader(wire))
+		if gzErr != nil {
+			return nil, http.StatusBadRequest, "bad_request", "invalid gzip request body", gzErr
+		}
+		defer gz.Close()
+		decoded, decErr = io.ReadAll(io.LimitReader(gz, limit+1))
+		if decErr != nil {
+			return nil, http.StatusBadRequest, "bad_request", "invalid gzip request body", decErr
+		}
+	case "deflate":
+		zr, zErr := zlib.NewReader(bytes.NewReader(wire))
+		if zErr == nil {
+			defer zr.Close()
+			decoded, decErr = io.ReadAll(io.LimitReader(zr, limit+1))
+		} else if errors.Is(zErr, zlib.ErrHeader) {
+			fr := flate.NewReader(bytes.NewReader(wire))
+			defer fr.Close()
+			decoded, decErr = io.ReadAll(io.LimitReader(fr, limit+1))
+		} else {
+			return nil, http.StatusBadRequest, "bad_request", "invalid deflate request body", zErr
+		}
+		if decErr != nil {
+			return nil, http.StatusBadRequest, "bad_request", "invalid deflate request body", decErr
+		}
+	}
+
+	if int64(len(decoded)) > limit {
+		return nil, http.StatusRequestEntityTooLarge, "request_entity_too_large", fmt.Sprintf("request body exceeds %d byte limit", limit), fmt.Errorf("decompressed body exceeds limit %d", limit)
+	}
+	return decoded, 0, "", "", nil
+}
+
+func (h *Handler) readBoundedRequestBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {
+	raw, status, code, msg, err := h.decodeBoundedRequestBody(w, r, limit)
+	if status != 0 {
+		slog.Warn("gateway request body rejected",
+			"request_id", requestIDFromRequest(r),
+			"path", r.URL.Path,
+			"status", status,
+			"code", code,
+			"content_encoding", r.Header.Get("Content-Encoding"),
+			"content_type", r.Header.Get("Content-Type"),
+			"content_length", r.ContentLength,
+			"error", err,
+		)
+		httpx.WriteError(w, status, code, msg)
 		return nil, false
 	}
 	return raw, true
@@ -74,14 +154,34 @@ func (h *Handler) readBoundedRequestBody(w http.ResponseWriter, r *http.Request,
 // handleCountTokens implements POST /v1/messages/count_tokens (Anthropic Messages token counting).
 func (h *Handler) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFromContext(r.Context())
-	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, h.modelRequestMaxBytes))
-	if err != nil {
-		writeAnthropicError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request body too large")
+	reqID := requestIDFromRequest(r)
+	rawBody, status, code, msg, decErr := h.decodeBoundedRequestBody(w, r, h.effectiveModelRequestMaxBytes())
+	if status != 0 {
+		slog.Warn("gateway request body rejected",
+			"request_id", reqID,
+			"path", r.URL.Path,
+			"status", status,
+			"code", code,
+			"content_encoding", r.Header.Get("Content-Encoding"),
+			"content_type", r.Header.Get("Content-Type"),
+			"content_length", r.ContentLength,
+			"error", decErr,
+		)
+		writeAnthropicError(w, status, "invalid_request_error", msg)
 		return
 	}
 
 	var payload map[string]any
 	if err := json.Unmarshal(rawBody, &payload); err != nil || payload == nil {
+		slog.Warn("gateway invalid JSON body",
+			"request_id", reqID,
+			"path", r.URL.Path,
+			"content_encoding", r.Header.Get("Content-Encoding"),
+			"content_type", r.Header.Get("Content-Type"),
+			"content_length", r.ContentLength,
+			"body_bytes", len(rawBody),
+			"error", err,
+		)
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", "invalid JSON request body")
 		return
 	}

@@ -412,12 +412,23 @@ func (h *Handler) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 }
 
 func (h *Handler) readModelJSONPayload(w http.ResponseWriter, r *http.Request, p auth.Principal) (map[string]any, string, bool) {
-	rawBody, ok := h.readBoundedRequestBody(w, r, h.modelRequestMaxBytes)
+	reqID := requestIDFromRequest(r)
+	w.Header().Set("X-Request-Id", reqID)
+	rawBody, ok := h.readBoundedRequestBody(w, r, h.effectiveModelRequestMaxBytes())
 	if !ok {
 		return nil, "", false
 	}
 	var payload map[string]any
-	if err := json.Unmarshal(rawBody, &payload); err != nil {
+	if err := json.Unmarshal(rawBody, &payload); err != nil || payload == nil {
+		slog.Warn("gateway invalid JSON body",
+			"request_id", reqID,
+			"path", r.URL.Path,
+			"content_encoding", r.Header.Get("Content-Encoding"),
+			"content_type", r.Header.Get("Content-Type"),
+			"content_length", r.ContentLength,
+			"body_bytes", len(rawBody),
+			"error", err,
+		)
 		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
 		return nil, "", false
 	}
@@ -503,11 +514,13 @@ func (h *Handler) resolveSoloAutoProfile(w http.ResponseWriter, ctx context.Cont
 func (h *Handler) handleInvokeKind(kind string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		p, _ := auth.PrincipalFromContext(r.Context())
+		reqID := requestIDFromRequest(r)
+		w.Header().Set("X-Request-Id", reqID)
 		slug := chi.URLParam(r, "slug")
 		if !checkAPIKeyModelScope(w, p, slug, false) {
 			return
 		}
-		rawBody, ok := h.readBoundedRequestBody(w, r, h.modelRequestMaxBytes)
+		rawBody, ok := h.readBoundedRequestBody(w, r, h.effectiveModelRequestMaxBytes())
 		if !ok {
 			return
 		}
@@ -521,7 +534,16 @@ func (h *Handler) handleInvokeKind(kind string) http.HandlerFunc {
 
 		if target.Capability.Kind == "model" {
 			var payload map[string]any
-			if err := json.Unmarshal(rawBody, &payload); err != nil {
+			if err := json.Unmarshal(rawBody, &payload); err != nil || payload == nil {
+				slog.Warn("gateway invalid JSON body",
+					"request_id", reqID,
+					"path", r.URL.Path,
+					"content_encoding", r.Header.Get("Content-Encoding"),
+					"content_type", r.Header.Get("Content-Type"),
+					"content_length", r.ContentLength,
+					"body_bytes", len(rawBody),
+					"error", err,
+				)
 				httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
 				return
 			}
