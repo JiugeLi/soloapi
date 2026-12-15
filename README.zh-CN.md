@@ -173,6 +173,12 @@ REDIS_URL=redis://redis:6379/0 docker compose -f deploy/docker-compose.yml --pro
 
 使用 `soloapi chat --stream` 或 `soloapi text --stream` 时，请先检查退出码，再使用输出结果。即使 HTTP 状态为 200，只要读取失败或 CLI 收到错误尾字段，命令就会返回非零退出码，并将错误写到标准错误流。已打印的内容仍保留在标准输出中。部分用量可能已经结算，请先核对请求日志再重试。
 
+缓冲响应通过 `X-SoloAPI-Charge-Nano-USD`（整数 nano-USD）返回本次实扣金额，客户端无需查询请求日志即可展示本次请求费用。钱包无法覆盖全部应付金额时，同一响应通过 `X-SoloAPI-Undercollected-Nano-USD` 返回未收差额，请求日志同时记录两项金额。图片生成、语音合成与转写的缓冲响应返回同样的响应头。流式响应在响应头发出后才结算，因此只在请求日志中记录费用。视频任务在结算后通过任务对象的 `charge_nano_usd` 字段返回收费金额。
+
+任务预算的过期时间随活动顺延。每次携带 `X-SoloAPI-Task-Id` 的子调用会把预留过期时间向后推 30 分钟，不改变预留金额，因此长时间运行的智能体在持续调用期间不会丢失预算。停止调用的任务通过预留回收释放未使用预算。
+
+工作区通过 `billing:manage` 权限配置支付账户。能配置支付账户的工作区也会自行提供支付凭据与 webhook 密钥，因此可以为自己工作区的订单签署 webhook 事件并给钱包充值。请把 `billing:manage` 视为该工作区余额的控制权，只授予可信人员；若由平台方统一承担上游模型成本，请先将钱包充值记录与支付渠道核对，再计入收入。漏洞报告方式见 [SECURITY.md](SECURITY.md)。
+
 ## 为一个模型供应商配置多把密钥
 
 进入 **Admin → Providers**，编辑供应商，添加带名称的上游密钥并保存。更换时可在同一次编辑中添加新密钥，并为旧密钥选择 **Remove on save**。模型和路由继续使用原供应商配置。
@@ -208,7 +214,10 @@ API 密钥每日限额按预留发生时的 UTC 日期计算，包括进行中�
 
 ```bash
 go version
+gofmt -l .
 go vet ./...
+go install honnef.co/go/tools/cmd/staticcheck@2025.1.1
+$(go env GOPATH)/bin/staticcheck ./...
 TEST_DATABASE_URL="postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_test?sslmode=disable" go test -race -p 1 -count=1 ./...
 SMOKE_DATABASE_URL="postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_smoke?sslmode=disable" ./scripts/acceptance-smoke.sh
 cd web
