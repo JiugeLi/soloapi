@@ -144,12 +144,15 @@ func runChat(client *http.Client, baseURL, apiKey string, args []string, stdout,
 
 	if *stream {
 		scanner := bufio.NewScanner(resp.Body)
+		// Match the gateway SSE line limit.
+		scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 		for scanner.Scan() {
 			line := scanner.Text()
-			if !strings.HasPrefix(line, "data: ") {
+			payload, ok := strings.CutPrefix(line, "data:")
+			if !ok {
 				continue
 			}
-			data := strings.TrimSpace(line[6:])
+			data := strings.TrimSpace(payload)
 			if data == "" || data == "[DONE]" {
 				continue
 			}
@@ -165,6 +168,15 @@ func runChat(client *http.Client, baseURL, apiKey string, args []string, stdout,
 			}
 		}
 		fmt.Fprintln(stdout)
+		if err := scanner.Err(); err != nil {
+			fmt.Fprintf(stderr, "chat stream read failed: %v\n", err)
+			return 1
+		}
+		// Settlement can fail after [DONE]. Trailers are available only after EOF.
+		if code := resp.Trailer.Get("X-SoloAPI-Stream-Error"); code != "" {
+			fmt.Fprintf(stderr, "chat stream failed: %s (check request logs before retrying)\n", code)
+			return 1
+		}
 		return 0
 	}
 
