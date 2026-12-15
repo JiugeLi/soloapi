@@ -168,6 +168,8 @@ Token-priced requests settle using usage reported by the upstream provider. If a
 
 An interrupted stream settles any token usage received before the interruption. Missing usage produces an error and releases the request reservation without a token debit. An incomplete flat-rate model stream also releases its reservation. Once stream headers have been sent, the gateway reports finalization errors in the request log and the `X-SoloAPI-Stream-Error` HTTP trailer.
 
+For `soloapi chat --stream` and `soloapi text --stream`, check the exit status before accepting the output. A read error or an error trailer received by the CLI produces a nonzero exit status and a diagnostic on stderr, even after HTTP 200. Text already printed remains on stdout. Check the request log before retrying because some usage may already have settled.
+
 A buffered response reports the settled debit in `X-SoloAPI-Charge-Nano-USD` (integer nano-USD), so a client can show the cost of its own request without querying the request log. Streaming responses settle after their headers are sent, so they report the charge only in the request log.
 
 A task budget's expiry follows activity. Each sub-call that presents `X-SoloAPI-Task-Id` pushes the hold's expiry forward by 30 minutes without changing the reserved amount, so a long agent run keeps its budget while it is working. A run that stops calling releases its unused budget through hold recovery.
