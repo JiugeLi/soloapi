@@ -623,9 +623,11 @@ func (h *Handler) dispatchModel(
 	estTokens, usageBound := EstimateInputTokens(payload, tokenLimit)
 	if wsSettings.ContextCompaction.Enabled {
 		shape := compactionShapeForProtocol(clientProto)
-		compacted := h.maybeCompactPayload(r.Context(), p, payload, shape, wsSettings.ContextCompaction, estTokens)
-		payload = compacted
-		estTokens, usageBound = EstimateInputTokens(payload, tokenLimit)
+		compacted, changed := h.maybeCompactPayload(r.Context(), p, payload, shape, wsSettings.ContextCompaction, estTokens)
+		if changed {
+			payload = compacted
+			estTokens, usageBound = EstimateInputTokens(payload, tokenLimit)
+		}
 	}
 	if estTokens > tokenLimit {
 		msg := fmt.Sprintf("estimated input tokens (%d) exceed configured limit (%d)", estTokens, tokenLimit)

@@ -288,22 +288,22 @@ func (h *Handler) maybeCompactPayload(
 	shape CompactionShape,
 	cfg ContextCompactionConfig,
 	currentTokens int,
-) map[string]any {
+) (map[string]any, bool) {
 	if !cfg.Enabled {
-		return payload
+		return payload, false
 	}
 	threshold := effectiveCompactionThreshold(cfg.ThresholdTokens)
 	if currentTokens < threshold {
-		return payload
+		return payload, false
 	}
 	key := compactionMessagesKey(shape)
 	messages, ok := payload[key].([]any)
 	if !ok {
-		return payload
+		return payload, false
 	}
 	plan := PlanCompaction(messages, shape, cfg.KeepRecentMessages)
 	if plan == nil {
-		return payload
+		return payload, false
 	}
 
 	var dropped []any
@@ -313,7 +313,7 @@ func (h *Handler) maybeCompactPayload(
 		}
 	}
 	if len(dropped) == 0 {
-		return payload
+		return payload, false
 	}
 
 	var summary string
@@ -322,12 +322,12 @@ func (h *Handler) maybeCompactPayload(
 			summary = modelSummary
 		} else {
 			// Safe fallback if summarizer fails: leave payload untouched rather than guessing if configured model failed.
-			return payload
+			return payload, false
 		}
 	} else {
 		summary = extractiveCompactionSummary(dropped, shape)
 	}
-	return ApplyCompaction(payload, shape, plan, summary)
+	return ApplyCompaction(payload, shape, plan, summary), true
 }
 
 func (h *Handler) summarizeViaModel(ctx context.Context, p auth.Principal, summaryModel string, dropped []any, shape CompactionShape) (string, error) {

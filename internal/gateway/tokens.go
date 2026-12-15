@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 	"reflect"
@@ -161,12 +162,19 @@ func countTextTokens(s string) int {
 	asciiChars := 0
 	nonASCII := 0
 	for i := 0; i < len(s); {
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if size == 1 && r < utf8.RuneSelf {
-			asciiChars++
-		} else {
-			nonASCII++
+		if s[i] < utf8.RuneSelf {
+			// Eight high bits clear means eight one-byte runes.
+			if len(s)-i >= 8 && binary.LittleEndian.Uint64([]byte(s[i:i+8]))&0x8080808080808080 == 0 {
+				asciiChars += 8
+				i += 8
+			} else {
+				asciiChars++
+				i++
+			}
+			continue
 		}
+		_, size := utf8.DecodeRuneInString(s[i:])
+		nonASCII++
 		i += size
 	}
 	// Approximate cl100k_base density: ~4 ASCII chars/token, ~1.5 non-ASCII runes/token.
