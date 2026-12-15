@@ -169,6 +169,8 @@ REDIS_URL=redis://redis:6379/0 docker compose -f deploy/docker-compose.yml --pro
 
 流式响应中断时，按中断前收到的 Token 用量结算。若缺少用量，系统报错并释放预留，不扣 Token 费用。按次定价的模型流未完整结束时也会释放预留。若已发送响应头，结算错误会记录在请求日志和 HTTP 尾字段 `X-SoloAPI-Stream-Error` 中。
 
+使用 `soloapi chat --stream` 或 `soloapi text --stream` 时，请先检查退出码，再使用输出结果。即使 HTTP 状态为 200，只要读取失败或 CLI 收到错误尾字段，命令就会返回非零退出码，并将错误写到标准错误流。已打印的内容仍保留在标准输出中。部分用量可能已经结算，请先核对请求日志再重试。
+
 ## 为一个模型供应商配置多把密钥
 
 进入 **Admin → Providers**，编辑供应商，添加带名称的上游密钥并保存。更换时可在同一次编辑中添加新密钥，并为旧密钥选择 **Remove on save**。模型和路由继续使用原供应商配置。
