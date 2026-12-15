@@ -154,3 +154,52 @@ func TestCLICommands(t *testing.T) {
 		}
 	}
 }
+
+func TestChatStreamFinalization(t *testing.T) {
+	const delta = "data:" + `{"choices":[{"delta":{"content":"partial"}}]}` + "\n\n"
+	for _, tc := range []struct {
+		name    string
+		trailer string
+		cut     bool
+		wantErr string
+	}{
+		{name: "success"},
+		{name: "billing after DONE", trailer: "settlement_failed", wantErr: "settlement_failed"},
+		{name: "missing usage", trailer: "upstream_usage_missing", wantErr: "upstream_usage_missing"},
+		{name: "upstream interruption", trailer: "upstream_stream_incomplete", wantErr: "upstream_stream_incomplete"},
+		{name: "truncated response", cut: true, wantErr: "unexpected EOF"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				if tc.cut {
+					w.Header().Set("Content-Length", "1024")
+					fmt.Fprint(w, delta)
+					return
+				}
+				w.Header().Set("Trailer", "X-SoloAPI-Stream-Error")
+				// A valid SSE event may exceed the default scanner limit.
+				fmt.Fprint(w, "data:", strings.Repeat(" ", 70*1024), "{}\n\n")
+				fmt.Fprint(w, delta, "data: [DONE]\n\n")
+				if tc.trailer != "" {
+					w.Header().Set("X-SoloAPI-Stream-Error", tc.trailer)
+				}
+			}))
+			defer srv.Close()
+			t.Setenv("SOLOAPI_URL", srv.URL)
+			t.Setenv("SOLOAPI_API_KEY", "sk-test")
+			var out, diagnostics bytes.Buffer
+			code := run([]string{"chat", "--stream", "hi"}, &out, &diagnostics)
+			if out.String() != "partial\n" {
+				t.Fatalf("unexpected stdout: %q", out.String())
+			}
+			if tc.wantErr == "" {
+				if code != 0 || diagnostics.Len() != 0 {
+					t.Fatalf("expected success, got %d: %s", code, diagnostics.String())
+				}
+			} else if code == 0 || !strings.Contains(diagnostics.String(), tc.wantErr) {
+				t.Fatalf("expected failure containing %q, got %d: %q", tc.wantErr, code, diagnostics.String())
+			}
+		})
+	}
+}
