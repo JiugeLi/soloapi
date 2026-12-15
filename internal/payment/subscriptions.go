@@ -127,13 +127,13 @@ func (s *Service) CreatePlan(ctx context.Context, in CreatePlanInput) (Membershi
 	if interval != "month" && interval != "year" {
 		return MembershipPlan{}, errors.New("billing_interval must be month or year")
 	}
-	currency := strings.ToUpper(strings.TrimSpace(in.Currency))
-	if currency == "" {
-		currency = "USD"
+	currency, err := normalizeBillingCurrency(in.Currency)
+	if err != nil {
+		return MembershipPlan{}, err
 	}
 
 	var p MembershipPlan
-	err := s.pool.QueryRow(ctx, `
+	err = s.pool.QueryRow(ctx, `
 		INSERT INTO membership_plans (
 			id, workspace_id, app_id, slug, name, description,
 			billing_interval, price_minor, currency,
@@ -230,7 +230,11 @@ func (s *Service) UpdatePlan(ctx context.Context, wsID, planID uuid.UUID, in Upd
 		cur.PriceMinor = *in.PriceMinor
 	}
 	if in.Currency != nil {
-		cur.Currency = strings.ToUpper(strings.TrimSpace(*in.Currency))
+		normalized, err := normalizeBillingCurrency(*in.Currency)
+		if err != nil {
+			return MembershipPlan{}, err
+		}
+		cur.Currency = normalized
 	}
 	if in.MonthlyCreditNanoUSD != nil {
 		if *in.MonthlyCreditNanoUSD < 0 {
