@@ -77,9 +77,9 @@ func (h *RuntimeHandler) requireRuntimeToken(next http.Handler) http.Handler {
 		rawToken := strings.TrimSpace(authHdr[7:])
 
 		var (
-			rc       appRuntimeContext
-			hash     *string
-			status   string
+			rc     appRuntimeContext
+			hash   *string
+			status string
 		)
 		err = h.pool.QueryRow(r.Context(), `
 			SELECT a.id, a.slug, a.name, a.runtime_token_hash, a.status,

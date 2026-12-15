@@ -21,34 +21,34 @@ import (
 const maxExportRows = 5000
 
 type logQueryFilter struct {
-	WorkspaceID   uuid.UUID
-	AppID         *uuid.UUID
-	UserID        *uuid.UUID
-	RequestID     string
-	TaskID        string
-	ProviderSlug  string
-	ModelSlug     string
-	Kind          string
-	StatusMode    string // "success", "error", "code", or ""
-	StatusCode    int
-	SearchQuery   string
-	From          *time.Time
-	To            *time.Time
-	CursorTime    *time.Time
-	CursorID      *uuid.UUID
-	Limit         int
-	Offset        int
-	CanReadWS     bool
+	WorkspaceID  uuid.UUID
+	AppID        *uuid.UUID
+	UserID       *uuid.UUID
+	RequestID    string
+	TaskID       string
+	ProviderSlug string
+	ModelSlug    string
+	Kind         string
+	StatusMode   string // "success", "error", "code", or ""
+	StatusCode   int
+	SearchQuery  string
+	From         *time.Time
+	To           *time.Time
+	CursorTime   *time.Time
+	CursorID     *uuid.UUID
+	Limit        int
+	Offset       int
+	CanReadWS    bool
 }
 
 type logSummary struct {
-	Total               int64 `json:"total"`
-	SuccessCount        int64 `json:"success_count"`
-	ErrorCount          int64 `json:"error_count"`
-	TotalChargeNanoUSD  int64 `json:"total_charge_nano_usd"`
-	TotalCostNanoUSD    int64 `json:"total_cost_nano_usd"`
-	TotalProfitNanoUSD  int64 `json:"total_profit_nano_usd"`
-	AvgLatencyMS        int   `json:"avg_latency_ms"`
+	Total              int64 `json:"total"`
+	SuccessCount       int64 `json:"success_count"`
+	ErrorCount         int64 `json:"error_count"`
+	TotalChargeNanoUSD int64 `json:"total_charge_nano_usd"`
+	TotalCostNanoUSD   int64 `json:"total_cost_nano_usd"`
+	TotalProfitNanoUSD int64 `json:"total_profit_nano_usd"`
+	AvgLatencyMS       int   `json:"avg_latency_ms"`
 }
 
 func (w *Writer) parseLogFilter(r *http.Request, authSvc *auth.Service, defaultLimit, maxLimit int) (logQueryFilter, int, string, string) {

@@ -29,29 +29,29 @@ const videoHoldTTL = 2 * time.Hour
 
 // VideoJob represents one durable async video generation task in PostgreSQL.
 type VideoJob struct {
-	ID             uuid.UUID  `json:"id"`
-	Object         string     `json:"object"`
-	WorkspaceID    uuid.UUID  `json:"workspace_id,omitempty"`
-	AppID          uuid.UUID  `json:"app_id,omitempty"`
-	UserID         uuid.UUID  `json:"user_id,omitempty"`
-	HoldID         *uuid.UUID `json:"hold_id,omitempty"`
-	Model          string     `json:"model"`
-	CapabilityID   *uuid.UUID `json:"capability_id,omitempty"`
-	ProviderID     *uuid.UUID `json:"provider_id,omitempty"`
-	ProviderSlug   string     `json:"provider_slug,omitempty"`
-	UpstreamJobID  string     `json:"upstream_job_id,omitempty"`
-	UpstreamModel  string     `json:"upstream_model,omitempty"`
-	Status         string     `json:"status"`
-	Prompt         string     `json:"prompt,omitempty"`
-	Seconds        int        `json:"seconds"`
-	Size           string     `json:"size,omitempty"`
-	ContentURL     string     `json:"content_url,omitempty"`
-	ErrorMessage   string     `json:"error,omitempty"`
-	ChargeNanoUSD  int64      `json:"charge_nano_usd"`
-	CostNanoUSD    int64      `json:"cost_nano_usd"`
-	SettledAt      *time.Time `json:"settled_at,omitempty"`
-	CreatedAt      int64      `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
+	ID            uuid.UUID  `json:"id"`
+	Object        string     `json:"object"`
+	WorkspaceID   uuid.UUID  `json:"workspace_id,omitempty"`
+	AppID         uuid.UUID  `json:"app_id,omitempty"`
+	UserID        uuid.UUID  `json:"user_id,omitempty"`
+	HoldID        *uuid.UUID `json:"hold_id,omitempty"`
+	Model         string     `json:"model"`
+	CapabilityID  *uuid.UUID `json:"capability_id,omitempty"`
+	ProviderID    *uuid.UUID `json:"provider_id,omitempty"`
+	ProviderSlug  string     `json:"provider_slug,omitempty"`
+	UpstreamJobID string     `json:"upstream_job_id,omitempty"`
+	UpstreamModel string     `json:"upstream_model,omitempty"`
+	Status        string     `json:"status"`
+	Prompt        string     `json:"prompt,omitempty"`
+	Seconds       int        `json:"seconds"`
+	Size          string     `json:"size,omitempty"`
+	ContentURL    string     `json:"content_url,omitempty"`
+	ErrorMessage  string     `json:"error,omitempty"`
+	ChargeNanoUSD int64      `json:"charge_nano_usd"`
+	CostNanoUSD   int64      `json:"cost_nano_usd"`
+	SettledAt     *time.Time `json:"settled_at,omitempty"`
+	CreatedAt     int64      `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
 }
 
 func (h *Handler) handleCreateVideo(w http.ResponseWriter, r *http.Request) {

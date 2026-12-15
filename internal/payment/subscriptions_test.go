@@ -19,9 +19,9 @@ func TestMembershipSubscriptionsLifecycleRenewalCancelResumeOverdueAndDedupe(t *
 	ctx := context.Background()
 
 	var (
-		mu              sync.Mutex
-		cancelUpdates   []string
-		stripeAPICalls  int
+		mu             sync.Mutex
+		cancelUpdates  []string
+		stripeAPICalls int
 	)
 	stripeMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()

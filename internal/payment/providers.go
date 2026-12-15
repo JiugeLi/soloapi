@@ -27,10 +27,10 @@ import (
 )
 
 const (
-	defaultStripeAPIBase  = "https://api.stripe.com"
-	defaultWechatAPIBase  = "https://api.mch.weixin.qq.com"
-	stripeAPIVersion      = "2026-10-28.endive"
-	webhookToleranceSec   = 300
+	defaultStripeAPIBase   = "https://api.stripe.com"
+	defaultWechatAPIBase   = "https://api.mch.weixin.qq.com"
+	stripeAPIVersion       = "2026-10-28.endive"
+	webhookToleranceSec    = 300
 	defaultProviderTimeout = 15 * time.Second
 )
 

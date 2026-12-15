@@ -283,11 +283,11 @@ func TestImagesGenerationsAndEditsWithSizeLimit(t *testing.T) {
 
 	provID := createProvider(t, env, "img-prov", "openai", upstream.URL, "sk-img")
 	capID := createCapability(t, env, map[string]any{
-		"kind":               "tool",
-		"slug":               "gpt-image-1",
-		"name":               "GPT Image 1",
-		"pricing_unit":       "image",
-		"unit_price_nano_usd": 50_000_000, // $0.05/image
+		"kind":                 "tool",
+		"slug":                 "gpt-image-1",
+		"name":                 "GPT Image 1",
+		"pricing_unit":         "image",
+		"unit_price_nano_usd":  50_000_000, // $0.05/image
 		"procurement_nano_usd": 20_000_000,
 	})
 	createRoute(t, env, capID, provID, "gpt-image-upstream", "", 10)
@@ -526,7 +526,9 @@ func TestDurableVideosLifecycleRestartAndDeletion(t *testing.T) {
 	}
 	_ = otherUser
 	otherKeyRec := reqJSON(t, env.handler, http.MethodPost, "/api/v1/api-keys", otherTok, nil, map[string]any{"name": "other"})
-	var otherKey struct{ Key string `json:"key"` }
+	var otherKey struct {
+		Key string `json:"key"`
+	}
 	_ = json.Unmarshal(otherKeyRec.Body.Bytes(), &otherKey)
 
 	if crossRec := reqJSON(t, env.handler, http.MethodGet, "/v1/videos/"+v1.ID.String(), otherKey.Key, nil, nil); crossRec.Code != http.StatusNotFound {
@@ -586,10 +588,10 @@ func TestIndependentToolMCPAndAgentContracts(t *testing.T) {
 	ctx := context.Background()
 
 	var (
-		mu       sync.Mutex
-		sawSig   string
-		sawTS    string
-		sawBody  string
+		mu      sync.Mutex
+		sawSig  string
+		sawTS   string
+		sawBody string
 	)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)

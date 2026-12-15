@@ -1423,49 +1423,49 @@ func TestCalcTokenAmountNanoUSD_FixedExamples(t *testing.T) {
 		cacheWriteRate int64 = 3_750_000_000
 	)
 	cases := []struct {
-		name  string
-		usage protocol.Usage
+		name                     string
+		usage                    protocol.Usage
 		inR, outR, readR, writeR int64
-		want  int64
+		want                     int64
 	}{
 		{
 			name:  "plain input and output tokens",
 			usage: protocol.Usage{InputTokens: 1000, OutputTokens: 500},
 			inR:   inRate, outR: outRate, readR: cacheReadRate, writeR: cacheWriteRate,
-			want:  3_000_000 + 7_500_000, // 10_500_000
+			want: 3_000_000 + 7_500_000, // 10_500_000
 		},
 		{
 			name:  "cache read subset subtracted from input tokens",
 			usage: protocol.Usage{InputTokens: 1000, OutputTokens: 100, CacheReadTokens: 800},
 			inR:   inRate, outR: outRate, readR: cacheReadRate, writeR: cacheWriteRate,
 			// 200*3e9 + 800*3e8 + 100*15e9 = 600_000 + 240_000 + 1_500_000
-			want:  2_340_000,
+			want: 2_340_000,
 		},
 		{
 			name:  "cache read plus cache write subset subtraction",
 			usage: protocol.Usage{InputTokens: 1000, OutputTokens: 200, CacheReadTokens: 500, CacheCreationTokens: 300},
 			inR:   inRate, outR: outRate, readR: cacheReadRate, writeR: cacheWriteRate,
 			// 200*3e9 + 500*3e8 + 300*3.75e9 + 200*15e9 = 600_000 + 150_000 + 1_125_000 + 3_000_000
-			want:  4_875_000,
+			want: 4_875_000,
 		},
 		{
 			name:  "cache tokens exceeding input tokens clamp cleanly",
 			usage: protocol.Usage{InputTokens: 500, OutputTokens: 0, CacheReadTokens: 900, CacheCreationTokens: 200},
 			inR:   inRate, outR: outRate, readR: cacheReadRate, writeR: cacheWriteRate,
 			// 500*3e8 / 1e6
-			want:  150_000,
+			want: 150_000,
 		},
 		{
 			name:  "integer truncating division floors fractional nano-USD",
 			usage: protocol.Usage{InputTokens: 1, OutputTokens: 0},
 			inR:   1_999_999, outR: 0, readR: 0, writeR: 0,
-			want:  1,
+			want: 1,
 		},
 		{
 			name:  "sub-nano-USD product truncates to 0",
 			usage: protocol.Usage{InputTokens: 1, OutputTokens: 0},
 			inR:   999_999, outR: 0, readR: 0, writeR: 0,
-			want:  0,
+			want: 0,
 		},
 	}
 	for _, tc := range cases {
@@ -1585,7 +1585,9 @@ func TestGatewayUndercollectionExplicitlyRecorded(t *testing.T) {
 	if keyRec.Code != http.StatusCreated {
 		t.Fatalf("create key2: %d %s", keyRec.Code, keyRec.Body.String())
 	}
-	var key2 struct{ Key string `json:"key"` }
+	var key2 struct {
+		Key string `json:"key"`
+	}
 	_ = json.Unmarshal(keyRec.Body.Bytes(), &key2)
 
 	wallet2, err := env.ledger.Credit(ctx, billing.CreditInput{

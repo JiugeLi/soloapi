@@ -366,7 +366,9 @@ func TestCloudflareAppDeployAndRuntimeFlow(t *testing.T) {
 	if appRec.Code != http.StatusCreated {
 		t.Fatalf("create app: %d %s", appRec.Code, appRec.Body.String())
 	}
-	var app struct{ ID string `json:"id"` }
+	var app struct {
+		ID string `json:"id"`
+	}
 	_ = json.Unmarshal(appRec.Body.Bytes(), &app)
 
 	intRec := reqJSON(t, r, http.MethodPost, "/api/v1/deploy/integrations", initRes.Token, nil, map[string]any{
@@ -376,7 +378,9 @@ func TestCloudflareAppDeployAndRuntimeFlow(t *testing.T) {
 	if intRec.Code != http.StatusCreated {
 		t.Fatalf("create integration: %d %s", intRec.Code, intRec.Body.String())
 	}
-	var integ struct{ ID string `json:"id"` }
+	var integ struct {
+		ID string `json:"id"`
+	}
 	_ = json.Unmarshal(intRec.Body.Bytes(), &integ)
 
 	depRec := reqJSON(t, r, http.MethodPost, "/api/v1/apps/"+app.ID+"/deployments", initRes.Token, nil, map[string]any{
@@ -423,7 +427,9 @@ func TestCloudflareAppDeployAndRuntimeFlow(t *testing.T) {
 		t.Fatalf("app-runtime register failed: %d %s", regRec.Code, regRec.Body.String())
 	}
 	var regRes struct {
-		User struct{ UserID string `json:"user_id"` } `json:"user"`
+		User struct {
+			UserID string `json:"user_id"`
+		} `json:"user"`
 	}
 	_ = json.Unmarshal(regRec.Body.Bytes(), &regRes)
 
@@ -518,7 +524,9 @@ func TestCloudflareRollbackCycleFailureAndConcurrency(t *testing.T) {
 	if invRec.Code != http.StatusCreated {
 		t.Fatalf("invite ws2 owner: %d %s", invRec.Code, invRec.Body.String())
 	}
-	var invOut struct{ Token string `json:"token"` }
+	var invOut struct {
+		Token string `json:"token"`
+	}
 	_ = json.Unmarshal(invRec.Body.Bytes(), &invOut)
 	_, ws2AdminTok, err := authSvc.Login(ctx, uuid.MustParse(ws2.ID), uuid.MustParse(ws2.SoloMuxAppID), "ws2owner@test.dev", "UserPass123!")
 	if err != nil {
@@ -537,7 +545,9 @@ func TestCloudflareRollbackCycleFailureAndConcurrency(t *testing.T) {
 	if appRec.Code != http.StatusCreated {
 		t.Fatalf("create app: %d %s", appRec.Code, appRec.Body.String())
 	}
-	var app struct{ ID string `json:"id"` }
+	var app struct {
+		ID string `json:"id"`
+	}
 	_ = json.Unmarshal(appRec.Body.Bytes(), &app)
 
 	intRec := reqJSON(t, r, http.MethodPost, "/api/v1/deploy/integrations", initRes.Token, nil, map[string]any{
@@ -547,7 +557,9 @@ func TestCloudflareRollbackCycleFailureAndConcurrency(t *testing.T) {
 	if intRec.Code != http.StatusCreated {
 		t.Fatalf("create integration: %d %s", intRec.Code, intRec.Body.String())
 	}
-	var integ struct{ ID string `json:"id"` }
+	var integ struct {
+		ID string `json:"id"`
+	}
 	_ = json.Unmarshal(intRec.Body.Bytes(), &integ)
 
 	fetchLive := func(worker string) (string, string) {
@@ -657,7 +669,9 @@ func TestCloudflareRollbackCycleFailureAndConcurrency(t *testing.T) {
 	}
 
 	listRec := reqJSON(t, r, http.MethodGet, "/api/v1/apps/"+app.ID+"/deployments", initRes.Token, nil, nil)
-	var listRes struct{ Deployments []deploy.AppDeployment `json:"deployments"` }
+	var listRes struct {
+		Deployments []deploy.AppDeployment `json:"deployments"`
+	}
 	_ = json.Unmarshal(listRec.Body.Bytes(), &listRes)
 	for _, item := range listRes.Deployments {
 		if item.ID == depA.ID && item.Status != "active" {

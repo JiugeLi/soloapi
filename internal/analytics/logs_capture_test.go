@@ -61,7 +61,9 @@ func TestIndexedRequestLogsFilterPaginationAndScopedExport(t *testing.T) {
 	}
 	var memRes struct {
 		Token string `json:"token"`
-		User  struct{ UserID uuid.UUID `json:"user_id"` } `json:"user"`
+		User  struct {
+			UserID uuid.UUID `json:"user_id"`
+		} `json:"user"`
 	}
 	_ = json.Unmarshal(regMem.Body.Bytes(), &memRes)
 	mem1 := memRes.User.UserID
@@ -271,7 +273,9 @@ func TestOptInSessionCaptureRedactionPermissionsAndRetention(t *testing.T) {
 	})
 	var memRes struct {
 		Token string `json:"token"`
-		User  struct{ UserID uuid.UUID `json:"user_id"` } `json:"user"`
+		User  struct {
+			UserID uuid.UUID `json:"user_id"`
+		} `json:"user"`
 	}
 	_ = json.Unmarshal(regMem.Body.Bytes(), &memRes)
 
