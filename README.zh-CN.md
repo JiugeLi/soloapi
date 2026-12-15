@@ -10,7 +10,7 @@ SoloAPI 是面向 AI 应用与 Agent Harness 的开源 SaaS 底座，支持自�
 
 借助 **SoloAPI CLI**，你可以在终端检查服务、试用模型、管理应用和查看用量。核心服务可通过 Go 与 PostgreSQL 或 Docker Compose 部署到自己的服务器。工作区支持绑定自定义域名，应用也可选择发布到 Cloudflare Workers。
 
-[本地开发](#本地开发) · [Docker Compose 部署](#docker-compose-部署) · [完整验证](#完整验证) · [贡献者与编程智能体指南](AGENTS.md)
+[本地开发](#本地开发) · [Docker Compose 部署](#docker-compose-部署) · [完整验证](#完整验证) · [贡献者与编程智能体指南](AGENTS.md) · [安全策略](SECURITY.md)
 
 > **使用 AI 编程工具开发本项目时**，请先阅读 [AGENTS.md](AGENTS.md)，了解架构约束、开发优先级、验收标准与交接要求。如果工具不会自动加载项目规则，请将这两份文件一起提供给它。
 
@@ -173,7 +173,7 @@ REDIS_URL=redis://redis:6379/0 docker compose -f deploy/docker-compose.yml --pro
 
 使用 `soloapi chat --stream` 或 `soloapi text --stream` 时，请先检查退出码，再使用输出结果。即使 HTTP 状态为 200，只要读取失败或 CLI 收到错误尾字段，命令就会返回非零退出码，并将错误写到标准错误流。已打印的内容仍保留在标准输出中。部分用量可能已经结算，请先核对请求日志再重试。
 
-缓冲响应通过 `X-SoloAPI-Charge-Nano-USD`（整数 nano-USD）返回本次实扣金额，客户端无需查询请求日志即可展示本次请求费用。钱包无法覆盖全部应付金额时，同一响应通过 `X-SoloAPI-Undercollected-Nano-USD` 返回未收差额，请求日志同时记录两项金额。图片生成、语音合成与转写的缓冲响应返回同样的响应头。流式响应在响应头发出后才结算，因此只在请求日志中记录费用。视频任务在结算后通过任务对象的 `charge_nano_usd` 字段返回收费金额。
+缓冲响应通过 `X-SoloAPI-Charge-Nano-USD`（整数 nano-USD）返回本次实扣金额，客户端无需查询请求日志即可展示本次请求费用。钱包无法覆盖全部应付金额时，同一响应通过 `X-SoloAPI-Undercollected-Nano-USD` 返回未收差额，请求日志同时记录两项金额。图片生成、语音合成与转写的缓冲响应返回同样的响应头。流式响应在响应头发出后才结算，因此只在请求日志中记录费用。视频任务通过任务对象的 `charge_nano_usd` 字段展示收费金额，仅在任务完成后扣款。
 
 任务预算的过期时间随活动顺延。每次携带 `X-SoloAPI-Task-Id` 的子调用会把预留过期时间向后推 30 分钟，不改变预留金额，因此长时间运行的智能体在持续调用期间不会丢失预算。停止调用的任务通过预留回收释放未使用预算。
 
