@@ -247,6 +247,23 @@ func passthroughSSE(w http.ResponseWriter, body io.Reader, proto Protocol) (Usag
 }
 
 func tapSSEUsage(data []byte, proto Protocol) (Usage, bool) {
+	// Most deltas carry only output text. A literal usage key or terminal
+	// marker warrants parsing. Escapes can encode either, so take the
+	// general JSON path whenever the event contains a backslash.
+	if !bytes.Contains(data, []byte(`"usage"`)) && bytes.IndexByte(data, '\\') < 0 {
+		switch proto {
+		case ProtocolAnthropicMessages:
+			if !bytes.Contains(data, []byte(`"message_stop"`)) {
+				return Usage{}, false
+			}
+		case ProtocolOpenAIResponses:
+			if !bytes.Contains(data, []byte(`"response.completed"`)) && !bytes.Contains(data, []byte(`"response.incomplete"`)) {
+				return Usage{}, false
+			}
+		default:
+			return Usage{}, false
+		}
+	}
 	var parsed map[string]any
 	if json.Unmarshal(data, &parsed) != nil {
 		return Usage{}, false
