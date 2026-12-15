@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -673,5 +674,95 @@ func TestIndependentToolMCPAndAgentContracts(t *testing.T) {
 	}
 	if err := env.ledger.ReconcileWallet(ctx, env.walletID); err != nil {
 		t.Fatalf("reconcile: %v", err)
+	}
+}
+
+func TestMediaResponsesReportSettledChargeAndShortfall(t *testing.T) {
+	env, _ := setupMediaGatewayEnv(t)
+	ctx := context.Background()
+
+	var (
+		mu      sync.Mutex
+		payload = `{"data":[{"b64_json":"aQ=="},{"b64_json":"ag=="}]}`
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		body := payload
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, body)
+	}))
+	defer upstream.Close()
+
+	provID := createProvider(t, env, "metered-img-prov", "openai", upstream.URL, "sk-metered-img")
+	capID := createCapability(t, env, map[string]any{
+		"kind":                 "tool",
+		"slug":                 "metered-img",
+		"name":                 "Metered Image",
+		"pricing_unit":         "image",
+		"unit_price_nano_usd":  50_000_000, // $0.05 per image
+		"procurement_nano_usd": 20_000_000,
+	})
+	createRoute(t, env, capID, provID, "metered-img-up", "", 10)
+
+	// Two images at $0.05 each: the response reports the $0.10 settled debit and no shortfall.
+	rec := reqJSON(t, env.handler, http.MethodPost, "/v1/images/generations", env.apiKey, nil, map[string]any{
+		"model": "metered-img", "prompt": "two mountains", "n": 2,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("images/generations: %d %s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("X-SoloAPI-Charge-Nano-USD"); got != "100000000" {
+		t.Fatalf("X-SoloAPI-Charge-Nano-USD = %q, want 100000000", got)
+	}
+	if got := rec.Header().Get("X-SoloAPI-Undercollected-Nano-USD"); got != "" {
+		t.Fatalf("unexpected X-SoloAPI-Undercollected-Nano-USD = %q on a fully covered debit", got)
+	}
+	w1, err := env.ledger.GetWallet(ctx, env.wsID, env.appID, env.userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w1.BalanceNanoUSD != 10*billing.NanoUSDPerUSD-100_000_000 {
+		t.Fatalf("balance after covered image call = %d", w1.BalanceNanoUSD)
+	}
+
+	// The upstream returns 300 images for a request that reserved one. The wallet cannot
+	// cover $15, so the settled debit is capped and the shortfall is reported.
+	var many strings.Builder
+	many.WriteString(`{"data":[`)
+	for i := 0; i < 300; i++ {
+		if i > 0 {
+			many.WriteByte(',')
+		}
+		many.WriteString(`{"b64_json":"aQ=="}`)
+	}
+	many.WriteString(`]}`)
+	mu.Lock()
+	payload = many.String()
+	mu.Unlock()
+
+	short := reqJSON(t, env.handler, http.MethodPost, "/v1/images/generations", env.apiKey, nil, map[string]any{
+		"model": "metered-img", "prompt": "too many images", "n": 1,
+	})
+	if short.Code != http.StatusOK {
+		t.Fatalf("capped images/generations: %d %s", short.Code, short.Body.String())
+	}
+	charge, err := strconv.ParseInt(short.Header().Get("X-SoloAPI-Charge-Nano-USD"), 10, 64)
+	if err != nil {
+		t.Fatalf("missing or invalid charge header %q: %v", short.Header().Get("X-SoloAPI-Charge-Nano-USD"), err)
+	}
+	under, err := strconv.ParseInt(short.Header().Get("X-SoloAPI-Undercollected-Nano-USD"), 10, 64)
+	if err != nil {
+		t.Fatalf("missing or invalid undercollected header %q: %v", short.Header().Get("X-SoloAPI-Undercollected-Nano-USD"), err)
+	}
+	if charge <= 0 || under <= 0 || charge+under != 300*50_000_000 {
+		t.Fatalf("charge=%d undercollected=%d, want positive values summing to %d", charge, under, 300*50_000_000)
+	}
+	w2, err := env.ledger.GetWallet(ctx, env.wsID, env.appID, env.userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w2.BalanceNanoUSD != w1.BalanceNanoUSD-charge || w2.ReservedNanoUSD != 0 {
+		t.Fatalf("wallet after capped image call: balance=%d reserved=%d, want balance=%d reserved=0", w2.BalanceNanoUSD, w2.ReservedNanoUSD, w1.BalanceNanoUSD-charge)
 	}
 }

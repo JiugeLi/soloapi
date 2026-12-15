@@ -1623,6 +1623,12 @@ func TestGatewayUndercollectionExplicitlyRecorded(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on capped overage, got %d %s", rec.Code, rec.Body.String())
 	}
+	if got := rec.Header().Get("X-SoloAPI-Charge-Nano-USD"); got != "2000000" {
+		t.Fatalf("X-SoloAPI-Charge-Nano-USD = %q, want 2000000", got)
+	}
+	if got := rec.Header().Get("X-SoloAPI-Undercollected-Nano-USD"); got != "3000000" {
+		t.Fatalf("X-SoloAPI-Undercollected-Nano-USD = %q, want 3000000", got)
+	}
 
 	gotW, err := env.ledger.GetWallet(ctx, env.wsID, env.appID, u2.UserID)
 	if err != nil || gotW.BalanceNanoUSD != 0 || gotW.ReservedNanoUSD != 0 {
