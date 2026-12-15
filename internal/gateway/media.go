@@ -74,7 +74,7 @@ func (h *Handler) readBoundedRequestBody(w http.ResponseWriter, r *http.Request,
 // handleCountTokens implements POST /v1/messages/count_tokens (Anthropic Messages token counting).
 func (h *Handler) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFromContext(r.Context())
-	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
+	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, h.modelRequestMaxBytes))
 	if err != nil {
 		writeAnthropicError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request body too large")
 		return

@@ -51,16 +51,17 @@ var nonBillableMCPMethods = map[string]bool{
 
 // Handler serves the unified /v1/* AI capability gateway and task budget endpoints.
 type Handler struct {
-	pool          *pgxpool.Pool
-	store         *capability.Store
-	ledger        *billing.Ledger
-	logger        *analytics.Writer
-	limiter       *RateLimiter
-	metrics       *RouteMetricsTracker
-	negCache      *ProtocolNegativeCache
-	client         *http.Client
-	signingSecret  []byte
-	maxUploadBytes int64
+	pool                 *pgxpool.Pool
+	store                *capability.Store
+	ledger               *billing.Ledger
+	logger               *analytics.Writer
+	limiter              *RateLimiter
+	metrics              *RouteMetricsTracker
+	negCache             *ProtocolNegativeCache
+	client               *http.Client
+	signingSecret        []byte
+	maxUploadBytes       int64
+	modelRequestMaxBytes int64
 }
 
 // NewHandler constructs a Gateway Handler with pooled HTTP transport.
@@ -76,15 +77,23 @@ func NewHandler(pool *pgxpool.Pool, store *capability.Store, ledger *billing.Led
 		ResponseHeaderTimeout: 60 * time.Second,
 	}
 	return &Handler{
-		pool:          pool,
-		store:         store,
-		ledger:        ledger,
-		logger:        logger,
-		limiter:       NewRateLimiter(),
-		metrics:       NewRouteMetricsTracker(),
-		negCache:      NewProtocolNegativeCache(),
-		client:        &http.Client{Transport: transport},
-		signingSecret: signingSecret,
+		pool:                 pool,
+		store:                store,
+		ledger:               ledger,
+		logger:               logger,
+		limiter:              NewRateLimiter(),
+		metrics:              NewRouteMetricsTracker(),
+		negCache:             NewProtocolNegativeCache(),
+		client:               &http.Client{Transport: transport},
+		signingSecret:        signingSecret,
+		modelRequestMaxBytes: 8 << 20,
+	}
+}
+
+// SetModelRequestMaxBytes configures the JSON request limit before serving traffic.
+func (h *Handler) SetModelRequestMaxBytes(limit int64) {
+	if limit > 0 {
+		h.modelRequestMaxBytes = limit
 	}
 }
 
@@ -403,9 +412,8 @@ func (h *Handler) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 }
 
 func (h *Handler) readModelJSONPayload(w http.ResponseWriter, r *http.Request, p auth.Principal) (map[string]any, string, bool) {
-	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "failed to read request body")
+	rawBody, ok := h.readBoundedRequestBody(w, r, h.modelRequestMaxBytes)
+	if !ok {
 		return nil, "", false
 	}
 	var payload map[string]any
@@ -499,9 +507,8 @@ func (h *Handler) handleInvokeKind(kind string) http.HandlerFunc {
 		if !checkAPIKeyModelScope(w, p, slug, false) {
 			return
 		}
-		rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
-		if err != nil {
-			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "failed to read request body")
+		rawBody, ok := h.readBoundedRequestBody(w, r, h.modelRequestMaxBytes)
+		if !ok {
 			return
 		}
 
@@ -656,6 +663,33 @@ func (h *Handler) dispatchModel(
 		return
 	}
 
+	ordered := OrderCandidatesWithAffinity(target.Candidates, target.Capability.RoutingStrategy, clientProto, h.metrics, h.negCache, affinityID)
+	compatible := ordered[:0]
+	checks := make(map[protocol.Protocol]error)
+	var incompatible error
+	for _, candidate := range ordered {
+		proto := candidate.EffectiveProtocol
+		err, checked := checks[proto]
+		if !checked {
+			err = protocol.ValidateRequestTranslation(clientProto, proto, payload)
+			checks[proto] = err
+		}
+		if err != nil {
+			if proto == protocol.ProtocolOpenAIResponses && clientProto == protocol.ProtocolOpenAIChat && (candidate.UpstreamProtocol == "" || candidate.UpstreamProtocol == "auto") {
+				candidate.EffectiveProtocol = clientProto
+			} else {
+				incompatible = err
+				continue
+			}
+		}
+		compatible = append(compatible, candidate)
+	}
+	if len(compatible) == 0 && incompatible != nil {
+		h.enqueueLog(p, reqID, uuid.Nil, target.Capability, "", http.StatusUnprocessableEntity, start, 0, 0, 0, 0, 0, 0, incompatible.Error())
+		httpx.WriteError(w, http.StatusUnprocessableEntity, "unsupported_input", incompatible.Error())
+		return
+	}
+
 	minimumCharge := target.Capability.UnitPriceNanoUSD
 	if hasTokenPricing(target.Capability) {
 		minimumCharge = 1
@@ -706,8 +740,6 @@ func (h *Handler) dispatchModel(
 		}
 	}
 
-	ordered := OrderCandidatesWithAffinity(target.Candidates, target.Capability.RoutingStrategy, clientProto, h.metrics, h.negCache, affinityID)
-
 	var (
 		resp         *http.Response
 		usedCand     capability.RouteCandidate
@@ -732,6 +764,11 @@ func (h *Handler) dispatchModel(
 			ApplySessionAffinityHeaders(req.Header, affinityID)
 			if upProto == protocol.ProtocolAnthropicMessages {
 				req.Header.Set("anthropic-version", "2023-06-01")
+				if clientProto == upProto {
+					for _, value := range r.Header.Values("Anthropic-Beta") {
+						req.Header.Add("Anthropic-Beta", value)
+					}
+				}
 				if apiKey != "" {
 					req.Header.Set("x-api-key", apiKey)
 				}
@@ -747,7 +784,7 @@ func (h *Handler) dispatchModel(
 		})
 	}
 
-	for _, cand := range ordered {
+	for _, cand := range compatible {
 		upModel := cand.UpstreamModel
 		if upModel == "" {
 			upModel = slug
@@ -764,6 +801,10 @@ func (h *Handler) dispatchModel(
 			upProto = protocol.ProtocolOpenAIChat
 			attemptStart = time.Now()
 			upResp, doErr = doAttempt(cand.RouteCandidate, upProto, upModel)
+		}
+		if errors.Is(doErr, protocol.ErrUnsupportedInput) {
+			incompatible = doErr
+			continue
 		}
 		if doErr != nil {
 			lastErr = doErr
@@ -793,6 +834,11 @@ func (h *Handler) dispatchModel(
 			_ = h.ledger.ReleaseQuota(context.Background(), quotaHold.ID)
 		} else if !hasTask {
 			h.releaseRequestHold(reqID, hold.ID)
+		}
+		if lastErr == nil && incompatible != nil {
+			h.enqueueLog(p, reqID, taskID, effCap, "", http.StatusUnprocessableEntity, start, 0, 0, 0, 0, 0, 0, incompatible.Error())
+			httpx.WriteError(w, http.StatusUnprocessableEntity, "unsupported_input", incompatible.Error())
+			return
 		}
 		msg := "all upstream providers failed"
 		if lastErr != nil {
@@ -1188,9 +1234,9 @@ func (h *Handler) finalizeQuotaBillingAndLog(
 	defer cancel()
 
 	var (
-		cost       int64
-		logErr     error
-		quotaErr   error
+		cost     int64
+		logErr   error
+		quotaErr error
 	)
 	if statusCode < 400 && streamErr == nil {
 		cost = calcProcurementCost(capItem, usedCand, usage)

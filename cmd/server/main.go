@@ -73,6 +73,7 @@ func main() {
 		analyticsWriter.RunRollupScheduler(ctx)
 	}()
 	gatewayHandler := gateway.NewHandler(pool, capStore, ledger, analyticsWriter, cfg.MasterEncryptionKey)
+	gatewayHandler.SetModelRequestMaxBytes(cfg.ModelRequestMaxBytes)
 	if cfg.RedisURL != "" {
 		rc, err := redisx.NewClientLazy(cfg.RedisURL)
 		if err != nil {

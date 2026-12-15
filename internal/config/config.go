@@ -7,22 +7,24 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strconv"
 	"strings"
 )
 
 // Config holds runtime settings loaded from environment variables.
 type Config struct {
-	Env                 string
-	Port                string
-	PublicOrigin        string
-	DatabaseURL         string
-	RedisURL            string
-	MasterEncryptionKey []byte
-	SMTPHost            string
-	SMTPPort            string
-	SMTPUser            string
-	SMTPPass            string
-	SMTPFrom            string
+	Env                  string
+	Port                 string
+	PublicOrigin         string
+	DatabaseURL          string
+	RedisURL             string
+	ModelRequestMaxBytes int64
+	MasterEncryptionKey  []byte
+	SMTPHost             string
+	SMTPPort             string
+	SMTPUser             string
+	SMTPPass             string
+	SMTPFrom             string
 }
 
 // Load reads Config from environment variables with safe development defaults.
@@ -31,6 +33,11 @@ func Load() (Config, error) {
 	port := getEnv("PORT", "8080")
 	publicOrigin := strings.TrimRight(getEnv("PUBLIC_ORIGIN", "http://localhost:"+port), "/")
 	dbURL := getEnv("DATABASE_URL", "postgres://soloapi:soloapi@127.0.0.1:5432/soloapi?sslmode=disable")
+
+	limit, err := strconv.ParseInt(getEnv("MODEL_REQUEST_MAX_BYTES", "8388608"), 10, 64)
+	if err != nil || limit < 1 {
+		return Config{}, fmt.Errorf("MODEL_REQUEST_MAX_BYTES must be a positive integer")
+	}
 
 	keyRaw := strings.TrimSpace(os.Getenv("MASTER_ENCRYPTION_KEY"))
 	var masterKey []byte
@@ -52,17 +59,18 @@ func Load() (Config, error) {
 	}
 
 	return Config{
-		Env:                 env,
-		Port:                port,
-		PublicOrigin:        publicOrigin,
-		DatabaseURL:         dbURL,
-		RedisURL:            getEnv("REDIS_URL", ""),
-		MasterEncryptionKey: masterKey,
-		SMTPHost:            getEnv("SMTP_HOST", ""),
-		SMTPPort:            getEnv("SMTP_PORT", "587"),
-		SMTPUser:            getEnv("SMTP_USER", ""),
-		SMTPPass:            getEnv("SMTP_PASS", ""),
-		SMTPFrom:            getEnv("SMTP_FROM", ""),
+		Env:                  env,
+		Port:                 port,
+		PublicOrigin:         publicOrigin,
+		DatabaseURL:          dbURL,
+		ModelRequestMaxBytes: limit,
+		RedisURL:             getEnv("REDIS_URL", ""),
+		MasterEncryptionKey:  masterKey,
+		SMTPHost:             getEnv("SMTP_HOST", ""),
+		SMTPPort:             getEnv("SMTP_PORT", "587"),
+		SMTPUser:             getEnv("SMTP_USER", ""),
+		SMTPPass:             getEnv("SMTP_PASS", ""),
+		SMTPFrom:             getEnv("SMTP_FROM", ""),
 	}, nil
 }
 

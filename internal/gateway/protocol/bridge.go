@@ -102,6 +102,9 @@ func TranslateRequest(clientProto, upstreamProto Protocol, rawPayload map[string
 		return json.Marshal(cloned)
 	}
 
+	if err := ValidateRequestTranslation(clientProto, upstreamProto, rawPayload); err != nil {
+		return nil, err
+	}
 	var req CanonicalRequest
 	switch clientProto {
 	case ProtocolOpenAIResponses:

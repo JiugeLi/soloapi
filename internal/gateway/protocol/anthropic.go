@@ -85,6 +85,15 @@ func DecodeAnthropicRequest(raw map[string]any) CanonicalRequest {
 								})
 							}
 						}
+					case "document":
+						source, _ := bm["source"].(map[string]any)
+						if source["type"] == "base64" && source["media_type"] == "application/pdf" {
+							name := asString(bm["title"])
+							if name == "" {
+								name = "document.pdf"
+							}
+							parts = append(parts, ContentPart{Type: "file", File: map[string]any{"filename": name, "file_data": pdfDataPrefix + asString(source["data"])}})
+						}
 					case "tool_use":
 						argsBytes, _ := json.Marshal(bm["input"])
 						toolCalls = append(toolCalls, ToolCall{
@@ -171,6 +180,12 @@ func EncodeAnthropicRequest(req CanonicalRequest) map[string]any {
 				if p.Text != "" {
 					blocks = append(blocks, map[string]any{"type": "text", "text": p.Text})
 				}
+			case "file":
+				doc := map[string]any{"type": "document", "source": map[string]any{"type": "base64", "media_type": "application/pdf", "data": strings.TrimPrefix(asString(p.File["file_data"]), pdfDataPrefix)}}
+				if name := asString(p.File["filename"]); name != "" {
+					doc["title"] = name
+				}
+				blocks = append(blocks, doc)
 			case "image_url":
 				if p.Base64Data != "" {
 					mt := p.MediaType

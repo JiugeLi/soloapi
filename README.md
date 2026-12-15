@@ -164,6 +164,8 @@ SoloAPI runs natively in single-instance mode without Redis (`REDIS_URL` unset).
 
 ## Request settlement
 
+Model requests preserve native reasoning and attachment fields on same-protocol routes. Chat and Responses translate reasoning effort, image detail and file inputs. Inline Base64 PDFs can also bridge to and from Anthropic Messages. When a route cannot represent an input, the gateway tries a compatible route and returns HTTP 422 (`unsupported_input`) if none can carry it. Uploaded file IDs must belong to the upstream account that serves the request. Set `MODEL_REQUEST_MAX_BYTES` to adjust the JSON body limit (default 8 MiB, including Base64 encoding).
+
 Token-priced requests settle using usage reported by the upstream provider. If a request exceeds its hold, SoloAPI can use the wallet's unreserved balance for the difference. The request log shows the amount actually debited and records any cap. A task budget is a hard limit. Successful sub-calls accrue against that budget, and completing the task posts the wallet debit.
 
 An interrupted stream settles any token usage received before the interruption. Missing usage produces an error and releases the request reservation without a token debit. An incomplete flat-rate model stream also releases its reservation. Once stream headers have been sent, the gateway reports finalization errors in the request log and the `X-SoloAPI-Stream-Error` HTTP trailer.

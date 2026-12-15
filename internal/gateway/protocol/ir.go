@@ -54,11 +54,13 @@ type CanonicalMessage struct {
 
 // ContentPart represents a text, image, or thinking block inside a message.
 type ContentPart struct {
-	Type       string `json:"type"` // "text" | "image_url" | "thinking"
-	Text       string `json:"text,omitempty"`
-	ImageURL   string `json:"image_url,omitempty"`
-	MediaType  string `json:"media_type,omitempty"`
-	Base64Data string `json:"base64_data,omitempty"`
+	Type       string         `json:"type"` // "text" | "image_url" | "thinking"
+	Text       string         `json:"text,omitempty"`
+	File       map[string]any `json:"file,omitempty"`
+	Detail     string         `json:"detail,omitempty"`
+	ImageURL   string         `json:"image_url,omitempty"`
+	MediaType  string         `json:"media_type,omitempty"`
+	Base64Data string         `json:"base64_data,omitempty"`
 }
 
 // ToolDef represents a normalized function/tool declaration.
