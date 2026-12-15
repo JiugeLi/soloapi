@@ -192,16 +192,28 @@ func (s *Service) client() *http.Client {
 	return &http.Client{Timeout: defaultProviderTimeout}
 }
 
+func normalizeBillingCurrency(raw string) (string, error) {
+	cur := strings.ToUpper(strings.TrimSpace(raw))
+	if cur == "" {
+		cur = "USD"
+	}
+	if cur != "USD" && cur != "CNY" {
+		return "", errors.New("currency must be USD or CNY")
+	}
+	return cur, nil
+}
+
 // CreatePackage creates a purchasable credit package.
 func (s *Service) CreatePackage(ctx context.Context, wsID, appID uuid.UUID, name string, creditNanoUSD, priceMinor int64, currency string) (CreditPackage, error) {
 	if strings.TrimSpace(name) == "" || creditNanoUSD <= 0 || priceMinor <= 0 {
 		return CreditPackage{}, errors.New("valid name, credit_nano_usd, and price_minor are required")
 	}
-	if currency == "" {
-		currency = "USD"
+	currency, err := normalizeBillingCurrency(currency)
+	if err != nil {
+		return CreditPackage{}, err
 	}
 	var pkg CreditPackage
-	err := s.pool.QueryRow(ctx, `
+	err = s.pool.QueryRow(ctx, `
 		INSERT INTO credit_packages (id, workspace_id, app_id, name, credit_nano_usd, price_minor, currency)
 		VALUES ($1,$2,$3,$4,$5,$6,$7)
 		RETURNING id, workspace_id, app_id, name, credit_nano_usd, price_minor, currency, is_active, archived_at, created_at, updated_at
@@ -290,9 +302,9 @@ func (s *Service) UpdatePackage(ctx context.Context, wsID, pkgID uuid.UUID, in U
 		cur.PriceMinor = *in.PriceMinor
 	}
 	if in.Currency != nil {
-		trimmed := strings.ToUpper(strings.TrimSpace(*in.Currency))
-		if trimmed == "" {
-			return CreditPackage{}, errors.New("currency cannot be empty")
+		trimmed, err := normalizeBillingCurrency(*in.Currency)
+		if err != nil {
+			return CreditPackage{}, err
 		}
 		cur.Currency = trimmed
 	}
@@ -1136,6 +1148,9 @@ func (s *Service) markOrderPaidVerified(ctx context.Context, in verifiedPaymentI
 		}
 		if in.WorkspaceID != uuid.Nil && order.WorkspaceID != in.WorkspaceID {
 			return ErrMerchantMismatch
+		}
+		if in.Manual && order.Status == "cancelled" {
+			return ErrOrderInvalidState
 		}
 		if in.MerchantID != "" && order.MerchantID != "" && order.MerchantID != in.MerchantID {
 			return ErrMerchantMismatch

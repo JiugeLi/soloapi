@@ -149,8 +149,7 @@ func (s *Service) RefundOrderWithOptions(ctx context.Context, in RefundOrderInpu
 		}
 
 		if order.Status == "refunded" {
-			done = true
-			return nil
+			return ErrRefundExhausted
 		}
 		if order.Status != "paid" {
 			return ErrOrderInvalidState

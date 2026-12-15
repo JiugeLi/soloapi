@@ -89,7 +89,12 @@ func (s *Service) workspaceForTableID(w http.ResponseWriter, r *http.Request, qu
 
 func (s *Service) handleListMethods(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFromContext(r.Context())
-	methods, err := s.ListEnabledMethods(r.Context(), p.WorkspaceID)
+	wsID, err := auth.ResolveTargetWorkspace(r, p, r.URL.Query().Get("workspace_id"))
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
+		return
+	}
+	methods, err := s.ListEnabledMethods(r.Context(), wsID)
 	if err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
 		return
@@ -100,14 +105,10 @@ func (s *Service) handleListMethods(w http.ResponseWriter, r *http.Request) {
 func (s *Service) handleListPackages(authSvc *auth.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		p, _ := auth.PrincipalFromContext(r.Context())
-		wsID := p.WorkspaceID
-		if qWS := strings.TrimSpace(r.URL.Query().Get("workspace_id")); qWS != "" {
-			resolvedWS, err := auth.ResolveTargetWorkspace(r, p, qWS)
-			if err != nil {
-				httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
-				return
-			}
-			wsID = resolvedWS
+		wsID, err := auth.ResolveTargetWorkspace(r, p, r.URL.Query().Get("workspace_id"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
+			return
 		}
 		includeArchived := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_archived")), "true") || strings.TrimSpace(r.URL.Query().Get("include_archived")) == "1"
 		if includeArchived || wsID != p.WorkspaceID {
@@ -124,7 +125,7 @@ func (s *Service) handleListPackages(authSvc *auth.Service) http.HandlerFunc {
 				return
 			}
 			appID = parsed
-		} else if includeArchived {
+		} else if includeArchived || wsID != p.WorkspaceID {
 			appID = uuid.Nil
 		}
 
@@ -253,14 +254,10 @@ func (s *Service) handleArchivePackage(authSvc *auth.Service) http.HandlerFunc {
 func (s *Service) handleListPlans(authSvc *auth.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		p, _ := auth.PrincipalFromContext(r.Context())
-		wsID := p.WorkspaceID
-		if qWS := strings.TrimSpace(r.URL.Query().Get("workspace_id")); qWS != "" {
-			resolvedWS, err := auth.ResolveTargetWorkspace(r, p, qWS)
-			if err != nil {
-				httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
-				return
-			}
-			wsID = resolvedWS
+		wsID, err := auth.ResolveTargetWorkspace(r, p, r.URL.Query().Get("workspace_id"))
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid workspace_id")
+			return
 		}
 		includeArchived := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_archived")), "true") || strings.TrimSpace(r.URL.Query().Get("include_archived")) == "1"
 		if includeArchived || wsID != p.WorkspaceID {
@@ -276,7 +273,7 @@ func (s *Service) handleListPlans(authSvc *auth.Service) http.HandlerFunc {
 				return
 			}
 			appID = parsed
-		} else if includeArchived {
+		} else if includeArchived || wsID != p.WorkspaceID {
 			appID = uuid.Nil
 		}
 		plans, err := s.ListPlans(r.Context(), wsID, appID, includeArchived)
@@ -965,11 +962,23 @@ func (s *Service) handleMarkPaid(authSvc *auth.Service) http.HandlerFunc {
 			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid orderId")
 			return
 		}
-		wsID, ok := s.workspaceForTableID(w, r, `SELECT workspace_id FROM recharge_orders WHERE id = $1`, orderID, ErrOrderNotFound.Error())
-		if !ok {
+		var (
+			wsID     uuid.UUID
+			provider string
+		)
+		if err := s.pool.QueryRow(r.Context(), `SELECT workspace_id, provider FROM recharge_orders WHERE id = $1`, orderID).Scan(&wsID, &provider); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				httpx.WriteError(w, http.StatusNotFound, "not_found", ErrOrderNotFound.Error())
+				return
+			}
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
 			return
 		}
 		if _, ok := s.requireBillingAccess(w, r, authSvc, wsID); !ok {
+			return
+		}
+		if provider != "manual" {
+			httpx.WriteError(w, http.StatusBadRequest, "mark_paid_failed", "only manual payment orders can be manually marked paid")
 			return
 		}
 		var body struct {
