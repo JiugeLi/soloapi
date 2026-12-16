@@ -60,7 +60,7 @@ For example, a presentation App can request an outline and then generate slides.
 
 ## Product goals and proof
 
-These are acceptance targets for contributors. The setup below checks connectivity; `scripts/acceptance-smoke.sh` proves a paid delivery end to end against a disposable database. The script produces no artifact, so goal 1's "retrieval of a valid result" step is still measured by hand.
+These are acceptance targets for contributors. The setup below checks connectivity; `scripts/acceptance-smoke.sh` checks metered calls and ledger reconciliation with test credit and a mock provider. The script produces no artifact, so goal 1's "retrieval of a valid result" step is still measured by hand.
 
 1. **First launch in 30 minutes.** Starting before installation with a working Agent and sandbox credentials, time a new developer through setup, test entitlement, job submission, retrieval of a valid result and reconciliation. Report failures and manual interventions. Separate developer trials from scripted runs.
 2. **A charge an operator can explain.** Follow a test order or entitlement through the task, individual calls, usage and final ledger effect. Replay a failure and verify that retries do not double-charge. Report missing upstream costs as unknown.
@@ -213,7 +213,9 @@ Migrations `migrations/0001_init.sql` through `0014_request_log_indexes_and_capt
 
 ## Full Verification Suite
 
-**Use a disposable database only.** The [browser test](scripts/test-browser-e2e.mjs) truncates tables with cascading effects. Create a separate empty `soloapi_test` database for the example below (or run `bash scripts/setup-env.sh` on Ubuntu/Debian). Install `psql` and Chrome or Chromium. Set `PLAYWRIGHT_CHROME_PATH` if needed. Check that integration tests ran and report skips. Browser checks cover setup, navigation and selected isolation behavior. The acceptance smoke test below verifies a reconciled delivery. See [examples/reference-journeys](examples/reference-journeys/README.md) for the offline deterministic multi-call task + second-App acceptance journey.
+**The smoke test drops the entire public schema.** Use a dedicated disposable database named `soloapi_smoke`. For another disposable database, set `SMOKE_EXPECTED_DATABASE` to its exact name in addition to `SMOKE_DATABASE_URL`. The script checks the connected database name before dropping anything. Verify the host separately. A reset failure or a failed check returns a nonzero exit status.
+
+**Use a disposable database only.** The [browser test](scripts/test-browser-e2e.mjs) truncates tables with cascading effects. Create a separate empty `soloapi_test` database for the example below (or run `bash scripts/setup-env.sh` on Ubuntu/Debian). Install `psql` and Chrome or Chromium. Set `PLAYWRIGHT_CHROME_PATH` if needed. Check that integration tests ran and report skips. Browser checks cover setup, navigation and selected isolation behavior. The smoke test below checks settlement using synthetic credit. See [examples/reference-journeys](examples/reference-journeys/README.md) for the offline deterministic multi-call task + second-App acceptance journey.
 
 ```bash
 go version
