@@ -766,18 +766,20 @@ func (h *Handler) handleAnalyticsOverview(authSvc *auth.Service) http.HandlerFun
 		}
 
 		var overview struct {
-			TotalUsers                int64             `json:"total_users"`
-			TotalBalanceNano          int64             `json:"total_balance_nano_usd"`
-			PaidOrders                int64             `json:"paid_orders"`
-			RevenueMinor              int64             `json:"revenue_minor"`
-			CurrencyRevenues          []currencyRevenue `json:"currency_revenues"`
-			TotalRequests             int64             `json:"total_requests"`
-			TotalChargeNano           int64             `json:"total_charge_nano_usd"`
-			TotalUndercollectedNano   int64             `json:"total_undercollected_nano_usd"`
-			TotalCostNano             int64             `json:"total_cost_nano_usd"`
-			TotalProfitNano           int64             `json:"total_profit_nano_usd"`
-			LedgerSettledNano         int64             `json:"ledger_settled_nano_usd"`
-			Formulas                  map[string]string `json:"formulas"`
+			TotalUsers              int64             `json:"total_users"`
+			TotalBalanceNano        int64             `json:"total_balance_nano_usd"`
+			PaidOrders              int64             `json:"paid_orders"`
+			RevenueMinor            int64             `json:"revenue_minor"`
+			CurrencyRevenues        []currencyRevenue `json:"currency_revenues"`
+			TotalRequests           int64             `json:"total_requests"`
+			TotalChargeNano         int64             `json:"total_charge_nano_usd"`
+			TotalUndercollectedNano int64             `json:"total_undercollected_nano_usd"`
+			TotalCostNano           int64             `json:"total_cost_nano_usd"`
+			UnknownCostRequests     int64             `json:"unknown_cost_requests"`
+			CostComplete            bool              `json:"cost_complete"`
+			TotalProfitNano         int64             `json:"total_profit_nano_usd"`
+			LedgerSettledNano       int64             `json:"ledger_settled_nano_usd"`
+			Formulas                map[string]string `json:"formulas"`
 		}
 
 		err = h.pool.QueryRow(r.Context(), `
@@ -789,6 +791,7 @@ func (h *Handler) handleAnalyticsOverview(authSvc *auth.Service) http.HandlerFun
 				(SELECT COALESCE(SUM(charge_nano_usd), 0) FROM request_logs WHERE ($1::uuid[] IS NULL OR workspace_id = ANY($1)) AND ($2::uuid IS NULL OR app_id = $2)),
 				(SELECT COALESCE(SUM(undercollected_nano_usd), 0) FROM request_logs WHERE ($1::uuid[] IS NULL OR workspace_id = ANY($1)) AND ($2::uuid IS NULL OR app_id = $2)),
 				(SELECT COALESCE(SUM(cost_nano_usd), 0) FROM request_logs WHERE ($1::uuid[] IS NULL OR workspace_id = ANY($1)) AND ($2::uuid IS NULL OR app_id = $2)),
+				(SELECT COUNT(*) FROM request_logs WHERE NOT cost_known AND ($1::uuid[] IS NULL OR workspace_id = ANY($1)) AND ($2::uuid IS NULL OR app_id = $2)),
 				(SELECT COALESCE(SUM(profit_nano_usd), 0) FROM request_logs WHERE ($1::uuid[] IS NULL OR workspace_id = ANY($1)) AND ($2::uuid IS NULL OR app_id = $2)),
 				(SELECT COALESCE(SUM(-amount_nano_usd), 0) FROM ledger_entries WHERE entry_type = 'settle' AND ($1::uuid[] IS NULL OR workspace_id = ANY($1)) AND ($2::uuid IS NULL OR app_id = $2))
 		`, allowedArg, appFilter).Scan(
@@ -799,6 +802,7 @@ func (h *Handler) handleAnalyticsOverview(authSvc *auth.Service) http.HandlerFun
 			&overview.TotalChargeNano,
 			&overview.TotalUndercollectedNano,
 			&overview.TotalCostNano,
+			&overview.UnknownCostRequests,
 			&overview.TotalProfitNano,
 			&overview.LedgerSettledNano,
 		)
@@ -806,6 +810,7 @@ func (h *Handler) handleAnalyticsOverview(authSvc *auth.Service) http.HandlerFun
 			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
 			return
 		}
+		overview.CostComplete = overview.UnknownCostRequests == 0
 
 		cRows, err := h.pool.Query(r.Context(), `
 			WITH order_agg AS (
@@ -873,7 +878,7 @@ func (h *Handler) handleAnalyticsOverview(authSvc *auth.Service) http.HandlerFun
 		}
 		overview.Formulas = map[string]string{
 			"net_revenue_minor":     "gross_payment_minor - refunded_minor per currency (revenue_minor is 0 when multiple currencies exist)",
-			"total_profit_nano_usd": "total_charge_nano_usd - total_cost_nano_usd",
+			"total_profit_nano_usd": "total_charge_nano_usd - total_cost_nano_usd; cost is a lower bound when unknown_cost_requests > 0 (procurement price not configured)",
 			"usage_reconciliation":  "total_charge_nano_usd (request_logs) reconciled against ledger_settled_nano_usd (ledger_entries WHERE entry_type = 'settle')",
 		}
 		httpx.WriteJSON(w, http.StatusOK, overview)

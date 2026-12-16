@@ -193,7 +193,7 @@ API 密钥每日限额按预留发生时的 UTC 日期计算，包括进行中�
 
 ### 数据库升级
 
-从 `migrations/0001_init.sql` 到 `0014_request_log_indexes_and_captures.sql` 的迁移采用增量、幂等设计。`cmd/server` 启动时通过 `db.Migrate` 自动执行。升级生产环境前，先使用 `deploy/backup.sh` 备份 PostgreSQL。
+从 `migrations/0001_init.sql` 到 `0015_request_cost_known.sql` 的迁移采用增量、幂等设计。`cmd/server` 启动时通过 `db.Migrate` 自动执行。升级生产环境前，先使用 `deploy/backup.sh` 备份 PostgreSQL。
 
 ### 后台恢复与分析对账
 
@@ -201,6 +201,7 @@ API 密钥每日限额按预留发生时的 UTC 日期计算，包括进行中�
 2. **异步视频与订单过期**。`internal/gateway` 和 `internal/payment` 在重启后核对未完成的 `/v1/videos` 任务，并自动关闭过期的 `pending` 结账订单。
 3. **请求日志与采集保留**。`internal/analytics` 在队列饱和时同步写入 `request_logs`，或回退到 `request_log_outbox`。后台每 2 秒及正常关闭时处理待写记录。脱敏会话采集默认关闭（`session_capture_enabled = false`），开启后记录到期会定期清理。
 4. **按小时重建汇总**。手动或定时调用 `POST /api/v1/analytics/rollups/rebuild`，可按 `workspace_id`、`from`、`to` 限定范围。系统从 `request_logs` 幂等重建 `usage_hourly_rollups`，并与 `ledger_entries` 核对总额。
+5. **缺失上游成本（`cost_known`）**。计费请求未配置采购价时，`request_logs.cost_known`（及 `video_jobs.cost_known`）为 `false`，此时记录的 0 成本表示「未知」而非免费。`GET /api/v1/request-logs` 汇总与 `/api/v1/analytics/overview` 返回 `unknown_cost_requests` 与 `cost_complete`，小时汇总按分桶累计 `unknown_cost_requests`；管理台将这些请求的成本与毛利显示为「未知」，不再呈现 100% 毛利。
 
 ## 完整验证
 

@@ -39,6 +39,7 @@ type RequestLog struct {
 	ChargeNanoUSD         int64           `json:"charge_nano_usd"`
 	UndercollectedNanoUSD int64           `json:"undercollected_nano_usd"`
 	CostNanoUSD           int64           `json:"cost_nano_usd"`
+	CostKnown             bool            `json:"cost_known"`
 	ProfitNanoUSD         int64           `json:"profit_nano_usd"`
 	UsageAnomaly          json.RawMessage `json:"usage_anomaly,omitempty"`
 	ErrorMessage          string          `json:"error_message"`
@@ -257,7 +258,7 @@ func (w *Writer) flushBatch(ctx context.Context, batch []RequestLog) {
 			r.TaskID, r.CapabilityKind, r.CapabilitySlug, r.ProviderSlug, r.Protocol,
 			r.StatusCode, r.LatencyMS, r.TTFBMS, r.InputTokens, r.OutputTokens,
 			r.CacheReadTokens, r.CacheWriteTokens,
-			r.ChargeNanoUSD, r.UndercollectedNanoUSD, r.CostNanoUSD, r.ProfitNanoUSD, anomalyArg, r.ErrorMessage, r.CreatedAt,
+			r.ChargeNanoUSD, r.UndercollectedNanoUSD, r.CostNanoUSD, r.CostKnown, r.ProfitNanoUSD, anomalyArg, r.ErrorMessage, r.CreatedAt,
 		})
 	}
 	_, err := w.pool.CopyFrom(
@@ -268,7 +269,7 @@ func (w *Writer) flushBatch(ctx context.Context, batch []RequestLog) {
 			"task_id", "capability_kind", "capability_slug", "provider_slug", "protocol",
 			"status_code", "latency_ms", "ttfb_ms", "input_tokens", "output_tokens",
 			"cache_read_tokens", "cache_write_tokens",
-			"charge_nano_usd", "undercollected_nano_usd", "cost_nano_usd", "profit_nano_usd", "usage_anomaly", "error_message", "created_at",
+			"charge_nano_usd", "undercollected_nano_usd", "cost_nano_usd", "cost_known", "profit_nano_usd", "usage_anomaly", "error_message", "created_at",
 		},
 		pgx.CopyFromRows(rows),
 	)
@@ -300,15 +301,15 @@ func (w *Writer) insertSingle(ctx context.Context, r RequestLog) error {
 			task_id, capability_kind, capability_slug, provider_slug, protocol,
 			status_code, latency_ms, ttfb_ms, input_tokens, output_tokens,
 			cache_read_tokens, cache_write_tokens,
-			charge_nano_usd, undercollected_nano_usd, cost_nano_usd, profit_nano_usd,
+			charge_nano_usd, undercollected_nano_usd, cost_nano_usd, cost_known, profit_nano_usd,
 			usage_anomaly, error_message, created_at
 		) VALUES (
 			$1, $2, $3, $4, $5, $6,
 			$7, $8, $9, $10, $11,
 			$12, $13, $14, $15, $16,
 			$17, $18,
-			$19, $20, $21, $22,
-			$23, $24, $25
+			$19, $20, $21, $22, $23,
+			$24, $25, $26
 		)
 		ON CONFLICT (request_id) DO NOTHING
 	`,
@@ -316,7 +317,7 @@ func (w *Writer) insertSingle(ctx context.Context, r RequestLog) error {
 		r.TaskID, r.CapabilityKind, r.CapabilitySlug, r.ProviderSlug, r.Protocol,
 		r.StatusCode, r.LatencyMS, r.TTFBMS, r.InputTokens, r.OutputTokens,
 		r.CacheReadTokens, r.CacheWriteTokens,
-		r.ChargeNanoUSD, r.UndercollectedNanoUSD, r.CostNanoUSD, r.ProfitNanoUSD,
+		r.ChargeNanoUSD, r.UndercollectedNanoUSD, r.CostNanoUSD, r.CostKnown, r.ProfitNanoUSD,
 		anomalyArg, r.ErrorMessage, r.CreatedAt,
 	)
 	return err

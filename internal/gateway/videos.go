@@ -29,29 +29,30 @@ const videoHoldTTL = 2 * time.Hour
 
 // VideoJob represents one durable async video generation task in PostgreSQL.
 type VideoJob struct {
-	ID             uuid.UUID  `json:"id"`
-	Object         string     `json:"object"`
-	WorkspaceID    uuid.UUID  `json:"workspace_id,omitempty"`
-	AppID          uuid.UUID  `json:"app_id,omitempty"`
-	UserID         uuid.UUID  `json:"user_id,omitempty"`
-	HoldID         *uuid.UUID `json:"hold_id,omitempty"`
-	Model          string     `json:"model"`
-	CapabilityID   *uuid.UUID `json:"capability_id,omitempty"`
-	ProviderID     *uuid.UUID `json:"provider_id,omitempty"`
-	ProviderSlug   string     `json:"provider_slug,omitempty"`
-	UpstreamJobID  string     `json:"upstream_job_id,omitempty"`
-	UpstreamModel  string     `json:"upstream_model,omitempty"`
-	Status         string     `json:"status"`
-	Prompt         string     `json:"prompt,omitempty"`
-	Seconds        int        `json:"seconds"`
-	Size           string     `json:"size,omitempty"`
-	ContentURL     string     `json:"content_url,omitempty"`
-	ErrorMessage   string     `json:"error,omitempty"`
-	ChargeNanoUSD  int64      `json:"charge_nano_usd"`
-	CostNanoUSD    int64      `json:"cost_nano_usd"`
-	SettledAt      *time.Time `json:"settled_at,omitempty"`
-	CreatedAt      int64      `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
+	ID            uuid.UUID  `json:"id"`
+	Object        string     `json:"object"`
+	WorkspaceID   uuid.UUID  `json:"workspace_id,omitempty"`
+	AppID         uuid.UUID  `json:"app_id,omitempty"`
+	UserID        uuid.UUID  `json:"user_id,omitempty"`
+	HoldID        *uuid.UUID `json:"hold_id,omitempty"`
+	Model         string     `json:"model"`
+	CapabilityID  *uuid.UUID `json:"capability_id,omitempty"`
+	ProviderID    *uuid.UUID `json:"provider_id,omitempty"`
+	ProviderSlug  string     `json:"provider_slug,omitempty"`
+	UpstreamJobID string     `json:"upstream_job_id,omitempty"`
+	UpstreamModel string     `json:"upstream_model,omitempty"`
+	Status        string     `json:"status"`
+	Prompt        string     `json:"prompt,omitempty"`
+	Seconds       int        `json:"seconds"`
+	Size          string     `json:"size,omitempty"`
+	ContentURL    string     `json:"content_url,omitempty"`
+	ErrorMessage  string     `json:"error,omitempty"`
+	ChargeNanoUSD int64      `json:"charge_nano_usd"`
+	CostNanoUSD   int64      `json:"cost_nano_usd"`
+	CostKnown     bool       `json:"cost_known"`
+	SettledAt     *time.Time `json:"settled_at,omitempty"`
+	CreatedAt     int64      `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
 }
 
 func (h *Handler) handleCreateVideo(w http.ResponseWriter, r *http.Request) {
@@ -202,13 +203,13 @@ func (h *Handler) handleCreateVideo(w http.ResponseWriter, r *http.Request) {
 			id, workspace_id, app_id, user_id, api_key_id, hold_id,
 			capability_id, capability_slug, provider_id, provider_slug,
 			upstream_job_id, upstream_model, status, prompt, seconds, size,
-			content_url, error_message, charge_nano_usd, cost_nano_usd,
+			content_url, error_message, charge_nano_usd, cost_nano_usd, cost_known,
 			request_payload, upstream_response
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
 	`, jobID, p.WorkspaceID, p.AppID, p.UserID, nullableUUID(p.APIKeyID), hold.ID,
 		target.Capability.ID, target.Capability.Slug, usedCand.ProviderID, usedCand.ProviderSlug,
 		upID, upModel, upStatus, prompt, seconds, size,
-		contentURL, upErrMsg, charge, cost,
+		contentURL, upErrMsg, charge, cost, effCap.ProcurementNanoUSD > 0,
 		reqBytes, respBytes,
 	)
 	if err != nil {
@@ -559,7 +560,7 @@ func (h *Handler) RunVideoReconciliation(ctx context.Context) {
 const videoJobCols = `id, workspace_id, app_id, user_id, hold_id,
 	capability_slug, capability_id, provider_id, provider_slug,
 	upstream_job_id, upstream_model, status, prompt, seconds, size,
-	content_url, error_message, charge_nano_usd, cost_nano_usd,
+	content_url, error_message, charge_nano_usd, cost_nano_usd, cost_known,
 	settled_at, created_at, updated_at`
 
 func (h *Handler) getVideoJob(ctx context.Context, id uuid.UUID) (VideoJob, error) {
@@ -575,7 +576,7 @@ func scanVideoJob(row pgx.Row) (VideoJob, error) {
 		&j.ID, &j.WorkspaceID, &j.AppID, &j.UserID, &j.HoldID,
 		&j.Model, &j.CapabilityID, &j.ProviderID, &j.ProviderSlug,
 		&j.UpstreamJobID, &j.UpstreamModel, &j.Status, &j.Prompt, &j.Seconds, &j.Size,
-		&j.ContentURL, &j.ErrorMessage, &j.ChargeNanoUSD, &j.CostNanoUSD,
+		&j.ContentURL, &j.ErrorMessage, &j.ChargeNanoUSD, &j.CostNanoUSD, &j.CostKnown,
 		&j.SettledAt, &createdAt, &j.UpdatedAt,
 	)
 	j.Object = "video"
