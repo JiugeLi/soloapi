@@ -72,7 +72,20 @@ jobs:
       - name: Run the reference delivery journey
         env:
           SMOKE_DATABASE_URL: postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_smoke?sslmode=disable
-        run: ./scripts/acceptance-smoke.sh
+        run: |
+          # An unexpected target must remain untouched and fail the job's probe.
+          psql "$SMOKE_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'CREATE TABLE public.smoke_guard (id int)'
+          if SMOKE_EXPECTED_DATABASE=other_fixture ./scripts/acceptance-smoke.sh >guard.log 2>&1; then
+            echo "The smoke script accepted an unexpected database"
+            exit 1
+          fi
+          grep -q 'SMOKE_EXPECTED_DATABASE' guard.log
+          if grep -Fq "$SMOKE_DATABASE_URL" guard.log; then
+            echo "The smoke script printed its database connection string"
+            exit 1
+          fi
+          psql "$SMOKE_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c 'SELECT 1 FROM public.smoke_guard'
+          ./scripts/acceptance-smoke.sh
 
   web-build:
     runs-on: ubuntu-latest
