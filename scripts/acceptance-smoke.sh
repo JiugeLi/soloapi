@@ -3,9 +3,10 @@
 # setup -> provider/model/route -> gateway key -> task budget -> two metered calls ->
 # settlement, plus the tenant-boundary and diagnostics contracts that guard it.
 #
-# Requires: Go 1.24+, python3, curl, openssl, and a DISPOSABLE PostgreSQL database.
+# Requires: Go 1.24+, python3, curl, openssl, psql, and a DISPOSABLE PostgreSQL database.
 # The script drops and recreates the `public` schema of SMOKE_DATABASE_URL, so never
-# point it at development or production data.
+# point it at development or production data. For a custom disposable database,
+# set SMOKE_EXPECTED_DATABASE to its exact name (default soloapi_smoke).
 #
 #   SMOKE_DATABASE_URL='postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_smoke?sslmode=disable' \
 #     ./scripts/acceptance-smoke.sh
@@ -18,28 +19,43 @@ PORT="${SMOKE_PORT:-18080}"
 UPSTREAM_PORT="${SMOKE_UPSTREAM_PORT:-18099}"
 BASE="http://127.0.0.1:$PORT"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-WORK="$(mktemp -d)"
+WORK="$(mktemp -d)" || exit 1
+SRV=
+MOCK=
 FAILED=0
 
 cleanup() {
   [ -n "${SRV:-}" ] && kill "$SRV" 2>/dev/null
   [ -n "${MOCK:-}" ] && kill "$MOCK" 2>/dev/null
   rm -rf "$WORK"
-  exit "${1:-0}"
 }
-trap 'cleanup 0' EXIT
+trap cleanup EXIT
 
 jget() { python3 -c 'import json,sys;d=json.load(sys.stdin);print(eval("d"+sys.argv[1]))' "$1"; }
 pass() { echo "PASS  $*"; }
 fail() { echo "FAIL  $*"; FAILED=1; }
 need() { command -v "$1" >/dev/null 2>&1 || { echo "missing dependency: $1"; exit 1; }; }
 
-need go; need python3; need curl; need openssl
+need go; need python3; need curl; need openssl; need psql
 
-# Reset the disposable schema so the run is deterministic.
-psql "$SMOKE_DATABASE_URL" -q -v ON_ERROR_STOP=1 \
-  -c 'DROP SCHEMA public CASCADE; CREATE SCHEMA public;' 2>/dev/null \
-  || { echo "cannot reset $SMOKE_DATABASE_URL"; exit 1; }
+# Check the connected database and reset it in the same transaction. Never
+# print the connection string, which can include the database password.
+if ! psql -X -w -q -1 -v ON_ERROR_STOP=1 -v expected="${SMOKE_EXPECTED_DATABASE:-soloapi_smoke}" \
+  -d "$SMOKE_DATABASE_URL" -f - >/dev/null 2>&1 <<'SQL'
+SELECT set_config('soloapi.expected_database', :'expected', true);
+DO $$
+BEGIN
+  IF current_database() <> current_setting('soloapi.expected_database') THEN
+    RAISE EXCEPTION 'Unexpected smoke database';
+  END IF;
+END $$;
+DROP SCHEMA public CASCADE;
+CREATE SCHEMA public;
+SQL
+then
+  echo "Cannot reset smoke database. Check connectivity, permissions and SMOKE_EXPECTED_DATABASE (default soloapi_smoke)." >&2
+  exit 1
+fi
 
 cat > "$WORK/mock.py" <<'PY'
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -75,7 +91,7 @@ pass "server booted with ENV=prod on a reset database"
 SETUP=$(curl -s -X POST "$BASE/api/v1/setup/init" -H 'Content-Type: application/json' -d '{
   "workspace_name":"Main","workspace_slug":"main","email":"owner@smoke.test","password":"OwnerPass123!","display_name":"Owner"}')
 TOKEN=$(printf '%s' "$SETUP" | jget "['token']" 2>/dev/null)
-[ -n "$TOKEN" ] && pass "setup init issued an owner session" || { fail "setup init: $SETUP"; cleanup 1; }
+[ -n "$TOKEN" ] && pass "setup init issued an owner session" || { fail "setup init: $SETUP"; exit 1; }
 USER_ID=$(printf '%s' "$SETUP" | jget "['user_id']")
 AUTH="Authorization: Bearer $TOKEN"
 JSON="Content-Type: application/json"
@@ -83,14 +99,14 @@ JSON="Content-Type: application/json"
 PROV=$(curl -s -X POST "$BASE/api/v1/providers" -H "$AUTH" -H "$JSON" -d "{
   \"slug\":\"mock\",\"name\":\"Mock\",\"protocol\":\"openai\",\"base_url\":\"http://127.0.0.1:$UPSTREAM_PORT\",\"api_key\":\"sk-mock\"}")
 PROV_ID=$(printf '%s' "$PROV" | jget "['id']" 2>/dev/null)
-[ -n "$PROV_ID" ] && pass "provider created" || { fail "provider: $PROV"; cleanup 1; }
+[ -n "$PROV_ID" ] && pass "provider created" || { fail "provider: $PROV"; exit 1; }
 
 CAP=$(curl -s -X POST "$BASE/api/v1/capabilities" -H "$AUTH" -H "$JSON" -d '{
   "kind":"model","slug":"mock-model","name":"Mock Model","pricing_unit":"token",
   "input_price_nano_usd":1000000000,"output_price_nano_usd":1000000000}')
 CAP_ID=$(printf '%s' "$CAP" | jget "['id']" 2>/dev/null)
 [ -n "$CAP_ID" ] && pass "model capability created at \$1 per 1M input and output tokens" \
-  || { fail "capability: $CAP"; cleanup 1; }
+  || { fail "capability: $CAP"; exit 1; }
 
 RT=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/api/v1/capabilities/$CAP_ID/routes" -H "$AUTH" -H "$JSON" -d "{
   \"provider_id\":\"$PROV_ID\",\"upstream_model\":\"mock-model\",\"upstream_path\":\"/v1/chat/completions\",
@@ -99,7 +115,7 @@ RT=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/api/v1/capabilities/$
 
 KRES=$(curl -s -X POST "$BASE/api/v1/api-keys" -H "$AUTH" -H "$JSON" -d '{"name":"smoke","daily_limit_nano_usd":500000000}')
 SKEY=$(printf '%s' "$KRES" | jget "['key']" 2>/dev/null)
-[ -n "$SKEY" ] && pass "gateway API key issued" || { fail "api key: $KRES"; cleanup 1; }
+[ -n "$SKEY" ] && pass "gateway API key issued" || { fail "api key: $KRES"; exit 1; }
 
 CR=$(curl -s -X POST "$BASE/api/v1/billing/credit" -H "$AUTH" -H "$JSON" -d "{
   \"user_id\":\"$USER_ID\",\"amount_nano_usd\":100000000,\"idempotency_key\":\"smoke-credit-1\"}")
@@ -122,7 +138,7 @@ BAL1=$(curl -s "$BASE/api/v1/billing/wallet" -H "$AUTH" | jget "['balance_nano_u
 TASK=$(curl -s -X POST "$BASE/v1/tasks" -H "Authorization: Bearer $SKEY" -H "$JSON" \
   -d '{"budget_nano_usd":10000000,"ttl_seconds":2}')
 TID=$(printf '%s' "$TASK" | jget "['task_id']" 2>/dev/null)
-[ -n "$TID" ] && pass "task reserved with a 2s TTL" || { fail "task create: $TASK"; cleanup 1; }
+[ -n "$TID" ] && pass "task reserved with a 2s TTL" || { fail "task create: $TASK"; exit 1; }
 
 C1=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/v1/chat/completions" -H "Authorization: Bearer $SKEY" -H "$JSON" \
   -H "X-SoloAPI-Task-Id: $TID" -d '{"model":"mock-model","messages":[{"role":"user","content":"step one"}]}')
@@ -164,11 +180,11 @@ if [ -n "$WS2_APP" ]; then
     || fail "default registration returned $OKCODE"
 fi
 
-INV=$(psql "$SMOKE_DATABASE_URL" -tAc "
+INV=$(psql -X -w -v ON_ERROR_STOP=1 -d "$SMOKE_DATABASE_URL" -tAc "
   SELECT w.balance_nano_usd = COALESCE((SELECT SUM(amount_nano_usd) FROM ledger_entries WHERE wallet_id = w.id), 0)
      AND w.reserved_nano_usd = COALESCE((SELECT SUM(reserved_nano_usd) FROM wallet_holds
            WHERE wallet_id = w.id AND status IN ('active','settling')), 0)
-  FROM wallets w WHERE w.user_id = '$USER_ID'")
+  FROM wallets w WHERE w.user_id = '$USER_ID'" 2>/dev/null) || fail "wallet reconciliation query failed"
 [ "$INV" = "t" ] && pass "ledger sum equals balance and reserved equals active holds" \
   || fail "wallet invariants: $INV"
 
