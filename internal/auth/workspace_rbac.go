@@ -196,13 +196,13 @@ func (s *Service) AllowedWorkspaces(ctx context.Context, p Principal, action str
 }
 
 // ResolveTargetWorkspace resolves the target workspace UUID from an explicit parameter if non-empty,
-// then explicit X-SoloAPI-Workspace-Slug header or matching custom domain, falling back to p.WorkspaceID.
+// then a middleware-approved selection or matching custom domain, falling back to p.WorkspaceID.
 func ResolveTargetWorkspace(r *http.Request, p Principal, explicitWorkspaceID string) (uuid.UUID, error) {
 	if q := strings.TrimSpace(explicitWorkspaceID); q != "" {
 		return uuid.Parse(q)
 	}
 	if ws, ok := WorkspaceFromContext(r.Context()); ok && ws.WorkspaceID != uuid.Nil {
-		if strings.TrimSpace(r.Header.Get("X-SoloAPI-Workspace-Slug")) != "" {
+		if r.Context().Value(ctxSelectedKey) == true {
 			return ws.WorkspaceID, nil
 		}
 		if ws.CustomDomain != nil && *ws.CustomDomain != "" && *ws.CustomDomain == normalizeHost(r.Host) {

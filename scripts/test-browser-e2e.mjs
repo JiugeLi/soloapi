@@ -160,7 +160,7 @@ async function run() {
     cwd: repoRoot,
     env: {
       ...process.env,
-      ENV: 'dev',
+      ENV: 'prod',
       PORT: String(API_PORT),
       PUBLIC_ORIGIN: BASE_URL,
       DATABASE_URL: DB_URL,
@@ -314,7 +314,9 @@ async function run() {
     await tabA.selectOption('[data-testid="workspace-switcher"]', 'ws-two')
     await tabA.waitForTimeout(300)
 
+    const selected = tabA.waitForResponse(res => res.url().endsWith('/api/v1/auth/me') && res.request().method() === 'GET')
     await tabA.reload({ waitUntil: 'networkidle' })
+    assert((await (await selected).json()).workspace?.slug === 'ws-two', 'Server did not select ws-two')
     await tabB.reload({ waitUntil: 'networkidle' })
     await tabA.waitForSelector('[data-testid="workspace-switcher"]')
     await tabB.waitForSelector('[data-testid="workspace-switcher"]')

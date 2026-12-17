@@ -32,6 +32,7 @@ var ValidSystemPermissions = []string{
 }
 
 var (
+	ErrLoginLimited       = errors.New("too many login attempts, try again later")
 	ErrAlreadyInitialized = errors.New("system is already initialized")
 	ErrInvalidCredentials = errors.New("invalid email or password")
 	ErrEmailExists        = errors.New("email already registered in this app")
@@ -105,6 +106,7 @@ func (p Principal) HasSystemPermission(perm string) bool {
 type ctxKey string
 
 const (
+	ctxSelectedKey  ctxKey = "soloapi_selected_workspace"
 	ctxWorkspaceKey ctxKey = "soloapi_workspace"
 	ctxPrincipalKey ctxKey = "soloapi_principal"
 )
@@ -403,12 +405,33 @@ func (s *Service) Register(ctx context.Context, workspaceID, appID uuid.UUID, em
 // Login authenticates a user inside workspace+app and issues a session bearer token.
 func (s *Service) Login(ctx context.Context, workspaceID, appID uuid.UUID, email, password string) (Principal, string, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
+	// Reserve before password verification so concurrent callers share the same cap.
+	key := crypto.HashToken(email)
+	var window time.Time
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO login_attempts AS a (workspace_id, app_id, email_hash, attempts, expires_at)
+		VALUES ($1, $2, $3, 1, now() + interval '15 minutes')
+		ON CONFLICT (workspace_id, app_id, email_hash) DO UPDATE SET
+			attempts = CASE WHEN a.expires_at <= now() THEN 1 ELSE a.attempts + 1 END,
+			expires_at = CASE WHEN a.expires_at <= now() THEN excluded.expires_at ELSE a.expires_at END
+		WHERE a.expires_at <= now() OR a.attempts < 5
+		RETURNING expires_at
+	`, workspaceID, appID, key).Scan(&window)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Principal{}, "", ErrLoginLimited
+	}
+	if err != nil {
+		return Principal{}, "", fmt.Errorf("reserve login attempt: %w", err)
+	}
+	// Bound cleanup work even after a long idle period.
+	_, _ = s.pool.Exec(ctx, `DELETE FROM login_attempts WHERE ctid IN
+		(SELECT ctid FROM login_attempts WHERE expires_at <= now() ORDER BY expires_at LIMIT 16 FOR UPDATE SKIP LOCKED)`)
 	var (
 		p      Principal
 		pwHash string
 		status string
 	)
-	err := s.pool.QueryRow(ctx, `
+	err = s.pool.QueryRow(ctx, `
 		SELECT id, workspace_id, app_id, email, password_hash, display_name, email_verified_at, status, system_role, system_permissions
 		FROM users
 		WHERE workspace_id = $1 AND app_id = $2 AND email = $3
@@ -435,9 +458,13 @@ func (s *Service) Login(ctx context.Context, workspaceID, appID uuid.UUID, email
 	}
 	sessionID := uuid.New()
 	if _, err := s.pool.Exec(ctx, `
+		WITH reset_attempts AS (
+			DELETE FROM login_attempts
+			WHERE workspace_id=$4 AND app_id=$5 AND email_hash=$7 AND expires_at=$8
+		)
 		INSERT INTO auth_sessions (id, token_hash, user_id, workspace_id, app_id, expires_at)
 		VALUES ($1, $2, $3, $4, $5, $6)
-	`, sessionID, crypto.HashToken(rawToken), p.UserID, p.WorkspaceID, p.AppID, time.Now().UTC().Add(sessionTTL)); err != nil {
+	`, sessionID, crypto.HashToken(rawToken), p.UserID, p.WorkspaceID, p.AppID, time.Now().UTC().Add(sessionTTL), key, window); err != nil {
 		return Principal{}, "", fmt.Errorf("create session: %w", err)
 	}
 	p.SessionID = sessionID
@@ -575,7 +602,11 @@ func (s *Service) WorkspaceMiddleware(next http.Handler) http.Handler {
 		}
 		ws, err := s.ResolveWorkspace(r.Context(), r.Host, slugHeader)
 		if err == nil {
-			r = r.WithContext(context.WithValue(r.Context(), ctxWorkspaceKey, ws))
+			ctx := context.WithValue(r.Context(), ctxWorkspaceKey, ws)
+			if slugHeader != "" && strings.EqualFold(strings.TrimSpace(slugHeader), ws.Slug) {
+				ctx = context.WithValue(ctx, ctxSelectedKey, true)
+			}
+			r = r.WithContext(ctx)
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -594,8 +625,25 @@ func (s *Service) RequireAuth(next http.Handler) http.Handler {
 			httpx.WriteError(w, http.StatusUnauthorized, "unauthorized", "invalid or expired session")
 			return
 		}
-		r = r.WithContext(context.WithValue(r.Context(), ctxPrincipalKey, p))
-		next.ServeHTTP(w, r)
+		ctx := context.WithValue(r.Context(), ctxPrincipalKey, p)
+		if slug := strings.ToLower(strings.TrimSpace(r.Header.Get("X-SoloAPI-Admin-Workspace"))); slug != "" {
+			ws, err := s.ResolveWorkspace(ctx, "", slug)
+			// Unknown slugs must never silently select the default.
+			if err != nil || ws.Slug != slug {
+				httpx.WriteError(w, http.StatusForbidden, "forbidden", "workspace unavailable")
+				return
+			}
+			if ws.WorkspaceID != p.WorkspaceID {
+				allowed, err := s.CanAccessWorkspace(ctx, p, ws.WorkspaceID, WorkspaceActionRead)
+				if err != nil || !allowed {
+					httpx.WriteError(w, http.StatusForbidden, "forbidden", "workspace unavailable")
+					return
+				}
+			}
+			ctx = context.WithValue(ctx, ctxWorkspaceKey, ws)
+			ctx = context.WithValue(ctx, ctxSelectedKey, true)
+		}
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 

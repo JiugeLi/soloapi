@@ -76,7 +76,7 @@ async function exportCSV() {
   query.set('format', 'csv')
   const headers: Record<string, string> = {}
   if (token.value) headers.Authorization = `Bearer ${token.value}`
-  if (workspaceSlug.value) headers['X-SoloAPI-Workspace-Slug'] = workspaceSlug.value
+  if (workspaceSlug.value) headers['X-SoloAPI-Admin-Workspace'] = workspaceSlug.value
   const res = await fetch(`/api/v1/request-logs/export?${query.toString()}`, { headers })
   if (!res.ok) return
   const blob = await res.blob()

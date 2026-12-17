@@ -161,7 +161,7 @@ func corsMiddleware(next http.Handler) http.Handler {
 		if origin != "" {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, x-api-key, Content-Type, Content-Encoding, X-SoloAPI-Workspace-Slug, X-SoloAPI-Task-Id, X-SoloAPI-App-Id, Mcp-Session-Id, Idempotency-Key")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, x-api-key, Content-Type, Content-Encoding, X-SoloAPI-Workspace-Slug, X-SoloAPI-Admin-Workspace, X-SoloAPI-Task-Id, X-SoloAPI-App-Id, Mcp-Session-Id, Idempotency-Key")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, PUT, DELETE, OPTIONS")
 		}
 		if r.Method == http.MethodOptions {

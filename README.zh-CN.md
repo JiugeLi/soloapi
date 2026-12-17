@@ -179,6 +179,14 @@ REDIS_URL=redis://redis:6379/0 docker compose -f deploy/docker-compose.yml --pro
 
 工作区通过 `billing:manage` 权限配置支付账户。能配置支付账户的工作区也会自行提供支付凭据与 webhook 密钥，因此可以为自己工作区的订单签署 webhook 事件并给钱包充值。请把 `billing:manage` 视为该工作区余额的控制权，只授予可信人员；若由平台方统一承担上游模型成本，请先将钱包充值记录与支付渠道核对，再计入收入。漏洞报告方式见 [SECURITY.md](SECURITY.md)。
 
+## 工作空间与应用边界
+
+生产环境按主机名或自定义域名定位工作空间，忽略开发用的 `X-SoloAPI-Workspace-Slug`。公开注册、登录和密码找回只接受当前空间的 `app_id`。控制台通过会话认证后，用 `X-SoloAPI-Admin-Workspace` 指定空间短名。空间不存在或无权访问时返回 403。具体操作仍需单独授权。
+
+公开登录与应用运行时登录共用密码尝试次数。按工作空间、应用和规范化邮箱计数，固定 15 分钟内可尝试 5 次。成功后清零，超限后返回 HTTP 429，直到窗口到期。
+
+持有 `billing:manage` 权限的人可以配置支付回调密钥并为本空间钱包入账。仅向可信人员授权，确认收入前应与支付机构对账。参见[安全说明](SECURITY.md)和[双应用交付与对账示例](examples/reference-journeys/README.md)。
+
 ## 为一个模型供应商配置多把密钥
 
 进入 **Admin → Providers**，编辑供应商，添加带名称的上游密钥并保存。更换时可在同一次编辑中添加新密钥，并为旧密钥选择 **Remove on save**。模型和路由继续使用原供应商配置。

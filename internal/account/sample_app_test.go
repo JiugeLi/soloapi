@@ -184,6 +184,50 @@ func TestSampleAppEndToEndRuntimeAndGatewayAttribution(t *testing.T) {
 		t.Fatalf("runtime login: %d %s", rtLogin.Code, rtLogin.Body.String())
 	}
 
+	// Both entry points share a normalized counter, isolated from the default App.
+	bad := map[string]any{"app_id": appCreated.ID.String(), "email": " ENDUSER@samplesaas.test ", "password": "wrong"}
+	for i := 0; i < 5; i++ {
+		if got := doJSON(t, r, http.MethodPost, "/api/v1/auth/login", "default.local", "", bad); got.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: %d", i, got.Code)
+		}
+	}
+	if got := doJSON(t, r, http.MethodPost, "/api/v1/auth/login", "default.local", "", bad); got.Code != http.StatusTooManyRequests {
+		t.Fatalf("public limit: %d", got.Code)
+	}
+	good := map[string]any{"email": "enduser@samplesaas.test", "password": "AppUserPass123!"}
+	runtimeLogin := func() int {
+		return doJSONWithHeaders(t, r, http.MethodPost, "/api/v1/app-runtime/auth/login", "default.local", rotRes.RuntimeToken, rtHeadersOld, good).Code
+	}
+	if runtimeLogin() != http.StatusTooManyRequests {
+		t.Fatal("runtime bypassed public limit")
+	}
+	delete(bad, "app_id")
+	if got := doJSON(t, r, http.MethodPost, "/api/v1/auth/login", "default.local", "", bad); got.Code != http.StatusUnauthorized {
+		t.Fatalf("other app affected: %d", got.Code)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE login_attempts SET expires_at=now() WHERE app_id=$1`, appCreated.ID); err != nil {
+		t.Fatal(err)
+	}
+	if runtimeLogin() != http.StatusOK {
+		t.Fatal("expired limit blocked login")
+	}
+
+	// A fresh counter permits exactly five concurrent checks, even for unknown users.
+	results := make(chan error, 10)
+	for range 10 {
+		go func() {
+			_, _, err := authSvc.Login(ctx, rtRegOut.User.WorkspaceID, appCreated.ID, "unknown@samplesaas.test", "wrong")
+			results <- err
+		}()
+	}
+	counts := map[error]int{}
+	for range 10 {
+		counts[<-results]++
+	}
+	if counts[auth.ErrInvalidCredentials] != 5 || counts[auth.ErrLoginLimited] != 5 {
+		t.Fatal("concurrent requests did not share the five-attempt limit")
+	}
+
 	// 4. Credit $5 to the app end-user wallet & exercise runtime reserve/settle and reserve/release
 	creditRec := doJSON(t, r, http.MethodPost, "/api/v1/billing/credit", "default.local", initRes.Token, map[string]any{
 		"app_id":          appCreated.ID.String(),
