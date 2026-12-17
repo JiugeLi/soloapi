@@ -1,0 +1,15 @@
+# Repo-specific Archon config. Never put secrets here.
+assistant: pi
+
+assistants:
+  pi:
+    model: soloapi/solo-auto
+    # Pi model refs are <pi-provider-id>/<model-id>; soloapi serves solo-auto.
+
+worktree:
+  # .env is gitignored; it carries DATABASE_URL / TEST_DATABASE_URL / MASTER_ENCRYPTION_KEY.
+  copyFiles:
+    - .env
+  # Uncomment if workflows touch web/:
+  # postCreate:
+  #   - cd web && npm ci

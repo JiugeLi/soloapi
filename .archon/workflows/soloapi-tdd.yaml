@@ -1,0 +1,90 @@
+name: soloapi-tdd
+description: >
+  Test-driven change to SoloAPI. Red (failing test, proven failing), human approval,
+  Green (minimal code, looped until tests pass), Refactor, then CI-equivalent gates.
+  Usage: archon workflow run soloapi-tdd "<user-visible behavior to add or bug to fix>"
+
+nodes:
+  - id: plan
+    prompt: |
+      Read AGENTS.md and README.md first. Task: $ARGUMENTS
+      Trace the real user action through the code. Then write $ARTIFACTS_DIR/plan.md with:
+      - the behavior and the public contract affected
+      - the ONE Go package to test (e.g. ./internal/billing) written alone on the first line of
+        $ARTIFACTS_DIR/target.txt
+      - the test cases: happy path AND at least one negative case (tenant isolation, replay or
+        concurrency, insufficient funds as relevant)
+      - rollback notes
+      Do not edit source or test files in this node.
+
+  - id: red
+    depends_on: [plan]
+    prompt: |
+      Write ONLY failing tests from $ARTIFACTS_DIR/plan.md, in the package named in
+      $ARTIFACTS_DIR/target.txt. Follow AGENTS.md: DB-backed tests use TEST_DATABASE_URL, money is
+      integer nano-USD, no floats. Do not write or change production code. Tests must compile and
+      fail because the behavior is missing, not because of syntax errors.
+
+  - id: confirm-red
+    depends_on: [red]
+    bash: |
+      set -a; [ -f .env ] && . ./.env; set +a
+      pkg=$(head -n1 "$ARTIFACTS_DIR/target.txt")
+      if go test -race -p 1 -count=1 "$pkg"; then
+        echo "RED check failed: new tests pass without production changes (or do not exist)"
+        exit 1
+      fi
+      go vet "$pkg"
+      echo "RED confirmed: tests compile and fail"
+
+  - id: approve-red
+    depends_on: [confirm-red]
+    wait:
+      attention: |
+        Review the failing tests (git diff in the worktree) and $ARTIFACTS_DIR/plan.md.
+        Approve only if the tests encode the intended behavior, including negative cases.
+      form: approval
+
+  - id: green
+    depends_on: [approve-red]
+    when: "$approve-red.output.decision == 'approve'"
+    loop:
+      prompt: |
+        Make the failing tests pass with the smallest production change. Do NOT edit or weaken the
+        tests. Follow AGENTS.md: flat internal/<domain> packages, no extra wrapper layers, wallet
+        changes in one tx with SELECT ... FOR UPDATE and a unique ledger idempotency_key. Fix any
+        failures reported by the previous iteration.
+      until_bash: |
+        set -a; [ -f .env ] && . ./.env; set +a
+        go test -race -p 1 -count=1 "$(head -n1 "$ARTIFACTS_DIR/target.txt")"
+      max_iterations: 6
+      fresh_context: true
+
+  - id: refactor
+    depends_on: [green]
+    loop:
+      prompt: |
+        Refactor the code you just added for clarity and duplication only. No behavior change, no
+        test edits. Update README.md or other public docs if behavior or commands changed.
+      until_bash: |
+        set -a; [ -f .env ] && . ./.env; set +a
+        test -z "$(gofmt -l .)" && go vet ./... &&
+        go test -race -p 1 -count=1 "$(head -n1 "$ARTIFACTS_DIR/target.txt")"
+      max_iterations: 3
+      fresh_context: true
+
+  - id: verify
+    depends_on: [refactor]
+    bash: |
+      set -a; [ -f .env ] && . ./.env; set +a
+      test -z "$(gofmt -l .)"
+      go vet ./...
+      # Requires a DISPOSABLE soloapi_test database; skipped DB tests do not prove ledger correctness.
+      go test -race -p 1 -count=1 ./...
+
+  - id: handoff
+    depends_on: [verify]
+    prompt: |
+      Write $ARTIFACTS_DIR/handoff.md using the AGENTS.md format: Outcome, Change (contract, files,
+      compatibility, rollback), Proof (exact commands and results, skips), Next (first remaining
+      unverified step). Also list any stable lessons that belong in AGENTS.md. Do not commit secrets.

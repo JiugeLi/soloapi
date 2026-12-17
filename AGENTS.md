@@ -103,3 +103,10 @@ Leave the following evidence in the PR or local report so another agent can cont
 - **Next** — first remaining unverified step, its reproduction and expected result.
 
 If a different tool reads only README, point it here. Keep these rules tool-neutral and maintain one canonical set of project instructions.
+
+## Archon TDD workflow
+
+- `.archon/workflows/soloapi-tdd.yaml` runs red → approval → green → refactor → full verify. Run: `archon workflow run soloapi-tdd "<behavior>"`. Validate edits with `archon validate workflows`.
+- Its `bash:` nodes need a POSIX shell and a disposable `TEST_DATABASE_URL` in the worktree's copied `.env`. Never point it at development or production data.
+- Archon runs on the Pi provider with model `soloapi/solo-auto`. Archon's embedded Pi SDK resolves custom models from the `models` array in `~/.pi/agent/models.json`, not only from the discovery extension; keep that static list in sync with `models-store.json` when the gateway catalog changes.
+- Verified on Ubuntu: `archon validate workflows` passes, Pi prompt smoke passes, and an isolated worktree run with copied `.env`, Go 1.24.4 and local PostgreSQL passes `go test ./internal/billing`.
