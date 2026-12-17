@@ -1,0 +1,13 @@
+# Optional Redis coupling for the Compose stack.
+# Usage (one command wires REDIS_URL to the bundled Redis):
+#   MASTER_ENCRYPTION_KEY=... docker compose \
+#     -f deploy/docker-compose.yml -f deploy/docker-compose.redis.yml \
+#     --profile redis up -d --build
+# To use an external Redis instead, set REDIS_URL and omit --profile redis.
+services:
+  soloapi-core:
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
