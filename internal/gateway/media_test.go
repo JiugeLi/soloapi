@@ -560,6 +560,9 @@ func TestDurableVideosLifecycleRestartAndDeletion(t *testing.T) {
 	if cntRec.Code != http.StatusOK || cntRec.Body.String() != "MP4VIDEOSTREAM" {
 		t.Fatalf("expected MP4 stream, got %d %q", cntRec.Code, cntRec.Body.String())
 	}
+	if got := cntRec.Header().Get("X-SoloAPI-Charge-Nano-USD"); got != "200000000" {
+		t.Fatalf("X-SoloAPI-Charge-Nano-USD = %q, want 200000000", got)
+	}
 
 	// 4. Create video 2 and delete it -> releases hold with zero debit
 	rec2 := reqJSON(t, env.handler, http.MethodPost, "/v1/videos", env.apiKey, nil, map[string]any{
