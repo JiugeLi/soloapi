@@ -60,7 +60,7 @@ For example, a presentation App can request an outline and then generate slides.
 
 ## Product goals and proof
 
-These are acceptance targets for contributors. The setup below checks connectivity; `scripts/acceptance-smoke.sh` checks metered calls and ledger reconciliation with test credit and a mock provider. The script produces no artifact, so goal 1's "retrieval of a valid result" step is still measured by hand.
+These are acceptance targets for contributors. The setup below checks connectivity; `scripts/acceptance-smoke.sh` checks metered calls and ledger reconciliation with test credit and a mock provider. The [reference App](examples/reference-journeys/README.md#download-and-open-the-example) also verifies authenticated HTML deck downloads and matches the task to a single debit. Time independent onboarding trials separately.
 
 1. **First launch in 30 minutes.** Starting before installation with a working Agent and sandbox credentials, time a new developer through setup, test entitlement, job submission, retrieval of a valid result and reconciliation. Report failures and manual interventions. Separate developer trials from scripted runs.
 2. **A charge an operator can explain.** Follow a test order or entitlement through the task, individual calls, usage and final ledger effect. Replay a failure and verify that retries do not double-charge. Report missing upstream costs as unknown.
