@@ -1664,3 +1664,59 @@ func TestGatewayUndercollectionExplicitlyRecorded(t *testing.T) {
 		t.Fatalf("unexpected request_logs undercollection: charge=%d undercollected=%d", logCharge, logUnder)
 	}
 }
+
+func TestGatewayCostKnownTracksProcurementPricing(t *testing.T) {
+	env := setupGatewayEnv(t)
+	ctx := context.Background()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-ck","object":"chat.completion","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1000,"completion_tokens":500}}`)
+	}))
+	defer upstream.Close()
+
+	provID := createProvider(t, env, "ck-prov", "openai", upstream.URL, "sk-ck")
+
+	unpriced := createCapability(t, env, map[string]any{
+		"kind": "model", "slug": "ck-unpriced", "name": "Unpriced",
+		"input_price_nano_usd": 2_000_000_000, "output_price_nano_usd": 4_000_000_000,
+	})
+	createRoute(t, env, unpriced, provID, "up", "/v1/chat/completions", 10)
+
+	priced := createCapability(t, env, map[string]any{
+		"kind": "model", "slug": "ck-priced", "name": "Priced",
+		"input_price_nano_usd": 2_000_000_000, "output_price_nano_usd": 4_000_000_000,
+	})
+	createRouteWithPricing(t, env, priced, provID, "up", "/v1/chat/completions", "openai_chat", 1_000_000_000, 2_000_000_000, 10, 100)
+
+	for _, tc := range []struct{ slug, reqID string }{
+		{"ck-unpriced", "ck-req-unpriced"},
+		{"ck-priced", "ck-req-priced"},
+	} {
+		rec := reqJSON(t, env.handler, http.MethodPost, "/v1/chat/completions", env.apiKey, map[string]string{"X-Request-Id": tc.reqID}, map[string]any{
+			"model": tc.slug, "messages": []map[string]string{{"role": "user", "content": "hi"}},
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", tc.slug, rec.Code, rec.Body.String())
+		}
+	}
+
+	logCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	env.logger.Close(logCtx)
+
+	var unpricedKnown, pricedKnown bool
+	var unpricedCost, pricedCost int64
+	if err := env.pool.QueryRow(ctx, `SELECT cost_known, cost_nano_usd FROM request_logs WHERE request_id = $1`, "ck-req-unpriced").Scan(&unpricedKnown, &unpricedCost); err != nil {
+		t.Fatalf("query unpriced log: %v", err)
+	}
+	if err := env.pool.QueryRow(ctx, `SELECT cost_known, cost_nano_usd FROM request_logs WHERE request_id = $1`, "ck-req-priced").Scan(&pricedKnown, &pricedCost); err != nil {
+		t.Fatalf("query priced log: %v", err)
+	}
+	if unpricedKnown || unpricedCost != 0 {
+		t.Fatalf("expected unpriced capability to log an unknown cost, got known=%v cost=%d", unpricedKnown, unpricedCost)
+	}
+	if !pricedKnown || pricedCost != 2_000_000 {
+		t.Fatalf("expected priced route to log a known cost of 2000000, got known=%v cost=%d", pricedKnown, pricedCost)
+	}
+}

@@ -25,6 +25,7 @@ type HourlyRollup struct {
 	ChargeNanoUSD         int64     `json:"charge_nano_usd"`
 	UndercollectedNanoUSD int64     `json:"undercollected_nano_usd"`
 	CostNanoUSD           int64     `json:"cost_nano_usd"`
+	UnknownCostRequests   int64     `json:"unknown_cost_requests"`
 	ProfitNanoUSD         int64     `json:"profit_nano_usd"`
 	InputTokens           int64     `json:"input_tokens"`
 	OutputTokens          int64     `json:"output_tokens"`
@@ -39,6 +40,7 @@ type RollupRebuildResult struct {
 	TotalChargeNanoUSD      int64 `json:"total_charge_nano_usd"`
 	TotalUndercollectedNano int64 `json:"total_undercollected_nano_usd"`
 	TotalCostNanoUSD        int64 `json:"total_cost_nano_usd"`
+	UnknownCostRequests     int64 `json:"unknown_cost_requests"`
 	TotalProfitNanoUSD      int64 `json:"total_profit_nano_usd"`
 	LedgerSettledNanoUSD    int64 `json:"ledger_settled_nano_usd"`
 	ReconciledDiffNanoUSD   int64 `json:"reconciled_diff_nano_usd"`
@@ -102,7 +104,7 @@ func (w *Writer) RebuildHourlyRollups(ctx context.Context, workspaceID *uuid.UUI
 	tag, err := tx.Exec(ctx, `
 		INSERT INTO usage_hourly_rollups (
 			bucket_hour, workspace_id, app_id, capability_kind,
-			request_count, error_count, charge_nano_usd, cost_nano_usd, profit_nano_usd,
+			request_count, error_count, charge_nano_usd, cost_nano_usd, unknown_cost_requests, profit_nano_usd,
 			undercollected_nano_usd, input_tokens, output_tokens, updated_at
 		)
 		SELECT
@@ -114,6 +116,7 @@ func (w *Writer) RebuildHourlyRollups(ctx context.Context, workspaceID *uuid.UUI
 			COUNT(*) FILTER (WHERE status_code >= 400),
 			COALESCE(SUM(charge_nano_usd), 0),
 			COALESCE(SUM(cost_nano_usd), 0),
+			COUNT(*) FILTER (WHERE NOT cost_known),
 			COALESCE(SUM(profit_nano_usd), 0),
 			COALESCE(SUM(undercollected_nano_usd), 0),
 			COALESCE(SUM(input_tokens), 0),
@@ -139,6 +142,7 @@ func (w *Writer) RebuildHourlyRollups(ctx context.Context, workspaceID *uuid.UUI
 			COALESCE(SUM(charge_nano_usd), 0),
 			COALESCE(SUM(undercollected_nano_usd), 0),
 			COALESCE(SUM(cost_nano_usd), 0),
+			COALESCE(SUM(unknown_cost_requests), 0),
 			COALESCE(SUM(profit_nano_usd), 0)
 		FROM usage_hourly_rollups
 		WHERE ($1::uuid IS NULL OR workspace_id = $1)
@@ -150,6 +154,7 @@ func (w *Writer) RebuildHourlyRollups(ctx context.Context, workspaceID *uuid.UUI
 		&res.TotalChargeNanoUSD,
 		&res.TotalUndercollectedNano,
 		&res.TotalCostNanoUSD,
+		&res.UnknownCostRequests,
 		&res.TotalProfitNanoUSD,
 	); err != nil {
 		return RollupRebuildResult{}, err
@@ -186,7 +191,7 @@ func (w *Writer) ListHourlyRollups(ctx context.Context, workspaceIDs []uuid.UUID
 	rows, err := w.pool.Query(ctx, `
 		SELECT bucket_hour, workspace_id, app_id, capability_kind,
 			request_count, error_count, charge_nano_usd, undercollected_nano_usd,
-			cost_nano_usd, profit_nano_usd, input_tokens, output_tokens, updated_at
+			cost_nano_usd, unknown_cost_requests, profit_nano_usd, input_tokens, output_tokens, updated_at
 		FROM usage_hourly_rollups
 		WHERE ($1::uuid[] IS NULL OR workspace_id = ANY($1))
 		  AND ($2::uuid IS NULL OR app_id = $2)
@@ -206,7 +211,7 @@ func (w *Writer) ListHourlyRollups(ctx context.Context, workspaceIDs []uuid.UUID
 		if err := rows.Scan(
 			&r.BucketHour, &r.WorkspaceID, &r.AppID, &r.CapabilityKind,
 			&r.RequestCount, &r.ErrorCount, &r.ChargeNanoUSD, &r.UndercollectedNanoUSD,
-			&r.CostNanoUSD, &r.ProfitNanoUSD, &r.InputTokens, &r.OutputTokens, &r.UpdatedAt,
+			&r.CostNanoUSD, &r.UnknownCostRequests, &r.ProfitNanoUSD, &r.InputTokens, &r.OutputTokens, &r.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -345,6 +350,7 @@ func (w *Writer) handleRebuildRollups(authSvc *auth.Service) http.HandlerFunc {
 				combined.TotalChargeNanoUSD += res.TotalChargeNanoUSD
 				combined.TotalUndercollectedNano += res.TotalUndercollectedNano
 				combined.TotalCostNanoUSD += res.TotalCostNanoUSD
+				combined.UnknownCostRequests += res.UnknownCostRequests
 				combined.TotalProfitNanoUSD += res.TotalProfitNanoUSD
 				combined.LedgerSettledNanoUSD += res.LedgerSettledNanoUSD
 			}

@@ -13,6 +13,8 @@ const summary = ref<any>({
   error_count: 0,
   total_charge_nano_usd: 0,
   total_cost_nano_usd: 0,
+  unknown_cost_requests: 0,
+  cost_complete: true,
   total_profit_nano_usd: 0,
   avg_latency_ms: 0,
 })
@@ -162,6 +164,7 @@ const stats = computed(() => {
     successRate,
     chargeNano: Number(s.total_charge_nano_usd || 0),
     costNano: Number(s.total_cost_nano_usd || 0),
+    unknownCost: Number(s.unknown_cost_requests || 0),
     profitNano: Number(s.total_profit_nano_usd || 0),
     avgLatency: Number(s.avg_latency_ms || 0),
   }
@@ -245,6 +248,9 @@ async function loadCapture() {
         <div class="text-xs text-slate-500">{{ isZh ? '上游成本 / 净毛利' : 'Cost / Profit' }}</div>
         <div class="text-sm font-semibold text-slate-800 mt-1.5">
           {{ formatLogAmount(stats.costNano) }} / <span class="text-emerald-600">{{ formatLogAmount(stats.profitNano) }}</span>
+        </div>
+        <div v-if="stats.unknownCost > 0" class="text-[10px] text-amber-600 mt-0.5">
+          {{ isZh ? `${stats.unknownCost} 条成本未知` : `${stats.unknownCost} with unknown cost` }}
         </div>
       </UCard>
       <UCard>
@@ -333,7 +339,10 @@ async function loadCapture() {
                 {{ formatLogAmount(l.charge_nano_usd) }}
                 <span v-if="l.undercollected_nano_usd > 0" class="block text-[10px] text-amber-600">-{{ formatLogAmount(l.undercollected_nano_usd) }}</span>
               </td>
-              <td class="px-4 py-3 text-emerald-600 font-medium text-xs">{{ formatLogAmount(l.profit_nano_usd) }}</td>
+              <td v-if="l.cost_known === false" class="px-4 py-3 text-amber-600 font-medium text-xs">
+                {{ isZh ? '成本未知' : 'Unknown' }}
+              </td>
+              <td v-else class="px-4 py-3 text-emerald-600 font-medium text-xs">{{ formatLogAmount(l.profit_nano_usd) }}</td>
               <td class="px-4 py-3 text-xs text-slate-500">{{ l.ttfb_ms }}ms / {{ l.latency_ms }}ms</td>
             </tr>
             <tr v-if="loading && !logs.length">
@@ -377,7 +386,14 @@ async function loadCapture() {
             <div><span class="text-slate-400">Status:</span> <span>HTTP {{ selectedLog.status_code }}</span></div>
             <div><span class="text-slate-400">Latency:</span> <span>TTFB {{ selectedLog.ttfb_ms }}ms / Total {{ selectedLog.latency_ms }}ms</span></div>
             <div><span class="text-slate-400">Tokens:</span> <span>In {{ selectedLog.input_tokens }} / Out {{ selectedLog.output_tokens }} (Cache {{ selectedLog.cache_read_tokens }}/{{ selectedLog.cache_write_tokens }})</span></div>
-            <div><span class="text-slate-400">Charge / Cost:</span> <span>{{ formatLogAmount(selectedLog.charge_nano_usd) }} / {{ formatLogAmount(selectedLog.cost_nano_usd) }}</span></div>
+            <div>
+              <span class="text-slate-400">Charge / Cost:</span>
+              <span>{{ formatLogAmount(selectedLog.charge_nano_usd) }} / </span>
+              <span v-if="selectedLog.cost_known === false" class="text-amber-600">
+                {{ isZh ? '未知（未配置上游成本价）' : 'Unknown (no upstream cost price)' }}
+              </span>
+              <span v-else>{{ formatLogAmount(selectedLog.cost_nano_usd) }}</span>
+            </div>
           </div>
           <div v-if="selectedLog.usage_anomaly" class="bg-amber-50 border border-amber-200 rounded-lg p-3 text-xs">
             <div class="font-semibold text-amber-800 mb-1">Usage Anomaly</div>

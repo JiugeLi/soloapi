@@ -397,7 +397,7 @@ func (h *Handler) dispatchImageRequest(
 		if lastErr != nil {
 			msg = lastErr.Error()
 		}
-		h.enqueueLog(p, reqID, uuid.Nil, effCap, usedCand.ProviderSlug, http.StatusBadGateway, start, 0, 0, 0, 0, 0, 0, msg)
+		h.enqueueLog(p, reqID, uuid.Nil, effCap, usedCand.ProviderSlug, http.StatusBadGateway, start, 0, 0, 0, 0, 0, 0, true, msg)
 		httpx.WriteError(w, http.StatusBadGateway, "upstream_error", msg)
 		return
 	}
@@ -431,7 +431,7 @@ func (h *Handler) dispatchImageRequest(
 	} else if undercollected > 0 {
 		errMsg = fmt.Sprintf("charge capped at %d of %d nano-USD (undercollected %d)", actual, charge, undercollected)
 	}
-	h.enqueueLog(p, reqID, uuid.Nil, effCap, usedCand.ProviderSlug, resp.StatusCode, start, ttfbMS, 0, 0, actual, undercollected, cost, errMsg)
+	h.enqueueLog(p, reqID, uuid.Nil, effCap, usedCand.ProviderSlug, resp.StatusCode, start, ttfbMS, 0, 0, actual, undercollected, cost, effCap.ProcurementNanoUSD > 0, errMsg)
 	if settleErr != nil {
 		writeGatewayResultError(w, settleErr)
 		return
@@ -521,7 +521,7 @@ func (h *Handler) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		if lastErr != nil {
 			msg = lastErr.Error()
 		}
-		h.enqueueLog(p, reqID, uuid.Nil, effCap, usedCand.ProviderSlug, http.StatusBadGateway, start, 0, 0, 0, 0, 0, 0, msg)
+		h.enqueueLog(p, reqID, uuid.Nil, effCap, usedCand.ProviderSlug, http.StatusBadGateway, start, 0, 0, 0, 0, 0, 0, true, msg)
 		httpx.WriteError(w, http.StatusBadGateway, "upstream_error", msg)
 		return
 	}
@@ -553,7 +553,7 @@ func (h *Handler) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 	} else if undercollected > 0 {
 		errMsg = fmt.Sprintf("charge capped at %d of %d nano-USD (undercollected %d)", actual, charge, undercollected)
 	}
-	h.enqueueLog(p, reqID, uuid.Nil, effCap, usedCand.ProviderSlug, resp.StatusCode, start, ttfbMS, 0, 0, actual, undercollected, cost, errMsg)
+	h.enqueueLog(p, reqID, uuid.Nil, effCap, usedCand.ProviderSlug, resp.StatusCode, start, ttfbMS, 0, 0, actual, undercollected, cost, effCap.ProcurementNanoUSD > 0, errMsg)
 	if settleErr != nil {
 		writeGatewayResultError(w, settleErr)
 		return
@@ -659,7 +659,7 @@ func (h *Handler) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 		if lastErr != nil {
 			msg = lastErr.Error()
 		}
-		h.enqueueLog(p, reqID, uuid.Nil, effCap, usedCand.ProviderSlug, http.StatusBadGateway, start, 0, 0, 0, 0, 0, 0, msg)
+		h.enqueueLog(p, reqID, uuid.Nil, effCap, usedCand.ProviderSlug, http.StatusBadGateway, start, 0, 0, 0, 0, 0, 0, true, msg)
 		httpx.WriteError(w, http.StatusBadGateway, "upstream_error", msg)
 		return
 	}
@@ -696,7 +696,7 @@ func (h *Handler) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 	} else if undercollected > 0 {
 		errMsg = fmt.Sprintf("charge capped at %d of %d nano-USD (undercollected %d)", actual, charge, undercollected)
 	}
-	h.enqueueLog(p, reqID, uuid.Nil, effCap, usedCand.ProviderSlug, resp.StatusCode, start, ttfbMS, 0, 0, actual, undercollected, cost, errMsg)
+	h.enqueueLog(p, reqID, uuid.Nil, effCap, usedCand.ProviderSlug, resp.StatusCode, start, ttfbMS, 0, 0, actual, undercollected, cost, effCap.ProcurementNanoUSD > 0, errMsg)
 	if settleErr != nil {
 		writeGatewayResultError(w, settleErr)
 		return
