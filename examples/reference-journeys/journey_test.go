@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -29,22 +28,6 @@ import (
 type slideDeck struct {
 	Title  string   `json:"title"`
 	Slides []string `json:"slides"`
-}
-
-// validateSlideDeckArtifact represents App-owned validation (AGENTS.md:
-// "Do not teach Core what a valid presentation looks like").
-func validateSlideDeckArtifact(raw string) error {
-	if raw == "" {
-		return errors.New("empty presentation artifact")
-	}
-	var deck slideDeck
-	if err := json.Unmarshal([]byte(raw), &deck); err != nil {
-		return err
-	}
-	if deck.Title == "" || len(deck.Slides) == 0 {
-		return errors.New("presentation must include title and at least one slide")
-	}
-	return nil
 }
 
 func doReq(t *testing.T, h http.Handler, method, path, token string, headers map[string]string, body any) *httptest.ResponseRecorder {
@@ -245,11 +228,6 @@ func TestReferenceJourneys_SoloPPTAndSecondTextApp(t *testing.T) {
 		t.Fatalf("topup app1: %v", err)
 	}
 
-	// Negative artifact validation check in App
-	if err := validateSlideDeckArtifact(""); err == nil {
-		t.Fatal("expected empty artifact to fail App validation")
-	}
-
 	// Create Task with $0.05 budget
 	taskRec := doReq(t, r, http.MethodPost, "/v1/tasks", key1.Key, nil, map[string]any{
 		"budget_nano_usd": 50_000_000,
@@ -290,7 +268,8 @@ func TestReferenceJourneys_SoloPPTAndSecondTextApp(t *testing.T) {
 	if err := json.Unmarshal(c2.Body.Bytes(), &chatResp); err != nil || len(chatResp.Choices) == 0 {
 		t.Fatalf("decode slides response: %v body=%s", err, c2.Body.String())
 	}
-	if err := validateSlideDeckArtifact(chatResp.Choices[0].Message.Content); err != nil {
+	html, err := renderDeck(chatResp.Choices[0].Message.Content)
+	if err != nil {
 		t.Fatalf("expected valid slide deck artifact, got: %v", err)
 	}
 
@@ -307,6 +286,24 @@ func TestReferenceJourneys_SoloPPTAndSecondTextApp(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+
+	if t.Failed() {
+		return
+	}
+	downloads := httptest.NewServer(deckDownload(authSvc, initRes.WorkspaceID, app1.ID, user1.User.ID, taskRes.TaskID, html))
+	defer downloads.Close()
+	fetchDeck(t, downloads, taskRes.TaskID, "", http.StatusUnauthorized)
+	fetchDeck(t, downloads, uuid.NewString(), user1.Token, http.StatusNotFound)
+	_, otherSession, err := authSvc.Register(ctx, initRes.WorkspaceID, app1.ID, "bob@example.com", "BobPass123!", "Bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetchDeck(t, downloads, taskRes.TaskID, otherSession, http.StatusNotFound)
+	saved := fetchDeck(t, downloads, taskRes.TaskID, user1.Token, http.StatusOK)
+	saveAndCheckDeck(t, saved)
+	if !bytes.Equal(saved, fetchDeck(t, downloads, taskRes.TaskID, user1.Token, http.StatusOK)) {
+		t.Fatal("repeat download changed the artifact")
+	}
 
 	w1, err := ledger.GetWallet(ctx, initRes.WorkspaceID, app1.ID, user1.User.ID)
 	if err != nil {
@@ -356,6 +353,8 @@ func TestReferenceJourneys_SoloPPTAndSecondTextApp(t *testing.T) {
 	if user2.User.ID == user1.User.ID {
 		t.Fatal("expected distinct user IDs across Apps for the same email")
 	}
+
+	fetchDeck(t, downloads, taskRes.TaskID, user2.Token, http.StatusNotFound)
 
 	key2Rec := doReq(t, r, http.MethodPost, "/api/v1/api-keys", user2.Token, nil, map[string]any{
 		"name": "text-key",
@@ -413,4 +412,26 @@ func TestReferenceJourneys_SoloPPTAndSecondTextApp(t *testing.T) {
 	flushCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	writer.Close(flushCtx)
+
+	// The same task ID must identify both metered calls and one settled hold.
+	var calls, debits int
+	var charges, debit int64
+	err = pool.QueryRow(ctx, `
+		SELECT count(*), COALESCE(sum(charge_nano_usd),0)
+		FROM request_logs WHERE task_id=$1 AND app_id=$2 AND user_id=$3 AND status_code=200`,
+		taskRes.TaskID, app1.ID, user1.User.ID).Scan(&calls, &charges)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = pool.QueryRow(ctx, `
+		SELECT count(*), COALESCE(sum(amount_nano_usd),0)
+		FROM ledger_entries WHERE wallet_id=$1 AND entry_type='settle'
+		AND reference_type='wallet_hold' AND reference_id=$2`, w1.ID, taskRes.TaskID).Scan(&debits, &debit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 || charges != 6_000_000 || debits != 1 || debit != -charges {
+		t.Fatalf("task %s: %d calls charged %d, %d settlements totaling %d", taskRes.TaskID, calls, charges, debits, debit)
+	}
+	t.Logf("task %s: %d calls, %d debit of %d nano-USD, two verified downloads", taskRes.TaskID, calls, debits, -debit)
 }
