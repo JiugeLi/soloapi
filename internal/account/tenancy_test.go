@@ -50,6 +50,7 @@ func setupFullTenantRouter(t *testing.T) (http.Handler, *pgxpool.Pool) {
 	key := []byte("0123456789abcdef0123456789abcdef")
 
 	authSvc := auth.NewService(pool)
+	authSvc.SetDevWorkspaceHeaderEnabled(false)
 	ledger := billing.NewLedger(pool)
 	acc := account.NewHandler(pool)
 	capStore := capability.NewStore(pool, key)
@@ -211,6 +212,19 @@ func TestWorkspaceMembersInvitationsOwnershipAndTenantIsolation(t *testing.T) {
 		SoloMuxAppID string `json:"solomux_app_id"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &ws2)
+
+	active := map[string]string{"X-SoloAPI-Admin-Workspace": "acme"}
+	selected := doJSONWithHeaders(t, h, http.MethodGet, "/api/v1/auth/me", "main.soloapi.test", initRes.Token, active, nil)
+	var selection struct {
+		Workspace auth.WorkspaceContext
+	}
+	if selected.Code != http.StatusOK || json.Unmarshal(selected.Body.Bytes(), &selection) != nil || selection.Workspace.WorkspaceID.String() != ws2.ID {
+		t.Fatal("owner could not select acme in production mode")
+	}
+	active["X-SoloAPI-Admin-Workspace"] = "missing"
+	if got := doJSONWithHeaders(t, h, http.MethodGet, "/api/v1/auth/me", "main.soloapi.test", initRes.Token, active, nil); got.Code != http.StatusForbidden {
+		t.Fatal("unknown selection must not fall back to main")
+	}
 
 	rec = doJSON(t, h, http.MethodPost, "/api/v1/workspaces/"+initRes.WorkspaceID+"/apps", "main.soloapi.test", initRes.Token, map[string]any{
 		"slug": "app1",
@@ -547,7 +561,7 @@ func TestWorkspaceMembersInvitationsOwnershipAndTenantIsolation(t *testing.T) {
 	assertDenied("ws2admin patch ws1 provider", doJSON(t, h, http.MethodPatch, "/api/v1/providers/"+provWS1.ID, "main.soloapi.test", ws2AdminTok, map[string]any{"name": "hijack"}))
 	assertDenied("ws2admin update ws1 route", doJSON(t, h, http.MethodPatch, "/api/v1/routes/"+routeWS1.ID, "main.soloapi.test", ws2AdminTok, map[string]any{"priority": 1}))
 	assertDenied("ws2admin create cross-ws route", doJSON(t, h, http.MethodPost, "/api/v1/capabilities/"+capWS1.ID+"/routes", "main.soloapi.test", ws2AdminTok, map[string]any{"provider_id": provWS2.ID, "upstream_model": "x"}))
-	assertDenied("ws1admin list ws2 providers via slug header", doJSONWithHeaders(t, h, http.MethodGet, "/api/v1/providers", "main.soloapi.test", ws1AdminTok, map[string]string{"X-SoloAPI-Workspace-Slug": "acme"}, nil))
+	assertDenied("ws1admin list ws2 providers via admin selector", doJSONWithHeaders(t, h, http.MethodGet, "/api/v1/providers", "main.soloapi.test", ws1AdminTok, map[string]string{"X-SoloAPI-Admin-Workspace": "acme"}, nil))
 	assertDenied("ws1admin list ws2 users", doJSON(t, h, http.MethodGet, "/api/v1/users?workspace_id="+ws2.ID, "main.soloapi.test", ws1AdminTok, nil))
 	assertDenied("ws1admin credit ws2 user", doJSON(t, h, http.MethodPost, "/api/v1/billing/credit", "main.soloapi.test", ws1AdminTok, map[string]any{"workspace_id": ws2.ID, "user_id": ws2AdminID, "amount_nano_usd": 1000}))
 	assertDenied("ws1admin update ws1 payment account ok; ws2admin denied", doJSON(t, h, http.MethodPatch, "/api/v1/payment/accounts/"+acctWS1.ID, "main.soloapi.test", ws2AdminTok, map[string]any{"is_active": false}))

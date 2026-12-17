@@ -173,6 +173,10 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	p, token, err := s.Login(r.Context(), ws.WorkspaceID, appID, body.Email, body.Password)
+	if errors.Is(err, ErrLoginLimited) {
+		httpx.WriteError(w, http.StatusTooManyRequests, "login_limited", err.Error())
+		return
+	}
 	if err != nil {
 		if errors.Is(err, ErrInvalidCredentials) || errors.Is(err, ErrUserDisabled) {
 			httpx.WriteError(w, http.StatusUnauthorized, "unauthorized", err.Error())

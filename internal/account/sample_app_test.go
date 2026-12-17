@@ -184,6 +184,34 @@ func TestSampleAppEndToEndRuntimeAndGatewayAttribution(t *testing.T) {
 		t.Fatalf("runtime login: %d %s", rtLogin.Code, rtLogin.Body.String())
 	}
 
+	// Both entry points share a normalized counter, isolated from the default App.
+	bad := map[string]any{"app_id": appCreated.ID.String(), "email": " ENDUSER@samplesaas.test ", "password": "wrong"}
+	for i := 0; i < 5; i++ {
+		if got := doJSON(t, r, http.MethodPost, "/api/v1/auth/login", "default.local", "", bad); got.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: %d", i, got.Code)
+		}
+	}
+	if got := doJSON(t, r, http.MethodPost, "/api/v1/auth/login", "default.local", "", bad); got.Code != http.StatusTooManyRequests {
+		t.Fatalf("public limit: %d", got.Code)
+	}
+	good := map[string]any{"email": "enduser@samplesaas.test", "password": "AppUserPass123!"}
+	runtimeLogin := func() int {
+		return doJSONWithHeaders(t, r, http.MethodPost, "/api/v1/app-runtime/auth/login", "default.local", rotRes.RuntimeToken, rtHeadersOld, good).Code
+	}
+	if runtimeLogin() != http.StatusTooManyRequests {
+		t.Fatal("runtime bypassed public limit")
+	}
+	delete(bad, "app_id")
+	if got := doJSON(t, r, http.MethodPost, "/api/v1/auth/login", "default.local", "", bad); got.Code != http.StatusUnauthorized {
+		t.Fatalf("other app affected: %d", got.Code)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE login_attempts SET expires_at=now() WHERE app_id=$1`, appCreated.ID); err != nil {
+		t.Fatal(err)
+	}
+	if runtimeLogin() != http.StatusOK {
+		t.Fatal("expired limit blocked login")
+	}
+
 	// 4. Credit $5 to the app end-user wallet & exercise runtime reserve/settle and reserve/release
 	creditRec := doJSON(t, r, http.MethodPost, "/api/v1/billing/credit", "default.local", initRes.Token, map[string]any{
 		"app_id":          appCreated.ID.String(),

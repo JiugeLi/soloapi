@@ -184,6 +184,10 @@ func (h *RuntimeHandler) handleAuthLogin(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	p, token, err := h.authSvc.Login(r.Context(), rc.WorkspaceID, rc.AppID, body.Email, body.Password)
+	if errors.Is(err, auth.ErrLoginLimited) {
+		httpx.WriteError(w, http.StatusTooManyRequests, "login_limited", err.Error())
+		return
+	}
 	if err != nil {
 		httpx.WriteError(w, http.StatusUnauthorized, "unauthorized", err.Error())
 		return
