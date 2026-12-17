@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -272,6 +273,7 @@ func TestHourlyRollupsIdempotentRebuildAndMultiCurrencyOverview(t *testing.T) {
 		OutputTokens:   100,
 		ChargeNanoUSD:  6_000_000,
 		CostNanoUSD:    2_000_000,
+		CostKnown:      true,
 		CreatedAt:      now,
 	})
 	if err := writer.Flush(ctx); err != nil {
@@ -293,6 +295,7 @@ func TestHourlyRollupsIdempotentRebuildAndMultiCurrencyOverview(t *testing.T) {
 		ChargeNanoUSD:         4_000_000,
 		UndercollectedNanoUSD: 500_000,
 		CostNanoUSD:           1_500_000,
+		CostKnown:             true,
 		CreatedAt:             now.Add(-2 * time.Minute),
 	})
 	if err := writer.Flush(ctx); err != nil {
@@ -364,6 +367,8 @@ func TestHourlyRollupsIdempotentRebuildAndMultiCurrencyOverview(t *testing.T) {
 		TotalCostNanoUSD        int64             `json:"total_cost_nano_usd"`
 		TotalProfitNanoUSD      int64             `json:"total_profit_nano_usd"`
 		LedgerSettledNanoUSD    int64             `json:"ledger_settled_nano_usd"`
+		UnknownCostRequests     int64             `json:"unknown_cost_requests"`
+		CostComplete            bool              `json:"cost_complete"`
 		Formulas                map[string]string `json:"formulas"`
 		CurrencyRevenues        []struct {
 			Currency          string `json:"currency"`
@@ -392,10 +397,164 @@ func TestHourlyRollupsIdempotentRebuildAndMultiCurrencyOverview(t *testing.T) {
 		t.Fatalf("unexpected USD revenue row: %+v", usd)
 	}
 	if ov.TotalRequests != 2 || ov.TotalChargeNanoUSD != 10_000_000 || ov.TotalUndercollectedNano != 500_000 ||
-		ov.TotalCostNanoUSD != 3_500_000 || ov.TotalProfitNanoUSD != 6_500_000 || ov.LedgerSettledNanoUSD != 10_000_000 {
+		ov.TotalCostNanoUSD != 3_500_000 || ov.TotalProfitNanoUSD != 6_500_000 || ov.LedgerSettledNanoUSD != 10_000_000 ||
+		ov.UnknownCostRequests != 0 || !ov.CostComplete {
 		t.Fatalf("unexpected usage totals: %+v", ov)
 	}
 	if len(ov.Formulas) < 3 {
 		t.Fatalf("expected documented formulas, got %+v", ov.Formulas)
+	}
+}
+
+func TestUnknownCostExposedInLogsRollupsAndOverview(t *testing.T) {
+	pool := setupAnalyticsDB(t)
+	ctx := context.Background()
+
+	authSvc := auth.NewService(pool)
+	acctHandler := account.NewHandler(pool)
+	writer := analytics.NewWriter(pool)
+	defer writer.Close(ctx)
+
+	r := chi.NewRouter()
+	r.Use(authSvc.WorkspaceMiddleware)
+	authSvc.RegisterRoutes(r)
+	acctHandler.RegisterRoutes(r, authSvc)
+	writer.RegisterRoutes(r, authSvc)
+
+	initRec := doAnalyticsJSON(t, r, http.MethodPost, "/api/v1/setup/init", "", map[string]any{
+		"email":          "owner-ck@soloapi.test",
+		"password":       "OwnerPass123!",
+		"display_name":   "Owner CK",
+		"workspace_slug": "ck-main",
+		"workspace_name": "CK Main",
+	})
+	if initRec.Code != http.StatusCreated {
+		t.Fatalf("system init: %d %s", initRec.Code, initRec.Body.String())
+	}
+	var initRes auth.SetupInitResult
+	if err := json.Unmarshal(initRec.Body.Bytes(), &initRes); err != nil {
+		t.Fatalf("decode init: %v", err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Minute)
+	writer.Enqueue(analytics.RequestLog{
+		RequestID:      "req-ck-known",
+		WorkspaceID:    initRes.WorkspaceID,
+		AppID:          initRes.AppID,
+		UserID:         &initRes.UserID,
+		CapabilityKind: "model",
+		CapabilitySlug: "gpt-4o",
+		ProviderSlug:   "openai",
+		StatusCode:     200,
+		ChargeNanoUSD:  3_000_000,
+		CostNanoUSD:    1_000_000,
+		CostKnown:      true,
+		ProfitNanoUSD:  2_000_000,
+		CreatedAt:      now,
+	})
+	writer.Enqueue(analytics.RequestLog{
+		RequestID:      "req-ck-unknown",
+		WorkspaceID:    initRes.WorkspaceID,
+		AppID:          initRes.AppID,
+		UserID:         &initRes.UserID,
+		CapabilityKind: "model",
+		CapabilitySlug: "gpt-4o",
+		ProviderSlug:   "openai",
+		StatusCode:     200,
+		ChargeNanoUSD:  2_000_000,
+		CostNanoUSD:    0,
+		CostKnown:      false,
+		ProfitNanoUSD:  2_000_000,
+		CreatedAt:      now,
+	})
+	if err := writer.Flush(ctx); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+
+	// 1. Log list summary and row flag.
+	listRec := doAnalyticsJSON(t, r, http.MethodGet, "/api/v1/request-logs?workspace_id="+initRes.WorkspaceID.String(), initRes.Token, nil)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("list logs: %d %s", listRec.Code, listRec.Body.String())
+	}
+	var listRes struct {
+		Logs    []analytics.RequestLog `json:"logs"`
+		Summary struct {
+			Total               int64 `json:"total"`
+			TotalCostNanoUSD    int64 `json:"total_cost_nano_usd"`
+			UnknownCostRequests int64 `json:"unknown_cost_requests"`
+			CostComplete        bool  `json:"cost_complete"`
+		} `json:"summary"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listRes); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	if listRes.Summary.Total != 2 || listRes.Summary.UnknownCostRequests != 1 || listRes.Summary.CostComplete {
+		t.Fatalf("expected 1 unknown-cost request and cost_complete=false, got %+v", listRes.Summary)
+	}
+	seenKnown := false
+	for _, l := range listRes.Logs {
+		if l.RequestID == "req-ck-known" && l.CostKnown {
+			seenKnown = true
+		}
+		if l.RequestID == "req-ck-unknown" && l.CostKnown {
+			t.Fatalf("expected req-ck-unknown to be reported with cost_known=false")
+		}
+	}
+	if !seenKnown {
+		t.Fatalf("expected req-ck-known to expose cost_known=true")
+	}
+
+	// 2. CSV export carries the flag.
+	csvRec := doAnalyticsJSON(t, r, http.MethodGet, "/api/v1/request-logs/export?workspace_id="+initRes.WorkspaceID.String()+"&format=csv", initRes.Token, nil)
+	if csvRec.Code != http.StatusOK {
+		t.Fatalf("export csv: %d %s", csvRec.Code, csvRec.Body.String())
+	}
+	if !strings.Contains(csvRec.Body.String(), "cost_known") || !strings.Contains(csvRec.Body.String(), "false") {
+		t.Fatalf("expected CSV export to include cost_known column, got %s", csvRec.Body.String())
+	}
+
+	// 3. Rollup rebuild counts unknown-cost requests per bucket.
+	rbRec := doAnalyticsJSON(t, r, http.MethodPost, "/api/v1/analytics/rollups/rebuild", initRes.Token, map[string]any{
+		"workspace_id": initRes.WorkspaceID.String(),
+	})
+	if rbRec.Code != http.StatusOK {
+		t.Fatalf("rebuild: %d %s", rbRec.Code, rbRec.Body.String())
+	}
+	var rebuild analytics.RollupRebuildResult
+	if err := json.Unmarshal(rbRec.Body.Bytes(), &rebuild); err != nil {
+		t.Fatalf("decode rebuild: %v", err)
+	}
+	if rebuild.UnknownCostRequests != 1 || rebuild.TotalRequests != 2 {
+		t.Fatalf("expected 1 unknown-cost request in rebuild, got %+v", rebuild)
+	}
+	rlRec := doAnalyticsJSON(t, r, http.MethodGet, "/api/v1/analytics/rollups?workspace_id="+initRes.WorkspaceID.String(), initRes.Token, nil)
+	if rlRec.Code != http.StatusOK {
+		t.Fatalf("rollups: %d %s", rlRec.Code, rlRec.Body.String())
+	}
+	var rlRes struct {
+		Rollups []analytics.HourlyRollup `json:"rollups"`
+	}
+	if err := json.Unmarshal(rlRec.Body.Bytes(), &rlRes); err != nil {
+		t.Fatalf("decode rollups: %v", err)
+	}
+	if len(rlRes.Rollups) != 1 || rlRes.Rollups[0].UnknownCostRequests != 1 {
+		t.Fatalf("expected one bucket with 1 unknown-cost request, got %+v", rlRes.Rollups)
+	}
+
+	// 4. Overview flags the incomplete cost.
+	ovRec := doAnalyticsJSON(t, r, http.MethodGet, "/api/v1/analytics/overview?workspace_id="+initRes.WorkspaceID.String(), initRes.Token, nil)
+	if ovRec.Code != http.StatusOK {
+		t.Fatalf("overview: %d %s", ovRec.Code, ovRec.Body.String())
+	}
+	var ov struct {
+		TotalCostNanoUSD    int64 `json:"total_cost_nano_usd"`
+		UnknownCostRequests int64 `json:"unknown_cost_requests"`
+		CostComplete        bool  `json:"cost_complete"`
+	}
+	if err := json.Unmarshal(ovRec.Body.Bytes(), &ov); err != nil {
+		t.Fatalf("decode overview: %v", err)
+	}
+	if ov.UnknownCostRequests != 1 || ov.CostComplete || ov.TotalCostNanoUSD != 1_000_000 {
+		t.Fatalf("expected overview to report 1 unknown-cost request and cost_complete=false, got %+v", ov)
 	}
 }

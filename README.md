@@ -204,7 +204,7 @@ A daily API-key limit counts both in-flight reservations and actual debits on th
 
 ### Additive Schema Upgrades
 
-Migrations `migrations/0001_init.sql` through `0014_request_log_indexes_and_captures.sql` are strictly additive and idempotent, executed automatically at `cmd/server` startup via `db.Migrate`. Take a PostgreSQL backup (`deploy/backup.sh`) before upgrading production deployments.
+Migrations `migrations/0001_init.sql` through `0015_request_cost_known.sql` are strictly additive and idempotent, executed automatically at `cmd/server` startup via `db.Migrate`. Take a PostgreSQL backup (`deploy/backup.sh`) before upgrading production deployments.
 
 ### Background Recovery & Analytics Reconciliation
 
@@ -212,6 +212,7 @@ Migrations `migrations/0001_init.sql` through `0014_request_log_indexes_and_capt
 2. **Async Video & Checkout Expiry (`internal/gateway`, `internal/payment`)**: Reconciles in-flight `/v1/videos` jobs across restarts and expires stale `pending` checkout orders automatically.
 3. **Request Log Outbox & Capture Retention (`internal/analytics`)**: Queue saturation writes synchronously to `request_logs` or falls back to `request_log_outbox`, drained automatically every 2 seconds and on clean shutdown. Opt-in redacted session captures (`session_capture_enabled = false` by default) expire automatically and are purged periodically.
 4. **Idempotent Hourly Rollup Rebuild**: Trigger manually or via cron using `POST /api/v1/analytics/rollups/rebuild` (optionally scoped by `workspace_id`, `from`, `to`) to recompute `usage_hourly_rollups` from `request_logs` and reconcile totals against `ledger_entries`.
+5. **Unknown Upstream Cost (`cost_known`)**: When a billed request had no procurement price configured, `request_logs.cost_known` (and `video_jobs.cost_known`) is `false`, so its recorded zero cost means "unknown" rather than free. `GET /api/v1/request-logs` summary and `/api/v1/analytics/overview` expose `unknown_cost_requests` and `cost_complete`; hourly rollups count them per bucket (`unknown_cost_requests`), and the Admin console labels those costs and profits as unknown instead of showing a 100% margin.
 
 ## Full Verification Suite
 

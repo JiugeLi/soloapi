@@ -42,13 +42,15 @@ type logQueryFilter struct {
 }
 
 type logSummary struct {
-	Total              int64 `json:"total"`
-	SuccessCount       int64 `json:"success_count"`
-	ErrorCount         int64 `json:"error_count"`
-	TotalChargeNanoUSD int64 `json:"total_charge_nano_usd"`
-	TotalCostNanoUSD   int64 `json:"total_cost_nano_usd"`
-	TotalProfitNanoUSD int64 `json:"total_profit_nano_usd"`
-	AvgLatencyMS       int   `json:"avg_latency_ms"`
+	Total               int64 `json:"total"`
+	SuccessCount        int64 `json:"success_count"`
+	ErrorCount          int64 `json:"error_count"`
+	TotalChargeNanoUSD  int64 `json:"total_charge_nano_usd"`
+	TotalCostNanoUSD    int64 `json:"total_cost_nano_usd"`
+	UnknownCostRequests int64 `json:"unknown_cost_requests"`
+	CostComplete        bool  `json:"cost_complete"`
+	TotalProfitNanoUSD  int64 `json:"total_profit_nano_usd"`
+	AvgLatencyMS        int   `json:"avg_latency_ms"`
 }
 
 func (w *Writer) parseLogFilter(r *http.Request, authSvc *auth.Service, defaultLimit, maxLimit int) (logQueryFilter, int, string, string) {
@@ -229,7 +231,7 @@ func scanRequestLogRow(row pgx.Row) (RequestLog, error) {
 		&l.TaskID, &l.CapabilityKind, &l.CapabilitySlug, &l.ProviderSlug, &l.Protocol,
 		&l.StatusCode, &l.LatencyMS, &l.TTFBMS, &l.InputTokens, &l.OutputTokens,
 		&l.CacheReadTokens, &l.CacheWriteTokens,
-		&l.ChargeNanoUSD, &l.UndercollectedNanoUSD, &l.CostNanoUSD, &l.ProfitNanoUSD, &l.UsageAnomaly, &l.ErrorMessage, &l.CreatedAt,
+		&l.ChargeNanoUSD, &l.UndercollectedNanoUSD, &l.CostNanoUSD, &l.CostKnown, &l.ProfitNanoUSD, &l.UsageAnomaly, &l.ErrorMessage, &l.CreatedAt,
 	)
 	return l, err
 }
@@ -251,6 +253,7 @@ func (w *Writer) handleListRequestLogs(authSvc *auth.Service) http.HandlerFunc {
 				COUNT(*) FILTER (WHERE status_code >= 400),
 				COALESCE(SUM(charge_nano_usd), 0),
 				COALESCE(SUM(cost_nano_usd), 0),
+				COUNT(*) FILTER (WHERE NOT cost_known),
 				COALESCE(SUM(profit_nano_usd), 0),
 				COALESCE(ROUND(AVG(latency_ms)), 0)::int
 			FROM request_logs
@@ -260,12 +263,14 @@ func (w *Writer) handleListRequestLogs(authSvc *auth.Service) http.HandlerFunc {
 			&sum.ErrorCount,
 			&sum.TotalChargeNanoUSD,
 			&sum.TotalCostNanoUSD,
+			&sum.UnknownCostRequests,
 			&sum.TotalProfitNanoUSD,
 			&sum.AvgLatencyMS,
 		); err != nil {
 			httpx.WriteError(rw, http.StatusInternalServerError, "internal_error", err.Error())
 			return
 		}
+		sum.CostComplete = sum.UnknownCostRequests == 0
 
 		pageWhere, pageArgs := f.whereSQL(true)
 		limitArgIdx := len(pageArgs) + 1
@@ -276,7 +281,7 @@ func (w *Writer) handleListRequestLogs(authSvc *auth.Service) http.HandlerFunc {
 				task_id, capability_kind, capability_slug, provider_slug, protocol,
 				status_code, latency_ms, ttfb_ms, input_tokens, output_tokens,
 				cache_read_tokens, cache_write_tokens,
-				charge_nano_usd, undercollected_nano_usd, cost_nano_usd, profit_nano_usd, usage_anomaly, error_message, created_at
+				charge_nano_usd, undercollected_nano_usd, cost_nano_usd, cost_known, profit_nano_usd, usage_anomaly, error_message, created_at
 			FROM request_logs
 		` + pageWhere + fmt.Sprintf(" ORDER BY created_at DESC, id DESC LIMIT $%d", limitArgIdx)
 		if f.CursorTime == nil && f.Offset > 0 {
@@ -343,7 +348,7 @@ func (w *Writer) handleGetRequestLog(authSvc *auth.Service) http.HandlerFunc {
 				task_id, capability_kind, capability_slug, provider_slug, protocol,
 				status_code, latency_ms, ttfb_ms, input_tokens, output_tokens,
 				cache_read_tokens, cache_write_tokens,
-				charge_nano_usd, undercollected_nano_usd, cost_nano_usd, profit_nano_usd, usage_anomaly, error_message, created_at
+				charge_nano_usd, undercollected_nano_usd, cost_nano_usd, cost_known, profit_nano_usd, usage_anomaly, error_message, created_at
 			FROM request_logs
 			WHERE request_id = $1 OR id::text = $1
 			LIMIT 1
@@ -406,7 +411,7 @@ func (w *Writer) handleExportRequestLogs(authSvc *auth.Service) http.HandlerFunc
 				task_id, capability_kind, capability_slug, provider_slug, protocol,
 				status_code, latency_ms, ttfb_ms, input_tokens, output_tokens,
 				cache_read_tokens, cache_write_tokens,
-				charge_nano_usd, undercollected_nano_usd, cost_nano_usd, profit_nano_usd, usage_anomaly, error_message, created_at
+				charge_nano_usd, undercollected_nano_usd, cost_nano_usd, cost_known, profit_nano_usd, usage_anomaly, error_message, created_at
 			FROM request_logs
 		`+whereSQL+fmt.Sprintf(" ORDER BY created_at DESC, id DESC LIMIT $%d", len(args)), args...)
 		if err != nil {
@@ -450,7 +455,7 @@ func (w *Writer) handleExportRequestLogs(authSvc *auth.Service) http.HandlerFunc
 			"capability_kind", "capability_slug", "provider_slug", "protocol",
 			"status_code", "latency_ms", "ttfb_ms", "input_tokens", "output_tokens",
 			"cache_read_tokens", "cache_write_tokens",
-			"charge_nano_usd", "undercollected_nano_usd", "cost_nano_usd", "profit_nano_usd",
+			"charge_nano_usd", "undercollected_nano_usd", "cost_nano_usd", "cost_known", "profit_nano_usd",
 			"error_message", "created_at",
 		})
 		for _, l := range logs {
@@ -467,6 +472,7 @@ func (w *Writer) handleExportRequestLogs(authSvc *auth.Service) http.HandlerFunc
 				strconv.FormatInt(l.ChargeNanoUSD, 10),
 				strconv.FormatInt(l.UndercollectedNanoUSD, 10),
 				strconv.FormatInt(l.CostNanoUSD, 10),
+				strconv.FormatBool(l.CostKnown),
 				strconv.FormatInt(l.ProfitNanoUSD, 10),
 				l.ErrorMessage,
 				l.CreatedAt.UTC().Format(time.RFC3339Nano),

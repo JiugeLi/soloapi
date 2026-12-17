@@ -709,7 +709,7 @@ func (h *Handler) dispatchModel(
 		compatible = append(compatible, candidate)
 	}
 	if len(compatible) == 0 && incompatible != nil {
-		h.enqueueLog(p, reqID, uuid.Nil, target.Capability, "", http.StatusUnprocessableEntity, start, 0, 0, 0, 0, 0, 0, incompatible.Error())
+		h.enqueueLog(p, reqID, uuid.Nil, target.Capability, "", http.StatusUnprocessableEntity, start, 0, 0, 0, 0, 0, 0, true, incompatible.Error())
 		httpx.WriteError(w, http.StatusUnprocessableEntity, "unsupported_input", incompatible.Error())
 		return
 	}
@@ -860,7 +860,7 @@ func (h *Handler) dispatchModel(
 			h.releaseRequestHold(reqID, hold.ID)
 		}
 		if lastErr == nil && incompatible != nil {
-			h.enqueueLog(p, reqID, taskID, effCap, "", http.StatusUnprocessableEntity, start, 0, 0, 0, 0, 0, 0, incompatible.Error())
+			h.enqueueLog(p, reqID, taskID, effCap, "", http.StatusUnprocessableEntity, start, 0, 0, 0, 0, 0, 0, true, incompatible.Error())
 			httpx.WriteError(w, http.StatusUnprocessableEntity, "unsupported_input", incompatible.Error())
 			return
 		}
@@ -868,7 +868,7 @@ func (h *Handler) dispatchModel(
 		if lastErr != nil {
 			msg = lastErr.Error()
 		}
-		h.enqueueLog(p, reqID, taskID, effCap, usedCand.ProviderSlug, http.StatusBadGateway, start, 0, 0, 0, 0, 0, 0, msg)
+		h.enqueueLog(p, reqID, taskID, effCap, usedCand.ProviderSlug, http.StatusBadGateway, start, 0, 0, 0, 0, 0, 0, true, msg)
 		httpx.WriteError(w, http.StatusBadGateway, "upstream_error", msg)
 		return
 	}
@@ -925,7 +925,7 @@ func (h *Handler) dispatchModel(
 		} else if !hasTask {
 			h.releaseRequestHold(reqID, hold.ID)
 		}
-		h.enqueueLog(p, reqID, taskID, effCap, usedCand.ProviderSlug, http.StatusBadGateway, start, ttfbMS, 0, 0, 0, 0, 0, readErr.Error())
+		h.enqueueLog(p, reqID, taskID, effCap, usedCand.ProviderSlug, http.StatusBadGateway, start, ttfbMS, 0, 0, 0, 0, 0, true, readErr.Error())
 		httpx.WriteError(w, http.StatusBadGateway, "upstream_read_error", readErr.Error())
 		return
 	}
@@ -1134,7 +1134,7 @@ func (h *Handler) dispatchNonModel(w http.ResponseWriter, r *http.Request, p aut
 		if lastErr != nil {
 			msg = lastErr.Error()
 		}
-		h.enqueueLog(p, reqID, taskID, effCap, usedCand.ProviderSlug, http.StatusBadGateway, start, 0, 0, 0, 0, 0, 0, msg)
+		h.enqueueLog(p, reqID, taskID, effCap, usedCand.ProviderSlug, http.StatusBadGateway, start, 0, 0, 0, 0, 0, 0, true, msg)
 		httpx.WriteError(w, http.StatusBadGateway, "upstream_error", msg)
 		return
 	}
@@ -1227,17 +1227,30 @@ func hasTokenPricing(capItem capability.Capability) bool {
 		capItem.CacheReadPriceNanoUSD > 0 || capItem.CacheWritePriceNanoUSD > 0
 }
 
+// hasProcurementPricing reports whether the upstream cost of a request can be
+// priced from configured procurement pricing. When it is false the recorded
+// cost of zero means "unknown", not that the upstream call was free.
+func hasProcurementPricing(capItem capability.Capability, usedCand capability.RouteCandidate) bool {
+	if capItem.Kind == "model" {
+		if usedCand.ProcurementInputNanoUSD > 0 || usedCand.ProcurementOutputNanoUSD > 0 ||
+			usedCand.ProcurementCacheReadNanoUSD > 0 || usedCand.ProcurementCacheWriteNanoUSD > 0 {
+			return true
+		}
+	}
+	return capItem.ProcurementNanoUSD > 0
+}
+
 func calcProcurementCost(capItem capability.Capability, usedCand capability.RouteCandidate, usage protocol.Usage) int64 {
+	if !hasProcurementPricing(capItem, usedCand) {
+		return 0
+	}
 	if capItem.Kind != "model" {
 		return capItem.ProcurementNanoUSD
 	}
 	if usedCand.ProcurementInputNanoUSD > 0 || usedCand.ProcurementOutputNanoUSD > 0 || usedCand.ProcurementCacheReadNanoUSD > 0 || usedCand.ProcurementCacheWriteNanoUSD > 0 {
 		return CalcTokenAmountNanoUSD(usage, usedCand.ProcurementInputNanoUSD, usedCand.ProcurementOutputNanoUSD, usedCand.ProcurementCacheReadNanoUSD, usedCand.ProcurementCacheWriteNanoUSD)
 	}
-	if capItem.ProcurementNanoUSD > 0 {
-		return (int64(usage.InputTokens+usage.OutputTokens) * capItem.ProcurementNanoUSD) / 1_000_000
-	}
-	return 0
+	return (int64(usage.InputTokens+usage.OutputTokens) * capItem.ProcurementNanoUSD) / 1_000_000
 }
 
 func (h *Handler) finalizeQuotaBillingAndLog(
@@ -1258,12 +1271,14 @@ func (h *Handler) finalizeQuotaBillingAndLog(
 	defer cancel()
 
 	var (
-		cost     int64
-		logErr   error
-		quotaErr error
+		cost      int64
+		costKnown = true
+		logErr    error
+		quotaErr  error
 	)
 	if statusCode < 400 && streamErr == nil {
 		cost = calcProcurementCost(capItem, usedCand, usage)
+		costKnown = hasProcurementPricing(capItem, usedCand)
 		quotaErr = h.ledger.SettleQuota(ctx, quotaHoldID)
 	} else {
 		quotaErr = h.ledger.ReleaseQuota(ctx, quotaHoldID)
@@ -1279,7 +1294,7 @@ func (h *Handler) finalizeQuotaBillingAndLog(
 	if logErr != nil {
 		msg = logErr.Error()
 	}
-	h.enqueueLogFull(p, reqID, taskID, capItem, usedCand.ProviderSlug, string(proto), statusCode, start, ttfbMS, usage.InputTokens, usage.OutputTokens, usage.CacheReadTokens, usage.CacheCreationTokens, 0, 0, cost, anomalyRaw, msg)
+	h.enqueueLogFull(p, reqID, taskID, capItem, usedCand.ProviderSlug, string(proto), statusCode, start, ttfbMS, usage.InputTokens, usage.OutputTokens, usage.CacheReadTokens, usage.CacheCreationTokens, 0, 0, cost, costKnown, anomalyRaw, msg)
 	return quotaErr
 }
 
@@ -1300,8 +1315,10 @@ func (h *Handler) finalizeBillingAndLog(
 ) (int64, int64, error) {
 	inTok, outTok := usage.InputTokens, usage.OutputTokens
 	var charge, cost int64
+	costKnown := true
 	var usageErr error
 	if billable && statusCode < 400 {
+		costKnown = hasProcurementPricing(capItem, usedCand)
 		if capItem.Kind != "model" {
 			charge = capItem.UnitPriceNanoUSD
 			cost = capItem.ProcurementNanoUSD
@@ -1344,7 +1361,7 @@ func (h *Handler) finalizeBillingAndLog(
 	if logErr := errors.Join(logErrors...); logErr != nil {
 		message = logErr.Error()
 	}
-	h.enqueueLogFull(p, reqID, taskID, capItem, usedCand.ProviderSlug, string(proto), statusCode, start, ttfbMS, inTok, outTok, usage.CacheReadTokens, usage.CacheCreationTokens, actual, undercollected, cost, anomalyRaw, message)
+	h.enqueueLogFull(p, reqID, taskID, capItem, usedCand.ProviderSlug, string(proto), statusCode, start, ttfbMS, inTok, outTok, usage.CacheReadTokens, usage.CacheCreationTokens, actual, undercollected, cost, costKnown, anomalyRaw, message)
 	return actual, undercollected, resultErr
 }
 
@@ -1507,9 +1524,10 @@ func (h *Handler) enqueueLog(
 	start time.Time,
 	ttfbMS, inTok, outTok int,
 	chargeNano, undercollectedNano, costNano int64,
+	costKnown bool,
 	errMsg string,
 ) {
-	h.enqueueLogFull(p, reqID, taskID, capItem, providerSlug, "", statusCode, start, ttfbMS, inTok, outTok, 0, 0, chargeNano, undercollectedNano, costNano, nil, errMsg)
+	h.enqueueLogFull(p, reqID, taskID, capItem, providerSlug, "", statusCode, start, ttfbMS, inTok, outTok, 0, 0, chargeNano, undercollectedNano, costNano, costKnown, nil, errMsg)
 }
 
 func (h *Handler) enqueueLogFull(
@@ -1522,6 +1540,7 @@ func (h *Handler) enqueueLogFull(
 	start time.Time,
 	ttfbMS, inTok, outTok, cacheReadTok, cacheWriteTok int,
 	chargeNano, undercollectedNano, costNano int64,
+	costKnown bool,
 	anomalyRaw []byte,
 	errMsg string,
 ) {
@@ -1555,6 +1574,7 @@ func (h *Handler) enqueueLogFull(
 		ChargeNanoUSD:         chargeNano,
 		UndercollectedNanoUSD: undercollectedNano,
 		CostNanoUSD:           costNano,
+		CostKnown:             costKnown,
 		UsageAnomaly:          anomalyRaw,
 		ErrorMessage:          errMsg,
 	})

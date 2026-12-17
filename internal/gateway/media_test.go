@@ -509,6 +509,9 @@ func TestDurableVideosLifecycleRestartAndDeletion(t *testing.T) {
 	if v1.Status != "queued" || v1.UpstreamJobID == "" {
 		t.Fatalf("unexpected v1: %+v", v1)
 	}
+	if v1.CostKnown {
+		t.Fatalf("video capability without procurement price must expose cost_known=false: %+v", v1)
+	}
 
 	w1, _ := env.ledger.GetWallet(ctx, env.wsID, env.appID, env.userID)
 	if w1.ReservedNanoUSD != 200_000_000 || w1.BalanceNanoUSD != 10*billing.NanoUSDPerUSD {
@@ -764,5 +767,66 @@ func TestMediaResponsesReportSettledChargeAndShortfall(t *testing.T) {
 	}
 	if w2.BalanceNanoUSD != w1.BalanceNanoUSD-charge || w2.ReservedNanoUSD != 0 {
 		t.Fatalf("wallet after capped image call: balance=%d reserved=%d, want balance=%d reserved=0", w2.BalanceNanoUSD, w2.ReservedNanoUSD, w1.BalanceNanoUSD-charge)
+	}
+}
+
+func TestMediaCostKnownTracksProcurementPricing(t *testing.T) {
+	env, _ := setupMediaGatewayEnv(t)
+	ctx := context.Background()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[{"b64_json":"aQ=="}]}`)
+	}))
+	defer upstream.Close()
+
+	provID := createProvider(t, env, "img-ck-prov", "openai", upstream.URL, "sk-img-ck")
+	for _, tc := range []struct {
+		slug     string
+		procNano int64
+	}{
+		{"img-unpriced", 0},
+		{"img-priced", 20_000_000},
+	} {
+		payload := map[string]any{
+			"kind": "tool", "slug": tc.slug, "name": tc.slug,
+			"pricing_unit": "image", "unit_price_nano_usd": 50_000_000,
+		}
+		if tc.procNano > 0 {
+			payload["procurement_nano_usd"] = tc.procNano
+		}
+		capID := createCapability(t, env, payload)
+		createRoute(t, env, capID, provID, "img-up", "", 10)
+	}
+
+	for _, tc := range []struct{ slug, reqID string }{
+		{"img-unpriced", "img-req-unpriced"},
+		{"img-priced", "img-req-priced"},
+	} {
+		rec := reqJSON(t, env.handler, http.MethodPost, "/v1/images/generations", env.apiKey, map[string]string{"X-Request-Id": tc.reqID}, map[string]any{
+			"model": tc.slug, "prompt": "test",
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", tc.slug, rec.Code, rec.Body.String())
+		}
+	}
+
+	logCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	env.logger.Close(logCtx)
+
+	var known bool
+	var cost int64
+	if err := env.pool.QueryRow(ctx, `SELECT cost_known, cost_nano_usd FROM request_logs WHERE request_id = $1`, "img-req-unpriced").Scan(&known, &cost); err != nil {
+		t.Fatalf("query unpriced log: %v", err)
+	}
+	if known || cost != 0 {
+		t.Fatalf("expected image capability without procurement price to log unknown cost, got known=%v cost=%d", known, cost)
+	}
+	if err := env.pool.QueryRow(ctx, `SELECT cost_known, cost_nano_usd FROM request_logs WHERE request_id = $1`, "img-req-priced").Scan(&known, &cost); err != nil {
+		t.Fatalf("query priced log: %v", err)
+	}
+	if !known || cost != 20_000_000 {
+		t.Fatalf("expected priced image capability to log known cost 20000000, got known=%v cost=%d", known, cost)
 	}
 }

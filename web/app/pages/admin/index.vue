@@ -161,6 +161,11 @@ onMounted(async () => {
                 {{ isZh ? '成本' : 'Cost' }} {{ formatNanoUSD(overview.total_cost_nano_usd, 6) }} ·
                 {{ isZh ? '账本已结算' : 'Ledger' }} {{ formatNanoUSD(overview.ledger_settled_nano_usd, 6) }}
               </div>
+              <div v-if="overview.unknown_cost_requests > 0" class="text-xs text-amber-600 mt-0.5">
+                {{ isZh
+                  ? `${overview.unknown_cost_requests} 条请求未配置上游成本价，成本为下限`
+                  : `${overview.unknown_cost_requests} requests have no upstream cost price; cost is a lower bound` }}
+              </div>
             </div>
             <div class="w-10 h-10 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center">
               <UIcon name="i-lucide-credit-card" class="w-5 h-5" />
@@ -172,6 +177,11 @@ onMounted(async () => {
             <div>
               <div class="text-xs text-slate-500">{{ isZh ? '调用数 / 平台毛利' : 'Requests / Net Profit' }}</div>
               <div class="text-2xl font-bold text-slate-900 mt-1">{{ overview.total_requests }} / {{ formatNanoUSD(overview.total_profit_nano_usd, 6) }}</div>
+              <div v-if="overview.unknown_cost_requests > 0" class="text-xs text-amber-600 mt-0.5">
+                {{ isZh
+                  ? `毛利为上限：${overview.unknown_cost_requests} 条请求成本未知`
+                  : `Profit is an upper bound: ${overview.unknown_cost_requests} requests have unknown cost` }}
+              </div>
               <div v-if="overview.total_undercollected_nano_usd > 0" class="text-xs text-amber-600 mt-0.5">
                 {{ isZh ? '未足额收回' : 'Undercollected' }}: {{ formatNanoUSD(overview.total_undercollected_nano_usd, 6) }}
               </div>
@@ -262,7 +272,12 @@ onMounted(async () => {
                 <td class="px-4 py-2.5 text-xs">{{ r.request_count }} <span v-if="r.error_count > 0" class="text-rose-600">({{ r.error_count }})</span></td>
                 <td class="px-4 py-2.5 text-xs text-slate-600">{{ r.input_tokens }} / {{ r.output_tokens }}</td>
                 <td class="px-4 py-2.5 text-xs font-medium">{{ formatNanoUSD(r.charge_nano_usd, 6) }}</td>
-                <td class="px-4 py-2.5 text-xs text-slate-600">{{ formatNanoUSD(r.cost_nano_usd, 6) }}</td>
+                <td class="px-4 py-2.5 text-xs text-slate-600">
+                  {{ formatNanoUSD(r.cost_nano_usd, 6) }}
+                  <span v-if="r.unknown_cost_requests > 0" class="block text-[10px] text-amber-600">
+                    {{ isZh ? `${r.unknown_cost_requests} 条成本未知` : `${r.unknown_cost_requests} unknown` }}
+                  </span>
+                </td>
                 <td class="px-4 py-2.5 text-xs font-semibold text-emerald-700">{{ formatNanoUSD(r.profit_nano_usd, 6) }}</td>
               </tr>
               <tr v-if="!rollups.length">
