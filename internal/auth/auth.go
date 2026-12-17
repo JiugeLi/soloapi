@@ -458,13 +458,15 @@ func (s *Service) Login(ctx context.Context, workspaceID, appID uuid.UUID, email
 	}
 	sessionID := uuid.New()
 	if _, err := s.pool.Exec(ctx, `
+		WITH reset_attempts AS (
+			DELETE FROM login_attempts
+			WHERE workspace_id=$4 AND app_id=$5 AND email_hash=$7 AND expires_at=$8
+		)
 		INSERT INTO auth_sessions (id, token_hash, user_id, workspace_id, app_id, expires_at)
 		VALUES ($1, $2, $3, $4, $5, $6)
-	`, sessionID, crypto.HashToken(rawToken), p.UserID, p.WorkspaceID, p.AppID, time.Now().UTC().Add(sessionTTL)); err != nil {
+	`, sessionID, crypto.HashToken(rawToken), p.UserID, p.WorkspaceID, p.AppID, time.Now().UTC().Add(sessionTTL), key, window); err != nil {
 		return Principal{}, "", fmt.Errorf("create session: %w", err)
 	}
-	_, _ = s.pool.Exec(ctx, `DELETE FROM login_attempts
-		WHERE workspace_id=$1 AND app_id=$2 AND email_hash=$3 AND expires_at=$4`, workspaceID, appID, key, window)
 	p.SessionID = sessionID
 	return p, rawToken, nil
 }

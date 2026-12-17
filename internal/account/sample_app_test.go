@@ -212,6 +212,22 @@ func TestSampleAppEndToEndRuntimeAndGatewayAttribution(t *testing.T) {
 		t.Fatal("expired limit blocked login")
 	}
 
+	// A fresh counter permits exactly five concurrent checks, even for unknown users.
+	results := make(chan error, 10)
+	for range 10 {
+		go func() {
+			_, _, err := authSvc.Login(ctx, rtRegOut.User.WorkspaceID, appCreated.ID, "unknown@samplesaas.test", "wrong")
+			results <- err
+		}()
+	}
+	counts := map[error]int{}
+	for range 10 {
+		counts[<-results]++
+	}
+	if counts[auth.ErrInvalidCredentials] != 5 || counts[auth.ErrLoginLimited] != 5 {
+		t.Fatal("concurrent requests did not share the five-attempt limit")
+	}
+
 	// 4. Credit $5 to the app end-user wallet & exercise runtime reserve/settle and reserve/release
 	creditRec := doJSON(t, r, http.MethodPost, "/api/v1/billing/credit", "default.local", initRes.Token, map[string]any{
 		"app_id":          appCreated.ID.String(),
