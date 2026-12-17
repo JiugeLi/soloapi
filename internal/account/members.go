@@ -672,9 +672,9 @@ func (h *Handler) handleTransferOwnership(authSvc *auth.Service) http.HandlerFun
 			return
 		}
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{
-			"ok":             true,
-			"workspace_id":   wsID,
-			"owner_user_id":  targetUserID,
+			"ok":            true,
+			"workspace_id":  wsID,
+			"owner_user_id": targetUserID,
 		})
 	}
 }

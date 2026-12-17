@@ -71,19 +71,19 @@ type LedgerEntry struct {
 // PricingSnapshot captures capability sale and fallback procurement rates at hold admission
 // so in-flight requests and retries settle at their original pricing.
 type PricingSnapshot struct {
-	Kind                    string `json:"kind"`
-	PricingUnit             string `json:"pricing_unit"`
-	InputPriceNanoUSD       int64  `json:"input_price_nano_usd"`
-	OutputPriceNanoUSD      int64  `json:"output_price_nano_usd"`
-	CacheReadPriceNanoUSD   int64  `json:"cache_read_price_nano_usd"`
-	CacheWritePriceNanoUSD  int64  `json:"cache_write_price_nano_usd"`
-	UnitPriceNanoUSD        int64  `json:"unit_price_nano_usd"`
-	ProcurementNanoUSD      int64  `json:"procurement_nano_usd"`
+	Kind                   string `json:"kind"`
+	PricingUnit            string `json:"pricing_unit"`
+	InputPriceNanoUSD      int64  `json:"input_price_nano_usd"`
+	OutputPriceNanoUSD     int64  `json:"output_price_nano_usd"`
+	CacheReadPriceNanoUSD  int64  `json:"cache_read_price_nano_usd"`
+	CacheWritePriceNanoUSD int64  `json:"cache_write_price_nano_usd"`
+	UnitPriceNanoUSD       int64  `json:"unit_price_nano_usd"`
+	ProcurementNanoUSD     int64  `json:"procurement_nano_usd"`
 }
 
 // WalletHold represents a request or task budget reservation.
 type WalletHold struct {
-	APIKeyID              *uuid.UUID       `json:"api_key_id,omitempty"`
+	APIKeyID              *uuid.UUID `json:"api_key_id,omitempty"`
 	pendingCharge         *int64
 	ID                    uuid.UUID        `json:"id"`
 	WalletID              uuid.UUID        `json:"wallet_id"`

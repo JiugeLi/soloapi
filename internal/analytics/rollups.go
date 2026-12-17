@@ -33,15 +33,15 @@ type HourlyRollup struct {
 
 // RollupRebuildResult summarizes an idempotent rollup rebuild and ledger reconciliation.
 type RollupRebuildResult struct {
-	BucketsUpdated           int64 `json:"buckets_updated"`
-	TotalRequests            int64 `json:"total_requests"`
-	ErrorCount               int64 `json:"error_count"`
-	TotalChargeNanoUSD       int64 `json:"total_charge_nano_usd"`
-	TotalUndercollectedNano  int64 `json:"total_undercollected_nano_usd"`
-	TotalCostNanoUSD         int64 `json:"total_cost_nano_usd"`
-	TotalProfitNanoUSD       int64 `json:"total_profit_nano_usd"`
-	LedgerSettledNanoUSD     int64 `json:"ledger_settled_nano_usd"`
-	ReconciledDiffNanoUSD    int64 `json:"reconciled_diff_nano_usd"`
+	BucketsUpdated          int64 `json:"buckets_updated"`
+	TotalRequests           int64 `json:"total_requests"`
+	ErrorCount              int64 `json:"error_count"`
+	TotalChargeNanoUSD      int64 `json:"total_charge_nano_usd"`
+	TotalUndercollectedNano int64 `json:"total_undercollected_nano_usd"`
+	TotalCostNanoUSD        int64 `json:"total_cost_nano_usd"`
+	TotalProfitNanoUSD      int64 `json:"total_profit_nano_usd"`
+	LedgerSettledNanoUSD    int64 `json:"ledger_settled_nano_usd"`
+	ReconciledDiffNanoUSD   int64 `json:"reconciled_diff_nano_usd"`
 }
 
 // RunRollupScheduler periodically rebuilds recent hourly rollups and drains the outbox.

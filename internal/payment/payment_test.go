@@ -43,18 +43,18 @@ import (
 var testMasterKey = []byte("0123456789abcdef0123456789abcdef")
 
 type paymentTestEnv struct {
-	pool      *pgxpool.Pool
-	router    http.Handler
-	authSvc   *auth.Service
-	ledger    *billing.Ledger
-	paySvc    *payment.Service
-	wsID      uuid.UUID
-	appID     uuid.UUID
-	ownerID   uuid.UUID
-	ownerTok  string
-	buyerID   uuid.UUID
-	buyerTok  string
-	pkgID     uuid.UUID
+	pool     *pgxpool.Pool
+	router   http.Handler
+	authSvc  *auth.Service
+	ledger   *billing.Ledger
+	paySvc   *payment.Service
+	wsID     uuid.UUID
+	appID    uuid.UUID
+	ownerID  uuid.UUID
+	ownerTok string
+	buyerID  uuid.UUID
+	buyerTok string
+	pkgID    uuid.UUID
 }
 
 func testDSN() string {
@@ -363,12 +363,12 @@ func TestStripeCheckoutLifecycleSyncCancelExpiryAndDisabledChannel(t *testing.T)
 	ctx := context.Background()
 
 	var (
-		mu             sync.Mutex
-		createCalls    int
-		expireCalls    int
-		sessPaid       bool
-		sessExpired    bool
-		lastSessionID  = "cs_live_mock_1"
+		mu            sync.Mutex
+		createCalls   int
+		expireCalls   int
+		sessPaid      bool
+		sessExpired   bool
+		lastSessionID = "cs_live_mock_1"
 	)
 
 	mockStripe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -348,7 +348,7 @@ func (s *Service) VerifyAndApplyStripeWebhook(ctx context.Context, accountOrWebh
 			PeriodEnd    int64            `json:"period_end"`
 			Parent       struct {
 				SubscriptionDetails struct {
-					Subscription stripeFlexibleID `json:"subscription"`
+					Subscription stripeFlexibleID  `json:"subscription"`
 					Metadata     map[string]string `json:"metadata"`
 				} `json:"subscription_details"`
 			} `json:"parent"`

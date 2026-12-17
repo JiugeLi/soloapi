@@ -250,9 +250,9 @@ func TestRedisSharedLimitsCacheCooldownRevocationAndOutageFallback(t *testing.T)
 	if testRedis != nil {
 		// Price is currently 10_000_000 per call; give key daily limit = 10_000_000.
 		code, limRaw := httpDo(instA.URL, http.MethodPost, "/api/v1/api-keys", env.sessToken, map[string]any{
-			"name":                  "outage-spend-cap",
-			"daily_limit_nano_usd":  10_000_000,
-			"rpm_limit":             50,
+			"name":                 "outage-spend-cap",
+			"daily_limit_nano_usd": 10_000_000,
+			"rpm_limit":            50,
 		})
 		if code != http.StatusCreated {
 			t.Fatalf("create spend-cap key: %d %s", code, string(limRaw))

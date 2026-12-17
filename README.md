@@ -10,7 +10,7 @@ Your App controls orchestration. For a LangGraph workflow or a harness built aro
 
 Use the **SoloAPI CLI** to check connectivity, try models, manage Apps and inspect usage. Run Core on your own infrastructure with Go and PostgreSQL or Docker Compose. Map custom domains to Workspaces and optionally publish Apps to Cloudflare Workers.
 
-[Run locally](#quick-start-local-development) · [Docker Compose](#quick-start-docker-compose) · [Verification](#full-verification-suite) · [Contributor and agent guide](AGENTS.md)
+[Run locally](#quick-start-local-development) · [Docker Compose](#quick-start-docker-compose) · [Verification](#full-verification-suite) · [Contributor and agent guide](AGENTS.md) · [Security](SECURITY.md)
 
 > **Working on this repository with a coding agent?** Read [AGENTS.md](AGENTS.md) before editing. It defines the architecture, priority order, acceptance tests and handoff format. If your tool does not load repository instructions automatically, give it both files explicitly.
 
@@ -172,7 +172,7 @@ An interrupted stream settles any token usage received before the interruption. 
 
 For `soloapi chat --stream` and `soloapi text --stream`, check the exit status before accepting the output. A read error or an error trailer received by the CLI produces a nonzero exit status and a diagnostic on stderr, even after HTTP 200. Text already printed remains on stdout. Check the request log before retrying because some usage may already have settled.
 
-A buffered response reports the settled debit in `X-SoloAPI-Charge-Nano-USD` (integer nano-USD), so a client can show the cost of its own request without querying the request log. Streaming responses settle after their headers are sent, so they report the charge only in the request log.
+A buffered response reports the settled debit in `X-SoloAPI-Charge-Nano-USD` (integer nano-USD), so a client can show the cost of its own request without querying the request log. When the wallet cannot cover the computed charge, the same response reports the uncovered remainder in `X-SoloAPI-Undercollected-Nano-USD`; the request log records both amounts. Buffered image, speech and transcription responses publish the same headers. Streaming responses settle after their headers are sent, so they report the charge only in the request log. Video jobs expose `charge_nano_usd` on the job object and debit it only when the job completes.
 
 A task budget's expiry follows activity. Each sub-call that presents `X-SoloAPI-Task-Id` pushes the hold's expiry forward by 30 minutes without changing the reserved amount, so a long agent run keeps its budget while it is working. A run that stops calling releases its unused budget through hold recovery.
 
@@ -181,6 +181,8 @@ A task budget's expiry follows activity. Each sub-call that presents `X-SoloAPI-
 `X-SoloAPI-Workspace-Slug` is a development affordance for addressing a second Workspace from `localhost` and for tests. With `ENV=prod` the server ignores the header and resolves Workspaces from Host or `custom_domain` only.
 
 Public registration, login and password recovery accept an `app_id` selector, and reject any App that does not belong to the resolved Workspace. System owners administer the installation; workspace members act only inside Workspaces where they have a membership role or their home Workspace.
+
+Payment accounts are configured per Workspace under `billing:manage`. A Workspace that can configure a payment account also supplies its own provider credentials and webhook secret, so it can sign webhook events for its own orders and credit its own wallet. Treat `billing:manage` as control of that Workspace's credit balance: grant it only to people you would trust to top up the wallet, and when the installation funds upstream providers centrally, reconcile wallet credits against the payment provider before treating them as revenue.
 
 ## Multiple API keys for one model provider
 
@@ -217,7 +219,10 @@ Migrations `migrations/0001_init.sql` through `0014_request_log_indexes_and_capt
 
 ```bash
 go version
+gofmt -l .
 go vet ./...
+go install honnef.co/go/tools/cmd/staticcheck@2025.1.1
+$(go env GOPATH)/bin/staticcheck ./...
 TEST_DATABASE_URL="postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_test?sslmode=disable" go test -race -p 1 -count=1 ./...
 SMOKE_DATABASE_URL="postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_smoke?sslmode=disable" ./scripts/acceptance-smoke.sh
 cd web

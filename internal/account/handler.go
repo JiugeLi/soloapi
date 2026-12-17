@@ -766,18 +766,18 @@ func (h *Handler) handleAnalyticsOverview(authSvc *auth.Service) http.HandlerFun
 		}
 
 		var overview struct {
-			TotalUsers                int64             `json:"total_users"`
-			TotalBalanceNano          int64             `json:"total_balance_nano_usd"`
-			PaidOrders                int64             `json:"paid_orders"`
-			RevenueMinor              int64             `json:"revenue_minor"`
-			CurrencyRevenues          []currencyRevenue `json:"currency_revenues"`
-			TotalRequests             int64             `json:"total_requests"`
-			TotalChargeNano           int64             `json:"total_charge_nano_usd"`
-			TotalUndercollectedNano   int64             `json:"total_undercollected_nano_usd"`
-			TotalCostNano             int64             `json:"total_cost_nano_usd"`
-			TotalProfitNano           int64             `json:"total_profit_nano_usd"`
-			LedgerSettledNano         int64             `json:"ledger_settled_nano_usd"`
-			Formulas                  map[string]string `json:"formulas"`
+			TotalUsers              int64             `json:"total_users"`
+			TotalBalanceNano        int64             `json:"total_balance_nano_usd"`
+			PaidOrders              int64             `json:"paid_orders"`
+			RevenueMinor            int64             `json:"revenue_minor"`
+			CurrencyRevenues        []currencyRevenue `json:"currency_revenues"`
+			TotalRequests           int64             `json:"total_requests"`
+			TotalChargeNano         int64             `json:"total_charge_nano_usd"`
+			TotalUndercollectedNano int64             `json:"total_undercollected_nano_usd"`
+			TotalCostNano           int64             `json:"total_cost_nano_usd"`
+			TotalProfitNano         int64             `json:"total_profit_nano_usd"`
+			LedgerSettledNano       int64             `json:"ledger_settled_nano_usd"`
+			Formulas                map[string]string `json:"formulas"`
 		}
 
 		err = h.pool.QueryRow(r.Context(), `

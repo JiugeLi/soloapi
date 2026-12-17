@@ -260,19 +260,19 @@ func TestHourlyRollupsIdempotentRebuildAndMultiCurrencyOverview(t *testing.T) {
 
 	now := time.Now().UTC().Truncate(time.Minute)
 	writer.Enqueue(analytics.RequestLog{
-		RequestID:             "req-rollup-1",
-		WorkspaceID:           wsID,
-		AppID:                 appID,
-		UserID:                &userID,
-		CapabilityKind:        "model",
-		CapabilitySlug:        "gpt-4o",
-		ProviderSlug:          "openai",
-		StatusCode:            200,
-		InputTokens:           200,
-		OutputTokens:          100,
-		ChargeNanoUSD:         6_000_000,
-		CostNanoUSD:           2_000_000,
-		CreatedAt:             now,
+		RequestID:      "req-rollup-1",
+		WorkspaceID:    wsID,
+		AppID:          appID,
+		UserID:         &userID,
+		CapabilityKind: "model",
+		CapabilitySlug: "gpt-4o",
+		ProviderSlug:   "openai",
+		StatusCode:     200,
+		InputTokens:    200,
+		OutputTokens:   100,
+		ChargeNanoUSD:  6_000_000,
+		CostNanoUSD:    2_000_000,
+		CreatedAt:      now,
 	})
 	if err := writer.Flush(ctx); err != nil {
 		t.Fatalf("flush 1: %v", err)
@@ -356,14 +356,14 @@ func TestHourlyRollupsIdempotentRebuildAndMultiCurrencyOverview(t *testing.T) {
 		t.Fatalf("overview: %d %s", ovRec.Code, ovRec.Body.String())
 	}
 	var ov struct {
-		PaidOrders              int64 `json:"paid_orders"`
-		RevenueMinor            int64 `json:"revenue_minor"`
-		TotalRequests           int64 `json:"total_requests"`
-		TotalChargeNanoUSD      int64 `json:"total_charge_nano_usd"`
-		TotalUndercollectedNano int64 `json:"total_undercollected_nano_usd"`
-		TotalCostNanoUSD        int64 `json:"total_cost_nano_usd"`
-		TotalProfitNanoUSD      int64 `json:"total_profit_nano_usd"`
-		LedgerSettledNanoUSD    int64 `json:"ledger_settled_nano_usd"`
+		PaidOrders              int64             `json:"paid_orders"`
+		RevenueMinor            int64             `json:"revenue_minor"`
+		TotalRequests           int64             `json:"total_requests"`
+		TotalChargeNanoUSD      int64             `json:"total_charge_nano_usd"`
+		TotalUndercollectedNano int64             `json:"total_undercollected_nano_usd"`
+		TotalCostNanoUSD        int64             `json:"total_cost_nano_usd"`
+		TotalProfitNanoUSD      int64             `json:"total_profit_nano_usd"`
+		LedgerSettledNanoUSD    int64             `json:"ledger_settled_nano_usd"`
 		Formulas                map[string]string `json:"formulas"`
 		CurrencyRevenues        []struct {
 			Currency          string `json:"currency"`

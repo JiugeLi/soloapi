@@ -436,6 +436,7 @@ func (h *Handler) dispatchImageRequest(
 		writeGatewayResultError(w, settleErr)
 		return
 	}
+	setChargeHeaders(w, actual, undercollected)
 
 	w.Header().Set("X-Request-Id", reqID)
 	w.Header().Set("X-SoloAPI-Provider", usedCand.ProviderSlug)
@@ -557,6 +558,7 @@ func (h *Handler) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		writeGatewayResultError(w, settleErr)
 		return
 	}
+	setChargeHeaders(w, actual, undercollected)
 
 	w.Header().Set("X-Request-Id", reqID)
 	w.Header().Set("X-SoloAPI-Provider", usedCand.ProviderSlug)
@@ -699,6 +701,7 @@ func (h *Handler) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 		writeGatewayResultError(w, settleErr)
 		return
 	}
+	setChargeHeaders(w, actual, undercollected)
 
 	w.Header().Set("X-Request-Id", reqID)
 	w.Header().Set("X-SoloAPI-Provider", usedCand.ProviderSlug)

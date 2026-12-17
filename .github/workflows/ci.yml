@@ -37,8 +37,20 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.24'
+      - name: Check gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Go files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
       - name: Go vet
         run: go vet ./...
+      - name: Install staticcheck
+        run: go install honnef.co/go/tools/cmd/staticcheck@2025.1.1
+      - name: Run staticcheck
+        run: '"$(go env GOPATH)/bin/staticcheck" ./...'
       - name: Run Go race tests (PostgreSQL + optional Redis)
         env:
           CGO_ENABLED: '1'

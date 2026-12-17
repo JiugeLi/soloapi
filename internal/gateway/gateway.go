@@ -905,7 +905,7 @@ func (h *Handler) dispatchModel(
 		if quotaHold != nil {
 			billingErr = h.finalizeQuotaBillingAndLog(p, reqID, taskID, quotaHold.ID, effCap, usedCand, clientProto, resp.StatusCode, start, ttfbMS, usage, streamErr, anomalyRaw)
 		} else {
-			_, billingErr = h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, clientProto, resp.StatusCode, start, ttfbMS, usage, true, streamErr, anomalyRaw)
+			_, _, billingErr = h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, clientProto, resp.StatusCode, start, ttfbMS, usage, true, streamErr, anomalyRaw)
 		}
 		h.maybeCaptureSession(wsSettings, r, p, reqID, clientProto, payload, resp.Header, []byte("[SSE stream]"))
 		switch {
@@ -956,12 +956,12 @@ func (h *Handler) dispatchModel(
 			return
 		}
 	} else {
-		charge, err := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, clientProto, resp.StatusCode, start, ttfbMS, usage, true, nil, anomalyRaw)
+		charge, undercollected, err := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, clientProto, resp.StatusCode, start, ttfbMS, usage, true, nil, anomalyRaw)
 		if err != nil {
 			writeGatewayResultError(w, err)
 			return
 		}
-		setChargeHeaders(w, charge)
+		setChargeHeaders(w, charge, undercollected)
 	}
 	h.maybeCaptureSession(wsSettings, r, p, reqID, clientProto, payload, resp.Header, outBytes)
 
@@ -1151,12 +1151,12 @@ func (h *Handler) dispatchNonModel(w http.ResponseWriter, r *http.Request, p aut
 	}
 
 	w.Header().Set("X-Request-Id", reqID)
-	charge, err := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, protocol.Protocol(effCap.Kind), resp.StatusCode, start, ttfbMS, protocol.Usage{}, isBillable, nil, nil)
+	charge, undercollected, err := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, protocol.Protocol(effCap.Kind), resp.StatusCode, start, ttfbMS, protocol.Usage{}, isBillable, nil, nil)
 	if err != nil {
 		writeGatewayResultError(w, err)
 		return
 	}
-	setChargeHeaders(w, charge)
+	setChargeHeaders(w, charge, undercollected)
 
 	if ct := resp.Header.Get("Content-Type"); ct != "" {
 		w.Header().Set("Content-Type", ct)
@@ -1297,7 +1297,7 @@ func (h *Handler) finalizeBillingAndLog(
 	billable bool,
 	streamErr error,
 	anomalyRaw []byte,
-) (int64, error) {
+) (int64, int64, error) {
 	inTok, outTok := usage.InputTokens, usage.OutputTokens
 	var charge, cost int64
 	var usageErr error
@@ -1345,17 +1345,20 @@ func (h *Handler) finalizeBillingAndLog(
 		message = logErr.Error()
 	}
 	h.enqueueLogFull(p, reqID, taskID, capItem, usedCand.ProviderSlug, string(proto), statusCode, start, ttfbMS, inTok, outTok, usage.CacheReadTokens, usage.CacheCreationTokens, actual, undercollected, cost, anomalyRaw, message)
-	return actual, resultErr
+	return actual, undercollected, resultErr
 }
 
-// setChargeHeaders publishes the settled debit so a client can see what a request
-// cost without querying the request log. Streaming responses finish after headers
-// are sent, so this applies to buffered responses only.
-func setChargeHeaders(w http.ResponseWriter, chargeNanoUSD int64) {
-	if chargeNanoUSD <= 0 {
-		return
+// setChargeHeaders publishes the settled debit and any amount the wallet did not
+// cover, so a client can see what a request cost without querying the request log.
+// Streaming responses finish after headers are sent, so this applies to buffered
+// responses only. Media and audio endpoints call it after their own settlement.
+func setChargeHeaders(w http.ResponseWriter, settledNanoUSD, undercollectedNanoUSD int64) {
+	if settledNanoUSD > 0 {
+		w.Header().Set("X-SoloAPI-Charge-Nano-USD", strconv.FormatInt(settledNanoUSD, 10))
 	}
-	w.Header().Set("X-SoloAPI-Charge-Nano-USD", strconv.FormatInt(chargeNanoUSD, 10))
+	if undercollectedNanoUSD > 0 {
+		w.Header().Set("X-SoloAPI-Undercollected-Nano-USD", strconv.FormatInt(undercollectedNanoUSD, 10))
+	}
 }
 
 func (h *Handler) settleCharge(reqID string, taskID, holdID uuid.UUID, capItem capability.Capability, usage protocol.Usage, charge, cost int64) (int64, int64, error) {
@@ -1507,22 +1510,6 @@ func (h *Handler) enqueueLog(
 	errMsg string,
 ) {
 	h.enqueueLogFull(p, reqID, taskID, capItem, providerSlug, "", statusCode, start, ttfbMS, inTok, outTok, 0, 0, chargeNano, undercollectedNano, costNano, nil, errMsg)
-}
-
-func (h *Handler) enqueueLogWithAnomaly(
-	p auth.Principal,
-	reqID string,
-	taskID uuid.UUID,
-	capItem capability.Capability,
-	providerSlug string,
-	statusCode int,
-	start time.Time,
-	ttfbMS, inTok, outTok int,
-	chargeNano, undercollectedNano, costNano int64,
-	anomalyRaw []byte,
-	errMsg string,
-) {
-	h.enqueueLogFull(p, reqID, taskID, capItem, providerSlug, "", statusCode, start, ttfbMS, inTok, outTok, 0, 0, chargeNano, undercollectedNano, costNano, anomalyRaw, errMsg)
 }
 
 func (h *Handler) enqueueLogFull(

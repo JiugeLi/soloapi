@@ -219,7 +219,9 @@ func TestWorkspaceMembersInvitationsOwnershipAndTenantIsolation(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create app1: %d %s", rec.Code, rec.Body.String())
 	}
-	var app1 struct{ ID string `json:"id"` }
+	var app1 struct {
+		ID string `json:"id"`
+	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &app1)
 
 	rec = doJSON(t, h, http.MethodPost, "/api/v1/workspaces/"+ws2.ID+"/apps", "main.soloapi.test", initRes.Token, map[string]any{
@@ -229,7 +231,9 @@ func TestWorkspaceMembersInvitationsOwnershipAndTenantIsolation(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create app2: %d %s", rec.Code, rec.Body.String())
 	}
-	var app2 struct{ ID string `json:"id"` }
+	var app2 struct {
+		ID string `json:"id"`
+	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &app2)
 
 	// 3. Register four standard users (system_role='user', zero system_permissions):
@@ -243,7 +247,9 @@ func TestWorkspaceMembersInvitationsOwnershipAndTenantIsolation(t *testing.T) {
 			t.Fatalf("register %s: %d %s", email, r.Code, r.Body.String())
 		}
 		var out struct {
-			User  struct{ UserID string `json:"user_id"` } `json:"user"`
+			User struct {
+				UserID string `json:"user_id"`
+			} `json:"user"`
 			Token string `json:"token"`
 		}
 		_ = json.Unmarshal(r.Body.Bytes(), &out)
@@ -314,8 +320,10 @@ func TestWorkspaceMembersInvitationsOwnershipAndTenantIsolation(t *testing.T) {
 		t.Fatalf("create revocable invite: %d", rec.Code)
 	}
 	var revInv struct {
-		Invitation struct{ ID string `json:"id"` } `json:"invitation"`
-		Token      string `json:"token"`
+		Invitation struct {
+			ID string `json:"id"`
+		} `json:"invitation"`
+		Token string `json:"token"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &revInv)
 	rec = doJSON(t, h, http.MethodDelete, "/api/v1/workspaces/"+initRes.WorkspaceID+"/invitations/"+revInv.Invitation.ID, "main.soloapi.test", ws1AdminTok, nil)
@@ -337,8 +345,10 @@ func TestWorkspaceMembersInvitationsOwnershipAndTenantIsolation(t *testing.T) {
 		t.Fatalf("create expirable invite: %d", rec.Code)
 	}
 	var expInv struct {
-		Invitation struct{ ID string `json:"id"` } `json:"invitation"`
-		Token      string `json:"token"`
+		Invitation struct {
+			ID string `json:"id"`
+		} `json:"invitation"`
+		Token string `json:"token"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &expInv)
 	if _, err := pool.Exec(context.Background(), `UPDATE workspace_invitations SET expires_at = NOW() - INTERVAL '1 minute' WHERE id = $1`, expInv.Invitation.ID); err != nil {
@@ -367,7 +377,9 @@ func TestWorkspaceMembersInvitationsOwnershipAndTenantIsolation(t *testing.T) {
 		if r.Code != http.StatusCreated {
 			t.Fatalf("invite %s: %d %s", email, r.Code, r.Body.String())
 		}
-		var out struct{ Token string `json:"token"` }
+		var out struct {
+			Token string `json:"token"`
+		}
 		_ = json.Unmarshal(r.Body.Bytes(), &out)
 		accRec := doJSON(t, h, http.MethodPost, "/api/v1/workspace-invitations/accept", "main.soloapi.test", userTok, map[string]any{"token": out.Token})
 		if accRec.Code != http.StatusOK {
@@ -427,7 +439,9 @@ func TestWorkspaceMembersInvitationsOwnershipAndTenantIsolation(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("ws1admin create provider: %d %s", rec.Code, rec.Body.String())
 	}
-	var provWS1 struct{ ID string `json:"id"` }
+	var provWS1 struct {
+		ID string `json:"id"`
+	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &provWS1)
 
 	rec = doJSON(t, h, http.MethodPost, "/api/v1/capabilities", "main.soloapi.test", ws1AdminTok, map[string]any{
@@ -438,7 +452,9 @@ func TestWorkspaceMembersInvitationsOwnershipAndTenantIsolation(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("ws1admin create cap: %d %s", rec.Code, rec.Body.String())
 	}
-	var capWS1 struct{ ID string `json:"id"` }
+	var capWS1 struct {
+		ID string `json:"id"`
+	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &capWS1)
 
 	rec = doJSON(t, h, http.MethodPost, "/api/v1/capabilities/"+capWS1.ID+"/routes", "main.soloapi.test", ws1AdminTok, map[string]any{
@@ -448,7 +464,9 @@ func TestWorkspaceMembersInvitationsOwnershipAndTenantIsolation(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("ws1admin create route: %d %s", rec.Code, rec.Body.String())
 	}
-	var routeWS1 struct{ ID string `json:"id"` }
+	var routeWS1 struct {
+		ID string `json:"id"`
+	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &routeWS1)
 
 	// Set app binding on app1 (WS1) succeeds for ws1admin
@@ -474,7 +492,9 @@ func TestWorkspaceMembersInvitationsOwnershipAndTenantIsolation(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("ws1admin create payment acct: %d %s", rec.Code, rec.Body.String())
 	}
-	var acctWS1 struct{ ID string `json:"id"` }
+	var acctWS1 struct {
+		ID string `json:"id"`
+	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &acctWS1)
 
 	rec = doJSON(t, h, http.MethodPost, "/api/v1/deploy/integrations", "main.soloapi.test", ws1AdminTok, map[string]any{
@@ -509,7 +529,9 @@ func TestWorkspaceMembersInvitationsOwnershipAndTenantIsolation(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("ws2admin create provider: %d %s", rec.Code, rec.Body.String())
 	}
-	var provWS2 struct{ ID string `json:"id"` }
+	var provWS2 struct {
+		ID string `json:"id"`
+	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &provWS2)
 
 	// Cross-workspace denials: ws2admin targeting WS1 resources MUST return 403;
@@ -550,7 +572,9 @@ func TestWorkspaceMembersInvitationsOwnershipAndTenantIsolation(t *testing.T) {
 		t.Fatalf("ws1admin list workspaces: %d %s", rec.Code, rec.Body.String())
 	}
 	var wsList struct {
-		Workspaces []struct{ ID string `json:"id"` } `json:"workspaces"`
+		Workspaces []struct {
+			ID string `json:"id"`
+		} `json:"workspaces"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &wsList)
 	if len(wsList.Workspaces) != 1 || wsList.Workspaces[0].ID != initRes.WorkspaceID {

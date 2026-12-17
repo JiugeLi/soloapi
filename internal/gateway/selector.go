@@ -21,13 +21,13 @@ const (
 
 // RouteMetricSnapshot exposes live EWMA latency and reliability stats per route.
 type RouteMetricSnapshot struct {
-	RouteID             uuid.UUID `json:"route_id"`
-	EWMATTFBMS          float64   `json:"ewma_ttfb_ms"`
-	Samples             int64     `json:"samples"`
-	Errors              int64     `json:"errors"`
-	EWMAErrorRate       float64   `json:"ewma_error_rate"`
-	EffectiveLatencyMS  float64   `json:"effective_latency_ms"`
-	LastUpdated         time.Time `json:"last_updated"`
+	RouteID            uuid.UUID `json:"route_id"`
+	EWMATTFBMS         float64   `json:"ewma_ttfb_ms"`
+	Samples            int64     `json:"samples"`
+	Errors             int64     `json:"errors"`
+	EWMAErrorRate      float64   `json:"ewma_error_rate"`
+	EffectiveLatencyMS float64   `json:"effective_latency_ms"`
+	LastUpdated        time.Time `json:"last_updated"`
 }
 
 type routeMetricState struct {
