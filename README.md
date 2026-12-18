@@ -182,6 +182,8 @@ A task budget's expiry follows activity. Each sub-call that presents `X-SoloAPI-
 
 Public registration, login and password recovery accept an `app_id` selector, and reject any App that does not belong to the resolved Workspace. System owners administer the installation; workspace members act only inside Workspaces where they have a membership role or their home Workspace.
 
+Disabling a non-default App (`PATCH /api/v1/workspaces/{workspaceId}/apps/{appId}` with `{"status":"disabled"}`) immediately rejects its gateway API keys and runtime tokens (`401`) as well as its existing portal sessions, registration, login and password recovery (`403 app_disabled`). Existing users, wallets, sessions, request logs and ledger rows are kept, so re-enabling the App restores access. The built-in SoloMux App cannot be disabled.
+
 Payment accounts are configured per Workspace under `billing:manage`. A Workspace that can configure a payment account also supplies its own provider credentials and webhook secret, so it can sign webhook events for its own orders and credit its own wallet. Treat `billing:manage` as control of that Workspace's credit balance: grant it only to people you would trust to top up the wallet, and when the installation funds upstream providers centrally, reconcile wallet credits against the payment provider before treating them as revenue.
 
 ## Multiple API keys for one model provider

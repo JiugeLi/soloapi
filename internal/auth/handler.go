@@ -130,6 +130,10 @@ func (s *Service) handleRegister(w http.ResponseWriter, r *http.Request) {
 
 	p, token, err := s.Register(r.Context(), ws.WorkspaceID, appID, body.Email, body.Password, body.DisplayName)
 	if err != nil {
+		if errors.Is(err, ErrAppDisabled) {
+			httpx.WriteError(w, http.StatusForbidden, "app_disabled", err.Error())
+			return
+		}
 		if errors.Is(err, ErrEmailExists) {
 			httpx.WriteError(w, http.StatusConflict, "email_exists", err.Error())
 			return
@@ -174,6 +178,10 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	p, token, err := s.Login(r.Context(), ws.WorkspaceID, appID, body.Email, body.Password)
 	if err != nil {
+		if errors.Is(err, ErrAppDisabled) {
+			httpx.WriteError(w, http.StatusForbidden, "app_disabled", err.Error())
+			return
+		}
 		if errors.Is(err, ErrInvalidCredentials) || errors.Is(err, ErrUserDisabled) {
 			httpx.WriteError(w, http.StatusUnauthorized, "unauthorized", err.Error())
 			return
@@ -255,6 +263,10 @@ func (s *Service) handleRequestPasswordReset(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if err := s.RequestPasswordReset(r.Context(), ws.WorkspaceID, appID, body.Email); err != nil {
+		if errors.Is(err, ErrAppDisabled) {
+			httpx.WriteError(w, http.StatusForbidden, "app_disabled", err.Error())
+			return
+		}
 		if errors.Is(err, ErrCodeRateLimited) {
 			httpx.WriteError(w, http.StatusTooManyRequests, "rate_limited", err.Error())
 			return
@@ -297,6 +309,10 @@ func (s *Service) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.ResetPassword(r.Context(), ws.WorkspaceID, appID, body.Email, body.Code, body.NewPassword); err != nil {
+		if errors.Is(err, ErrAppDisabled) {
+			httpx.WriteError(w, http.StatusForbidden, "app_disabled", err.Error())
+			return
+		}
 		if errors.Is(err, ErrInvalidCode) {
 			httpx.WriteError(w, http.StatusBadRequest, "invalid_code", err.Error())
 			return

@@ -36,6 +36,7 @@ var (
 	ErrInvalidCredentials = errors.New("invalid email or password")
 	ErrEmailExists        = errors.New("email already registered in this app")
 	ErrUserDisabled       = errors.New("user account is disabled")
+	ErrAppDisabled        = errors.New("app is disabled")
 )
 
 // WorkspaceContext represents the workspace + default SoloMux app resolved from the request Host.
@@ -334,11 +335,34 @@ func (s *Service) AppBelongsToWorkspace(ctx context.Context, workspaceID, appID 
 	return ok, nil
 }
 
+// checkAppActive requires the App to exist in the Workspace and be active.
+// Disabling an App must block new portal sessions and sign-ups, not only API-key
+// and runtime-token traffic.
+func (s *Service) checkAppActive(ctx context.Context, workspaceID, appID uuid.UUID) error {
+	var status string
+	err := s.pool.QueryRow(ctx, `
+		SELECT status FROM apps WHERE id = $1 AND workspace_id = $2
+	`, appID, workspaceID).Scan(&status)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("app not found: %w", pgx.ErrNoRows)
+		}
+		return fmt.Errorf("check app status: %w", err)
+	}
+	if status != "active" {
+		return ErrAppDisabled
+	}
+	return nil
+}
+
 // Register creates a unified product user inside the given workspace + app (defaults to SoloMux app).
 func (s *Service) Register(ctx context.Context, workspaceID, appID uuid.UUID, email, password, displayName string) (Principal, string, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
 	if email == "" || len(password) < 8 {
 		return Principal{}, "", errors.New("valid email and password (>= 8 chars) are required")
+	}
+	if err := s.checkAppActive(ctx, workspaceID, appID); err != nil {
+		return Principal{}, "", err
 	}
 	if displayName = strings.TrimSpace(displayName); displayName == "" {
 		displayName = strings.Split(email, "@")[0]
@@ -404,17 +428,20 @@ func (s *Service) Register(ctx context.Context, workspaceID, appID uuid.UUID, em
 func (s *Service) Login(ctx context.Context, workspaceID, appID uuid.UUID, email, password string) (Principal, string, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
 	var (
-		p      Principal
-		pwHash string
-		status string
+		p         Principal
+		pwHash    string
+		status    string
+		appStatus string
 	)
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, workspace_id, app_id, email, password_hash, display_name, email_verified_at, status, system_role, system_permissions
-		FROM users
-		WHERE workspace_id = $1 AND app_id = $2 AND email = $3
+		SELECT u.id, u.workspace_id, u.app_id, u.email, u.password_hash, u.display_name,
+			u.email_verified_at, u.status, u.system_role, u.system_permissions, a.status
+		FROM users u
+		JOIN apps a ON a.id = u.app_id
+		WHERE u.workspace_id = $1 AND u.app_id = $2 AND u.email = $3
 	`, workspaceID, appID, email).Scan(
 		&p.UserID, &p.WorkspaceID, &p.AppID, &p.Email, &pwHash, &p.DisplayName, &p.EmailVerifiedAt,
-		&status, &p.SystemRole, &p.SystemPermissions,
+		&status, &p.SystemRole, &p.SystemPermissions, &appStatus,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -427,6 +454,9 @@ func (s *Service) Login(ctx context.Context, workspaceID, appID uuid.UUID, email
 	}
 	if status != "active" {
 		return Principal{}, "", ErrUserDisabled
+	}
+	if appStatus != "active" {
+		return Principal{}, "", ErrAppDisabled
 	}
 
 	rawToken, err := crypto.RandomHex(32)
@@ -447,26 +477,31 @@ func (s *Service) Login(ctx context.Context, workspaceID, appID uuid.UUID, email
 // AuthenticateSession validates a bearer session token.
 func (s *Service) AuthenticateSession(ctx context.Context, rawToken string) (Principal, error) {
 	var (
-		p      Principal
-		status string
+		p         Principal
+		status    string
+		appStatus string
 	)
 	err := s.pool.QueryRow(ctx, `
 		SELECT u.id, u.workspace_id, u.app_id, u.email, u.display_name, u.email_verified_at, u.status,
-			u.system_role, u.system_permissions, s.id
+			u.system_role, u.system_permissions, s.id, a.status
 		FROM auth_sessions s
 		JOIN users u ON u.id = s.user_id
+		JOIN apps a ON a.id = s.app_id
 		WHERE s.token_hash = $1
 		  AND s.revoked_at IS NULL
 		  AND s.expires_at > NOW()
 	`, crypto.HashToken(rawToken)).Scan(
 		&p.UserID, &p.WorkspaceID, &p.AppID, &p.Email, &p.DisplayName, &p.EmailVerifiedAt, &status,
-		&p.SystemRole, &p.SystemPermissions, &p.SessionID,
+		&p.SystemRole, &p.SystemPermissions, &p.SessionID, &appStatus,
 	)
 	if err != nil {
 		return Principal{}, err
 	}
 	if status != "active" {
 		return Principal{}, ErrUserDisabled
+	}
+	if appStatus != "active" {
+		return Principal{}, ErrAppDisabled
 	}
 	return p, nil
 }
@@ -591,6 +626,10 @@ func (s *Service) RequireAuth(next http.Handler) http.Handler {
 		}
 		p, err := s.AuthenticateSession(r.Context(), token)
 		if err != nil {
+			if errors.Is(err, ErrAppDisabled) {
+				httpx.WriteError(w, http.StatusForbidden, "app_disabled", err.Error())
+				return
+			}
 			httpx.WriteError(w, http.StatusUnauthorized, "unauthorized", "invalid or expired session")
 			return
 		}
