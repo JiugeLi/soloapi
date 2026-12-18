@@ -22,6 +22,7 @@ import (
 	"github.com/JiugeLi/soloapi/internal/capability"
 	"github.com/JiugeLi/soloapi/internal/db"
 	"github.com/JiugeLi/soloapi/internal/gateway"
+	"github.com/JiugeLi/soloapi/internal/payment"
 	"github.com/JiugeLi/soloapi/migrations"
 )
 
@@ -50,6 +51,86 @@ func doReq(t *testing.T, h http.Handler, method, path, token string, headers map
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	return rec
+}
+
+// fundDeckWallet exercises the same checkout and confirmation routes used by
+// the buyer and operator. Only the local manual channel is configured.
+func fundDeckWallet(t *testing.T, r http.Handler, owner, buyer, key string, appID, userID uuid.UUID) uuid.UUID {
+	t.Helper()
+	const base = "/api/v1/payment/"
+	post := func(path, token string, body any, want int) []byte {
+		t.Helper()
+		rec := doReq(t, r, http.MethodPost, base+path, token, nil, body)
+		if rec.Code != want {
+			t.Fatalf("POST %s: got %d, want %d: %s", path, rec.Code, want, rec.Body.String())
+		}
+		return rec.Body.Bytes()
+	}
+	post("accounts", owner, map[string]any{"provider": "manual", "name": "Offline demo"}, http.StatusCreated)
+	raw := post("packages", owner, map[string]any{
+		"app_id": appID, "name": "Deck demo credit", "credit_nano_usd": billing.NanoUSDPerUSD,
+		"price_minor": 100, "currency": "USD",
+	}, http.StatusCreated)
+	var pkg payment.CreditPackage
+	if err := json.Unmarshal(raw, &pkg); err != nil || pkg.ID == uuid.Nil || pkg.AppID != appID {
+		t.Fatalf("invalid App package: %v", err)
+	}
+
+	checkout := func() payment.RechargeOrder {
+		t.Helper()
+		raw := post("checkout", buyer, map[string]any{
+			"package_id": pkg.ID, "provider": "manual", "idempotency_key": "demo-deck-checkout",
+		}, http.StatusCreated)
+		var result payment.CheckoutResult
+		if err := json.Unmarshal(raw, &result); err != nil {
+			t.Fatal(err)
+		}
+		return result.Order
+	}
+	order := checkout()
+	if order.ID == uuid.Nil || order.Status != "pending" || order.Provider != "manual" ||
+		order.AppID != appID || order.UserID != userID || order.CreditNanoUSD != billing.NanoUSDPerUSD {
+		t.Fatal("expected a pending manual order for the deck buyer")
+	}
+	if retry := checkout(); retry.ID != order.ID {
+		t.Fatal("checkout retry created a different order")
+	}
+
+	checkBuyerOrder := func(status string) {
+		t.Helper()
+		rec := doReq(t, r, http.MethodGet, base+"orders/"+order.ID.String(), buyer, nil, nil)
+		var result struct {
+			Order payment.RechargeOrder `json:"order"`
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("buyer order lookup: %d", rec.Code)
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		if result.Order.ID != order.ID || result.Order.Status != status {
+			t.Fatalf("buyer expected order %s in state %s, got %s in state %s", order.ID, status, result.Order.ID, result.Order.Status)
+		}
+	}
+	path := "orders/" + order.ID.String() + "/mark-paid"
+	confirm := map[string]any{"expected_price_minor": 100, "expected_currency": "USD"}
+	post(path, buyer, confirm, http.StatusForbidden)
+	post(path, owner, map[string]any{"expected_price_minor": 99, "expected_currency": "USD"}, http.StatusBadRequest)
+	checkBuyerOrder("pending")
+	// A pending order and rejected confirmations must not fund a task.
+	denied := doReq(t, r, http.MethodPost, "/v1/tasks", key, nil, map[string]any{"budget_nano_usd": 50_000_000})
+	if denied.Code != http.StatusPaymentRequired || !bytes.Contains(denied.Body.Bytes(), []byte("insufficient_balance")) {
+		t.Fatalf("unfunded task: %d %s", denied.Code, denied.Body.String())
+	}
+	for range 2 {
+		var paid payment.RechargeOrder
+		raw := post(path, owner, confirm, http.StatusOK)
+		if err := json.Unmarshal(raw, &paid); err != nil || paid.ID != order.ID || paid.Status != "paid" {
+			t.Fatalf("expected the same paid order after confirmation: %v", err)
+		}
+	}
+	checkBuyerOrder("paid")
+	return order.ID
 }
 
 func TestReferenceJourneys_SoloPPTAndSecondTextApp(t *testing.T) {
@@ -84,6 +165,7 @@ func TestReferenceJourneys_SoloPPTAndSecondTextApp(t *testing.T) {
 	r.Use(authSvc.WorkspaceMiddleware)
 	authSvc.RegisterRoutes(r)
 	ledger.RegisterRoutes(r, authSvc)
+	payment.NewService(pool, ledger, masterKey).RegisterRoutes(r, authSvc)
 	acc.RegisterRoutes(r, authSvc)
 	rt.RegisterRoutes(r)
 	capStore.RegisterRoutes(r, authSvc)
@@ -188,7 +270,7 @@ func TestReferenceJourneys_SoloPPTAndSecondTextApp(t *testing.T) {
 	}
 	_ = json.Unmarshal(app1Rec.Body.Bytes(), &app1)
 
-	// Register end-user in App 1, create API key, and grant $1.00 test credit.
+	// Register end-user in App 1, create API key, and purchase $1.00 of test credit.
 	reg1 := doReq(t, r, http.MethodPost, "/api/v1/auth/register", "", nil, map[string]any{
 		"app_id":       app1.ID.String(),
 		"email":        "alice@example.com",
@@ -217,16 +299,7 @@ func TestReferenceJourneys_SoloPPTAndSecondTextApp(t *testing.T) {
 	}
 	_ = json.Unmarshal(key1Rec.Body.Bytes(), &key1)
 
-	if _, err := ledger.Credit(ctx, billing.CreditInput{
-		WorkspaceID:    initRes.WorkspaceID,
-		AppID:          app1.ID,
-		UserID:         user1.User.ID,
-		AmountNanoUSD:  billing.NanoUSDPerUSD,
-		EntryType:      "admin_credit",
-		IdempotencyKey: "test-credit-app1",
-	}); err != nil {
-		t.Fatalf("topup app1: %v", err)
-	}
+	orderID := fundDeckWallet(t, r, initRes.Token, user1.Token, key1.Key, app1.ID, user1.User.ID)
 
 	// Create Task with $0.05 budget
 	taskRec := doReq(t, r, http.MethodPost, "/v1/tasks", key1.Key, nil, map[string]any{
@@ -354,6 +427,9 @@ func TestReferenceJourneys_SoloPPTAndSecondTextApp(t *testing.T) {
 		t.Fatal("expected distinct user IDs across Apps for the same email")
 	}
 
+	if rec := doReq(t, r, http.MethodGet, "/api/v1/payment/orders/"+orderID.String(), user2.Token, nil, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("App 2 should not see App 1 order, got %d", rec.Code)
+	}
 	fetchDeck(t, downloads, taskRes.TaskID, user2.Token, http.StatusNotFound)
 
 	key2Rec := doReq(t, r, http.MethodPost, "/api/v1/api-keys", user2.Token, nil, map[string]any{
@@ -413,6 +489,19 @@ func TestReferenceJourneys_SoloPPTAndSecondTextApp(t *testing.T) {
 	defer cancel()
 	writer.Close(flushCtx)
 
+	// Match the order credit and the task debit through the buyer's wallet.
+	var credits int
+	var funded int64
+	err = pool.QueryRow(ctx, `
+		SELECT count(*), COALESCE(sum(amount_nano_usd),0)
+		FROM ledger_entries WHERE wallet_id=$1 AND entry_type='recharge'
+		AND reference_type='recharge_order' AND reference_id=$2`, w1.ID, orderID.String()).Scan(&credits, &funded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if credits != 1 || funded != billing.NanoUSDPerUSD {
+		t.Fatalf("order %s: %d recharge entries totaling %d", orderID, credits, funded)
+	}
 	// The same task ID must identify both metered calls and one settled hold.
 	var calls, debits int
 	var charges, debit int64
@@ -433,5 +522,6 @@ func TestReferenceJourneys_SoloPPTAndSecondTextApp(t *testing.T) {
 	if calls != 2 || charges != 6_000_000 || debits != 1 || debit != -charges {
 		t.Fatalf("task %s: %d calls charged %d, %d settlements totaling %d", taskRes.TaskID, calls, charges, debits, debit)
 	}
+	t.Logf("order %s: %d credit of %d nano-USD, wallet %s balance %d", orderID, credits, funded, w1.ID, w1.BalanceNanoUSD)
 	t.Logf("task %s: %d calls, %d debit of %d nano-USD, two verified downloads", taskRes.TaskID, calls, debits, -debit)
 }
