@@ -137,6 +137,9 @@ func (s *Service) RequestPasswordReset(ctx context.Context, workspaceID, appID u
 	if email == "" {
 		return errors.New("email is required")
 	}
+	if err := s.checkAppActive(ctx, workspaceID, appID); err != nil {
+		return err
+	}
 	if err := s.checkCodeRateLimit(ctx, workspaceID, appID, email, "password_reset"); err != nil {
 		return err
 	}
@@ -186,6 +189,9 @@ func (s *Service) ResetPassword(ctx context.Context, workspaceID, appID uuid.UUI
 	code = strings.TrimSpace(code)
 	if email == "" || code == "" {
 		return ErrInvalidCode
+	}
+	if err := s.checkAppActive(ctx, workspaceID, appID); err != nil {
+		return err
 	}
 	if len(newPassword) < 8 {
 		return errors.New("new password must be at least 8 characters")

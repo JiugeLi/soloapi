@@ -179,6 +179,8 @@ REDIS_URL=redis://redis:6379/0 docker compose -f deploy/docker-compose.yml --pro
 
 工作区通过 `billing:manage` 权限配置支付账户。能配置支付账户的工作区也会自行提供支付凭据与 webhook 密钥，因此可以为自己工作区的订单签署 webhook 事件并给钱包充值。请把 `billing:manage` 视为该工作区余额的控制权，只授予可信人员；若由平台方统一承担上游模型成本，请先将钱包充值记录与支付渠道核对，再计入收入。漏洞报告方式见 [SECURITY.md](SECURITY.md)。
 
+停用非默认 App（`PATCH /api/v1/workspaces/{workspaceId}/apps/{appId}`，请求体 `{"status":"disabled"}`）会立即拒绝该 App 的网关 API 密钥与 Runtime Token（`401`），以及已有门户会话、注册、登录与密码找回（`403 app_disabled`）。已有用户、钱包、会话、请求日志与账本记录全部保留，重新启用后即可恢复访问；内置 SoloMux App 不可停用。
+
 ## 为一个模型供应商配置多把密钥
 
 进入 **Admin → Providers**，编辑供应商，添加带名称的上游密钥并保存。更换时可在同一次编辑中添加新密钥，并为旧密钥选择 **Remove on save**。模型和路由继续使用原供应商配置。
