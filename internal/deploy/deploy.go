@@ -31,7 +31,7 @@ var (
 
 const deployCols = `id, app_id, workspace_id, integration_id, worker_name, custom_domain,
 	deployed_url, version_tag, worker_version_id, script_sha256, rollback_from_id,
-	verified_at, status, steps_log, error_message, created_by, created_at, updated_at`
+	verified_at, status, steps_log, error_message, created_by, created_at, updated_at, runtime_token_hash`
 
 // Integration represents a workspace's Cloudflare deployment integration (token never returned).
 type Integration struct {
@@ -72,6 +72,10 @@ type AppDeployment struct {
 	CreatedAt       time.Time  `json:"created_at"`
 	UpdatedAt       time.Time  `json:"updated_at"`
 	RuntimeToken    string     `json:"runtime_token,omitempty"`
+
+	// runtimeTokenHash is the hash of the SOLOAPI_RUNTIME_TOKEN bound into this
+	// deployment's Worker version, kept server-side so rollback can restore it.
+	runtimeTokenHash string
 }
 
 // Service manages optional Cloudflare Workers publishing and verified rollbacks for user Apps.
@@ -230,19 +234,15 @@ func (s *Service) DeployApp(ctx context.Context, in DeployAppInput) (AppDeployme
 		return AppDeployment{}, err
 	}
 	runtimeToken := "rt_solo_" + rawRuntimeSecret
-	if _, err := s.pool.Exec(ctx, `
-		UPDATE apps SET runtime_token_hash = $2, updated_at = NOW() WHERE id = $1
-	`, in.AppID, crypto.HashToken(runtimeToken)); err != nil {
-		return AppDeployment{}, fmt.Errorf("rotate runtime token: %w", err)
-	}
+	tokenHash := crypto.HashToken(runtimeToken)
 
 	depID := uuid.New()
 	_, err = s.pool.Exec(ctx, `
 		INSERT INTO app_deployments (
 			id, app_id, workspace_id, integration_id, worker_name, custom_domain, version_tag,
-			script_sha256, script_content, status, created_by
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'running',$10)
-	`, depID, in.AppID, in.WorkspaceID, in.IntegrationID, workerName, customDomain, versionTag, scriptSHA, script, in.CreatedBy)
+			script_sha256, script_content, status, created_by, runtime_token_hash
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'running',$10,$11)
+	`, depID, in.AppID, in.WorkspaceID, in.IntegrationID, workerName, customDomain, versionTag, scriptSHA, script, in.CreatedBy, tokenHash)
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "app_deployments_one_inflight_per_app_idx" {
@@ -316,6 +316,15 @@ func (s *Service) DeployApp(ctx context.Context, in DeployAppInput) (AppDeployme
 		return failDeployment("verify_active", fmt.Errorf("expected active version %s, got %s", uploadRes.VersionID, activeDep.VersionID))
 	}
 	appendStep("verify_active", "ok", "verified remote version "+activeDep.VersionID)
+	// The uploaded version is now the remote active version, so its bound token becomes the
+	// App's accepted runtime token. Persisting it here, before optional domain binding, keeps
+	// the live worker authenticated if bind_domain fails. Failures before this point leave
+	// apps.runtime_token_hash on the previously live deployment.
+	if _, err := s.pool.Exec(ctx, `
+		UPDATE apps SET runtime_token_hash = $2, updated_at = NOW() WHERE id = $1
+	`, in.AppID, tokenHash); err != nil {
+		return failDeployment("verify_active", fmt.Errorf("activate runtime token: %w", err))
+	}
 
 	// Step 5: bind_domain (optional)
 	deployedURL := fmt.Sprintf("https://%s.workers.dev", workerName)
@@ -512,6 +521,16 @@ func (s *Service) RollbackDeployment(ctx context.Context, wsID, deploymentID uui
 		`, deploymentID, prevActiveID, stepsBytes); err != nil {
 			return err
 		}
+		// The re-activated version carries the token bound at its upload time, so restore
+		// that token as the App's accepted runtime token. Deployments recorded before
+		// migration 0017 have no stored hash and leave the current token in place.
+		if target.runtimeTokenHash != "" {
+			if _, err := tx.Exec(ctx, `
+				UPDATE apps SET runtime_token_hash = $2, updated_at = NOW() WHERE id = $1
+			`, target.AppID, target.runtimeTokenHash); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 	if err != nil {
@@ -538,6 +557,7 @@ func scanDeployment(scanner interface{ Scan(...any) error }) (AppDeployment, err
 		&d.ID, &d.AppID, &d.WorkspaceID, &d.IntegrationID, &d.WorkerName, &d.CustomDomain,
 		&d.DeployedURL, &d.VersionTag, &d.WorkerVersionID, &d.ScriptSHA256, &d.RollbackFromID,
 		&d.VerifiedAt, &d.Status, &stepsJSON, &d.ErrorMessage, &d.CreatedBy, &d.CreatedAt, &d.UpdatedAt,
+		&d.runtimeTokenHash,
 	); err != nil {
 		return AppDeployment{}, err
 	}
