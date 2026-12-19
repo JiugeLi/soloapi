@@ -68,6 +68,10 @@ func (s *Service) RefundOrder(ctx context.Context, orderID uuid.UUID) (RechargeO
 
 // RefundOrderWithOptions executes a two-phase lock-free provider refund and reverses wallet credits only after provider confirmation.
 func (s *Service) RefundOrderWithOptions(ctx context.Context, in RefundOrderInput) (RechargeOrder, PaymentRefund, error) {
+	if in.AmountMinor < 0 {
+		return RechargeOrder{}, PaymentRefund{}, ErrAmountMismatch
+	}
+
 	opKey := strings.TrimSpace(in.OperationKey)
 	if opKey == "" {
 		opKey = "refund-" + uuid.NewString()
@@ -108,7 +112,7 @@ func (s *Service) RefundOrderWithOptions(ctx context.Context, in RefundOrderInpu
 			FOR UPDATE
 		`, opKey), &refund)
 		if err == nil {
-			if refund.OrderID != order.ID {
+			if refund.OrderID != order.ID || (in.AmountMinor > 0 && refund.AmountMinor != in.AmountMinor) {
 				return ErrIdempotencyConflict
 			}
 			if refund.Status == "confirmed" {
