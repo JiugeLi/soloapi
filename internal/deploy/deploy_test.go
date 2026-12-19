@@ -779,7 +779,7 @@ func TestDeploymentRuntimeTokenSurvivesFailureAndRestoresOnRollback(t *testing.T
 		rec := reqJSON(t, r, http.MethodGet, "/api/v1/app-runtime/config", tok, rtHeaders, nil)
 		return rec.Code
 	}
-	deploy := func(tag string) (int, deploy.AppDeployment) {
+	deployApp := func(tag string) (int, deploy.AppDeployment) {
 		rec := reqJSON(t, r, http.MethodPost, "/api/v1/apps/"+app.ID+"/deployments", initRes.Token, nil, map[string]any{
 			"integration_id": integ.ID,
 			"worker_name":    "tokenworker",
@@ -793,7 +793,7 @@ func TestDeploymentRuntimeTokenSurvivesFailureAndRestoresOnRollback(t *testing.T
 		return rec.Code, out
 	}
 
-	codeA, depA := deploy("v1")
+	codeA, depA := deployApp("v1")
 	if codeA != http.StatusCreated || depA.RuntimeToken == "" {
 		t.Fatalf("deploy A: code=%d token=%q", codeA, depA.RuntimeToken)
 	}
@@ -801,7 +801,7 @@ func TestDeploymentRuntimeTokenSurvivesFailureAndRestoresOnRollback(t *testing.T
 		t.Fatalf("expected live token A to authenticate, got %d", st)
 	}
 
-	codeB, depB := deploy("v2")
+	codeB, depB := deployApp("v2")
 	if codeB != http.StatusCreated || depB.RuntimeToken == "" {
 		t.Fatalf("deploy B: code=%d token=%q", codeB, depB.RuntimeToken)
 	}
@@ -829,7 +829,7 @@ func TestDeploymentRuntimeTokenSurvivesFailureAndRestoresOnRollback(t *testing.T
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		codeC, depC = deploy("v3")
+		codeC, depC = deployApp("v3")
 	}()
 	<-hit
 	if st := runtimeStatus(depB.RuntimeToken); st != http.StatusOK {
@@ -841,7 +841,7 @@ func TestDeploymentRuntimeTokenSurvivesFailureAndRestoresOnRollback(t *testing.T
 		cfState.mu.Unlock()
 		t.Fatalf("in-flight deploy revoked the live token B: got %d", st)
 	}
-	if code, _ := deploy("v3-conflict"); code != http.StatusConflict {
+	if code, _ := deployApp("v3-conflict"); code != http.StatusConflict {
 		close(gate)
 		wg.Wait()
 		cfState.mu.Lock()
@@ -877,7 +877,7 @@ func TestDeploymentRuntimeTokenSurvivesFailureAndRestoresOnRollback(t *testing.T
 
 	// A failed upload must not revoke the live deployment's runtime token.
 	cfState.failUploadCode.Store(http.StatusServiceUnavailable)
-	if code, _ := deploy("v4-upload-fail"); code != http.StatusBadGateway {
+	if code, _ := deployApp("v4-upload-fail"); code != http.StatusBadGateway {
 		t.Fatalf("expected 502 on upload failure, got %d", code)
 	}
 	cfState.failUploadCode.Store(0)
@@ -887,7 +887,7 @@ func TestDeploymentRuntimeTokenSurvivesFailureAndRestoresOnRollback(t *testing.T
 
 	// A failed activation must not revoke the live deployment's runtime token either.
 	cfState.failActivate.Store(http.StatusServiceUnavailable)
-	if code, _ := deploy("v5-activate-fail"); code != http.StatusBadGateway {
+	if code, _ := deployApp("v5-activate-fail"); code != http.StatusBadGateway {
 		t.Fatalf("expected 502 on activation failure, got %d", code)
 	}
 	cfState.failActivate.Store(0)
