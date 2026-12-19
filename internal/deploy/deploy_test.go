@@ -812,24 +812,87 @@ func TestDeploymentRuntimeTokenSurvivesFailureAndRestoresOnRollback(t *testing.T
 		t.Fatalf("expected superseded token A to be rejected after B went live, got %d", st)
 	}
 
+	// B stays live while C is in flight: its token must keep working until C is verified,
+	// and a concurrent deploy rejected with 409 must not touch the live token either.
+	gate := make(chan struct{})
+	hit := make(chan struct{}, 1)
+	cfState.mu.Lock()
+	cfState.activateGate = gate
+	cfState.activateHit = hit
+	cfState.mu.Unlock()
+
+	var (
+		wg    sync.WaitGroup
+		codeC int
+		depC  deploy.AppDeployment
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		codeC, depC = deploy("v3")
+	}()
+	<-hit
+	if st := runtimeStatus(depB.RuntimeToken); st != http.StatusOK {
+		close(gate)
+		wg.Wait()
+		cfState.mu.Lock()
+		cfState.activateGate = nil
+		cfState.activateHit = nil
+		cfState.mu.Unlock()
+		t.Fatalf("in-flight deploy revoked the live token B: got %d", st)
+	}
+	if code, _ := deploy("v3-conflict"); code != http.StatusConflict {
+		close(gate)
+		wg.Wait()
+		cfState.mu.Lock()
+		cfState.activateGate = nil
+		cfState.activateHit = nil
+		cfState.mu.Unlock()
+		t.Fatalf("expected 409 for a concurrent deploy, got %d", code)
+	}
+	if st := runtimeStatus(depB.RuntimeToken); st != http.StatusOK {
+		close(gate)
+		wg.Wait()
+		cfState.mu.Lock()
+		cfState.activateGate = nil
+		cfState.activateHit = nil
+		cfState.mu.Unlock()
+		t.Fatalf("rejected concurrent deploy revoked the live token B: got %d", st)
+	}
+	close(gate)
+	wg.Wait()
+	cfState.mu.Lock()
+	cfState.activateGate = nil
+	cfState.activateHit = nil
+	cfState.mu.Unlock()
+	if codeC != http.StatusCreated || depC.RuntimeToken == "" {
+		t.Fatalf("in-flight deploy C: code=%d token=%q", codeC, depC.RuntimeToken)
+	}
+	if st := runtimeStatus(depC.RuntimeToken); st != http.StatusOK {
+		t.Fatalf("expected live token C to authenticate, got %d", st)
+	}
+	if st := runtimeStatus(depB.RuntimeToken); st != http.StatusUnauthorized {
+		t.Fatalf("expected superseded token B to be rejected after C went live, got %d", st)
+	}
+
 	// A failed upload must not revoke the live deployment's runtime token.
 	cfState.failUploadCode.Store(http.StatusServiceUnavailable)
-	if code, _ := deploy("v3-upload-fail"); code != http.StatusBadGateway {
+	if code, _ := deploy("v4-upload-fail"); code != http.StatusBadGateway {
 		t.Fatalf("expected 502 on upload failure, got %d", code)
 	}
 	cfState.failUploadCode.Store(0)
-	if st := runtimeStatus(depB.RuntimeToken); st != http.StatusOK {
-		t.Fatalf("failed upload revoked the live token B: got %d", st)
+	if st := runtimeStatus(depC.RuntimeToken); st != http.StatusOK {
+		t.Fatalf("failed upload revoked the live token C: got %d", st)
 	}
 
 	// A failed activation must not revoke the live deployment's runtime token either.
 	cfState.failActivate.Store(http.StatusServiceUnavailable)
-	if code, _ := deploy("v4-activate-fail"); code != http.StatusBadGateway {
+	if code, _ := deploy("v5-activate-fail"); code != http.StatusBadGateway {
 		t.Fatalf("expected 502 on activation failure, got %d", code)
 	}
 	cfState.failActivate.Store(0)
-	if st := runtimeStatus(depB.RuntimeToken); st != http.StatusOK {
-		t.Fatalf("failed activation revoked the live token B: got %d", st)
+	if st := runtimeStatus(depC.RuntimeToken); st != http.StatusOK {
+		t.Fatalf("failed activation revoked the live token C: got %d", st)
 	}
 
 	// Rolling back re-activates A's Worker version, whose binding carries token A.
@@ -839,19 +902,19 @@ func TestDeploymentRuntimeTokenSurvivesFailureAndRestoresOnRollback(t *testing.T
 	if st := runtimeStatus(depA.RuntimeToken); st != http.StatusOK {
 		t.Fatalf("expected rolled-back token A to authenticate, got %d", st)
 	}
-	if st := runtimeStatus(depB.RuntimeToken); st != http.StatusUnauthorized {
-		t.Fatalf("expected token B to be rejected after rolling back to A, got %d", st)
+	if st := runtimeStatus(depC.RuntimeToken); st != http.StatusUnauthorized {
+		t.Fatalf("expected token C to be rejected after rolling back to A, got %d", st)
 	}
 
-	// Rolling forward to B again restores token B.
-	if rec := reqJSON(t, r, http.MethodPost, "/api/v1/deployments/"+depB.ID.String()+"/rollback", initRes.Token, nil, nil); rec.Code != http.StatusOK {
-		t.Fatalf("rollback to B: %d %s", rec.Code, rec.Body.String())
+	// Rolling forward to C again restores token C.
+	if rec := reqJSON(t, r, http.MethodPost, "/api/v1/deployments/"+depC.ID.String()+"/rollback", initRes.Token, nil, nil); rec.Code != http.StatusOK {
+		t.Fatalf("rollback to C: %d %s", rec.Code, rec.Body.String())
 	}
-	if st := runtimeStatus(depB.RuntimeToken); st != http.StatusOK {
-		t.Fatalf("expected re-activated token B to authenticate, got %d", st)
+	if st := runtimeStatus(depC.RuntimeToken); st != http.StatusOK {
+		t.Fatalf("expected re-activated token C to authenticate, got %d", st)
 	}
 	if st := runtimeStatus(depA.RuntimeToken); st != http.StatusUnauthorized {
-		t.Fatalf("expected token A to be rejected after returning to B, got %d", st)
+		t.Fatalf("expected token A to be rejected after returning to C, got %d", st)
 	}
 }
 
