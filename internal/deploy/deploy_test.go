@@ -735,6 +735,126 @@ func TestCloudflareRollbackCycleFailureAndConcurrency(t *testing.T) {
 	}
 }
 
+func TestDeploymentRuntimeTokenSurvivesFailureAndRestoresOnRollback(t *testing.T) {
+	cfSrv, cfState := newMockCloudflareServer(t, "cf-secret-token")
+	r, _, authSvc, _ := setupDeployRouter(t, cfSrv.URL)
+	ctx := context.Background()
+
+	initRes, err := authSvc.SetupInit(ctx, auth.SetupInitInput{
+		WorkspaceName: "Token WS",
+		WorkspaceSlug: "token-ws",
+		Email:         "owner@soloapi.dev",
+		Password:      "StrongPass123!",
+	})
+	if err != nil {
+		t.Fatalf("setup init: %v", err)
+	}
+
+	appRec := reqJSON(t, r, http.MethodPost, "/api/v1/workspaces/"+initRes.WorkspaceID.String()+"/apps", initRes.Token, nil, map[string]any{
+		"slug": "tokenapp",
+		"name": "Token App",
+	})
+	if appRec.Code != http.StatusCreated {
+		t.Fatalf("create app: %d %s", appRec.Code, appRec.Body.String())
+	}
+	var app struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(appRec.Body.Bytes(), &app)
+
+	intRec := reqJSON(t, r, http.MethodPost, "/api/v1/deploy/integrations", initRes.Token, nil, map[string]any{
+		"account_id": "cf_acct_token",
+		"api_token":  "cf-secret-token",
+	})
+	if intRec.Code != http.StatusCreated {
+		t.Fatalf("create integration: %d %s", intRec.Code, intRec.Body.String())
+	}
+	var integ struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(intRec.Body.Bytes(), &integ)
+
+	rtHeaders := map[string]string{"X-SoloAPI-App-Id": app.ID}
+	runtimeStatus := func(tok string) int {
+		rec := reqJSON(t, r, http.MethodGet, "/api/v1/app-runtime/config", tok, rtHeaders, nil)
+		return rec.Code
+	}
+	deploy := func(tag string) (int, deploy.AppDeployment) {
+		rec := reqJSON(t, r, http.MethodPost, "/api/v1/apps/"+app.ID+"/deployments", initRes.Token, nil, map[string]any{
+			"integration_id": integ.ID,
+			"worker_name":    "tokenworker",
+			"version_tag":    tag,
+			"worker_script":  `export default { fetch: () => new Response("` + tag + `") }`,
+		})
+		var out deploy.AppDeployment
+		if rec.Code == http.StatusCreated {
+			_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		}
+		return rec.Code, out
+	}
+
+	codeA, depA := deploy("v1")
+	if codeA != http.StatusCreated || depA.RuntimeToken == "" {
+		t.Fatalf("deploy A: code=%d token=%q", codeA, depA.RuntimeToken)
+	}
+	if st := runtimeStatus(depA.RuntimeToken); st != http.StatusOK {
+		t.Fatalf("expected live token A to authenticate, got %d", st)
+	}
+
+	codeB, depB := deploy("v2")
+	if codeB != http.StatusCreated || depB.RuntimeToken == "" {
+		t.Fatalf("deploy B: code=%d token=%q", codeB, depB.RuntimeToken)
+	}
+	if st := runtimeStatus(depB.RuntimeToken); st != http.StatusOK {
+		t.Fatalf("expected live token B to authenticate, got %d", st)
+	}
+	if st := runtimeStatus(depA.RuntimeToken); st != http.StatusUnauthorized {
+		t.Fatalf("expected superseded token A to be rejected after B went live, got %d", st)
+	}
+
+	// A failed upload must not revoke the live deployment's runtime token.
+	cfState.failUploadCode.Store(http.StatusServiceUnavailable)
+	if code, _ := deploy("v3-upload-fail"); code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on upload failure, got %d", code)
+	}
+	cfState.failUploadCode.Store(0)
+	if st := runtimeStatus(depB.RuntimeToken); st != http.StatusOK {
+		t.Fatalf("failed upload revoked the live token B: got %d", st)
+	}
+
+	// A failed activation must not revoke the live deployment's runtime token either.
+	cfState.failActivate.Store(http.StatusServiceUnavailable)
+	if code, _ := deploy("v4-activate-fail"); code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on activation failure, got %d", code)
+	}
+	cfState.failActivate.Store(0)
+	if st := runtimeStatus(depB.RuntimeToken); st != http.StatusOK {
+		t.Fatalf("failed activation revoked the live token B: got %d", st)
+	}
+
+	// Rolling back re-activates A's Worker version, whose binding carries token A.
+	if rec := reqJSON(t, r, http.MethodPost, "/api/v1/deployments/"+depA.ID.String()+"/rollback", initRes.Token, nil, nil); rec.Code != http.StatusOK {
+		t.Fatalf("rollback to A: %d %s", rec.Code, rec.Body.String())
+	}
+	if st := runtimeStatus(depA.RuntimeToken); st != http.StatusOK {
+		t.Fatalf("expected rolled-back token A to authenticate, got %d", st)
+	}
+	if st := runtimeStatus(depB.RuntimeToken); st != http.StatusUnauthorized {
+		t.Fatalf("expected token B to be rejected after rolling back to A, got %d", st)
+	}
+
+	// Rolling forward to B again restores token B.
+	if rec := reqJSON(t, r, http.MethodPost, "/api/v1/deployments/"+depB.ID.String()+"/rollback", initRes.Token, nil, nil); rec.Code != http.StatusOK {
+		t.Fatalf("rollback to B: %d %s", rec.Code, rec.Body.String())
+	}
+	if st := runtimeStatus(depB.RuntimeToken); st != http.StatusOK {
+		t.Fatalf("expected re-activated token B to authenticate, got %d", st)
+	}
+	if st := runtimeStatus(depA.RuntimeToken); st != http.StatusUnauthorized {
+		t.Fatalf("expected token A to be rejected after returning to B, got %d", st)
+	}
+}
+
 func reqJSON(t *testing.T, h http.Handler, method, path, token string, headers map[string]string, body any) *httptest.ResponseRecorder {
 	t.Helper()
 	var buf bytes.Buffer
