@@ -1143,7 +1143,8 @@ func TestProviderRefundFailureTimeoutConcurrencyAndCrashRecovery(t *testing.T) {
 	if err := env.ledger.ReconcileWallet(ctx, wFinal.ID); err != nil {
 		t.Fatalf("final wallet reconcile: %v", err)
 	}
-	// 5. A provider success for different money must not reverse the requested credit.
+
+	// 5. A successful response with a mismatched amount or currency must not reverse the requested credit.
 	order4 := seedPaidOrder("pi_rf_4")
 	mu.Lock()
 	mode = "wrong_amount"
@@ -1187,7 +1188,12 @@ func TestProviderRefundFailureTimeoutConcurrencyAndCrashRecovery(t *testing.T) {
 	if err != nil || wallet.BalanceNanoUSD != 10*billing.NanoUSDPerUSD {
 		t.Fatalf("wallet changed on mismatch: %v, %v", wallet, err)
 	}
-	if reconcile() != http.StatusOK || reconcile() != http.StatusOK || refundCalls.Load() != 1 || refundReads.Load() != 2 {
+	for attempt := 1; attempt <= 2; attempt++ {
+		if code := reconcile(); code != http.StatusOK {
+			t.Fatalf("reconciliation attempt %d returned HTTP %d", attempt, code)
+		}
+	}
+	if refundCalls.Load() != 1 || refundReads.Load() != 2 {
 		t.Fatal("expected one creation and two polls through recovery and replay")
 	}
 	wallet, err = env.ledger.GetWallet(ctx, env.wsID, env.appID, env.buyerID)
@@ -1197,7 +1203,6 @@ func TestProviderRefundFailureTimeoutConcurrencyAndCrashRecovery(t *testing.T) {
 	if err := env.ledger.ReconcileWallet(ctx, wallet.ID); err != nil {
 		t.Fatal(err)
 	}
-
 }
 
 func callJSON(t *testing.T, h http.Handler, method, path, token string, body any) *httptest.ResponseRecorder {
