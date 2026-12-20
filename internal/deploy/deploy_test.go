@@ -43,6 +43,7 @@ type mockCFState struct {
 	failUploadCode  atomic.Int32
 	failActivate    atomic.Int32
 	failVerify      atomic.Int32
+	verifyFailOnce  atomic.Int32
 	activateGate    chan struct{}
 	activateHit     chan struct{}
 }
@@ -191,6 +192,11 @@ func newMockCloudflareServer(t *testing.T, expectedToken string) (*httptest.Serv
 			})
 
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/deployments"):
+			if st.verifyFailOnce.Swap(0) > 0 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"success":false,"errors":[{"message":"injected transient verify failure"}]}`))
+				return
+			}
 			if code := int(st.failVerify.Load()); code >= 400 {
 				w.WriteHeader(code)
 				_, _ = w.Write([]byte(`{"success":false,"errors":[{"message":"injected verify failure"}]}`))
@@ -915,6 +921,224 @@ func TestDeploymentRuntimeTokenSurvivesFailureAndRestoresOnRollback(t *testing.T
 	}
 	if st := runtimeStatus(depA.RuntimeToken); st != http.StatusUnauthorized {
 		t.Fatalf("expected token A to be rejected after returning to C, got %d", st)
+	}
+}
+
+type verifyFixture struct {
+	handler http.Handler
+	cfState *mockCFState
+	appID   string
+	intID   string
+	owner   string
+}
+
+func newVerifyFixture(t *testing.T, cfURL string, cfState *mockCFState, slug string) *verifyFixture {
+	t.Helper()
+	r, _, authSvc, _ := setupDeployRouter(t, cfURL)
+	initRes, err := authSvc.SetupInit(context.Background(), auth.SetupInitInput{
+		WorkspaceName: "Verify " + slug,
+		WorkspaceSlug: slug + "-ws",
+		Email:         "owner@" + slug + ".dev",
+		Password:      "StrongPass123!",
+	})
+	if err != nil {
+		t.Fatalf("setup init: %v", err)
+	}
+
+	appRec := reqJSON(t, r, http.MethodPost, "/api/v1/workspaces/"+initRes.WorkspaceID.String()+"/apps", initRes.Token, nil, map[string]any{
+		"slug": slug,
+		"name": slug,
+	})
+	if appRec.Code != http.StatusCreated {
+		t.Fatalf("create app: %d %s", appRec.Code, appRec.Body.String())
+	}
+	var app struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(appRec.Body.Bytes(), &app)
+
+	intRec := reqJSON(t, r, http.MethodPost, "/api/v1/deploy/integrations", initRes.Token, nil, map[string]any{
+		"account_id": "cf_acct_" + slug,
+		"api_token":  "cf-secret-token",
+	})
+	if intRec.Code != http.StatusCreated {
+		t.Fatalf("create integration: %d %s", intRec.Code, intRec.Body.String())
+	}
+	var integ struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(intRec.Body.Bytes(), &integ)
+
+	return &verifyFixture{handler: r, cfState: cfState, appID: app.ID, intID: integ.ID, owner: initRes.Token}
+}
+
+func (f *verifyFixture) deploy(t *testing.T, tag string) (int, deploy.AppDeployment) {
+	t.Helper()
+	rec := reqJSON(t, f.handler, http.MethodPost, "/api/v1/apps/"+f.appID+"/deployments", f.owner, nil, map[string]any{
+		"integration_id": f.intID,
+		"worker_name":    "verifyworker",
+		"version_tag":    tag,
+		"worker_script":  `export default { fetch: () => new Response("` + tag + `") }`,
+	})
+	var wrapped struct {
+		Deployment deploy.AppDeployment `json:"deployment"`
+	}
+	if rec.Code == http.StatusCreated {
+		var out deploy.AppDeployment
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &wrapped)
+	return rec.Code, wrapped.Deployment
+}
+
+func (f *verifyFixture) rollback(t *testing.T, depID uuid.UUID) (int, deploy.AppDeployment) {
+	t.Helper()
+	rec := reqJSON(t, f.handler, http.MethodPost, "/api/v1/deployments/"+depID.String()+"/rollback", f.owner, nil, nil)
+	if rec.Code == http.StatusOK {
+		var out deploy.AppDeployment
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out
+	}
+	var wrapped struct {
+		Deployment deploy.AppDeployment `json:"deployment"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &wrapped)
+	return rec.Code, wrapped.Deployment
+}
+
+func (f *verifyFixture) runtimeStatus(t *testing.T, token string) int {
+	t.Helper()
+	return reqJSON(t, f.handler, http.MethodGet, "/api/v1/app-runtime/config", token, map[string]string{"X-SoloAPI-App-Id": f.appID}, nil).Code
+}
+
+func (f *verifyFixture) liveVersion() string {
+	f.cfState.mu.Lock()
+	defer f.cfState.mu.Unlock()
+	return f.cfState.activeByWorker["verifyworker"]
+}
+
+func hasStep(steps []deploy.StepLog, name, status string) bool {
+	for _, s := range steps {
+		if s.Step == name && s.Status == status {
+			return true
+		}
+	}
+	return false
+}
+
+func TestDeployVerifyFailureRestoresPreviousActiveVersion(t *testing.T) {
+	cfSrv, cfState := newMockCloudflareServer(t, "cf-secret-token")
+	f := newVerifyFixture(t, cfSrv.URL, cfState, "verifydeploy")
+
+	codeA, depA := f.deploy(t, "v1")
+	if codeA != http.StatusCreated || depA.RuntimeToken == "" {
+		t.Fatalf("deploy A: code=%d token=%q", codeA, depA.RuntimeToken)
+	}
+	if v := f.liveVersion(); v != depA.WorkerVersionID {
+		t.Fatalf("deploy A live version: got %s want %s", v, depA.WorkerVersionID)
+	}
+
+	// Activation succeeds remotely while every verify_active read fails. Core must not leave
+	// the remote Worker on the new version while accepting only the previous runtime token.
+	cfState.failVerify.Store(http.StatusServiceUnavailable)
+	codeB, depB := f.deploy(t, "v2")
+	cfState.failVerify.Store(0)
+	if codeB != http.StatusBadGateway || depB.Status != "failed" {
+		t.Fatalf("deploy B with verify failure: code=%d status=%s", codeB, depB.Status)
+	}
+	if v := f.liveVersion(); v != depA.WorkerVersionID {
+		t.Fatalf("verify failure left remote active version %s, expected restored previous version %s", v, depA.WorkerVersionID)
+	}
+	if st := f.runtimeStatus(t, depA.RuntimeToken); st != http.StatusOK {
+		t.Fatalf("expected live token A to stay accepted after failed verification, got %d", st)
+	}
+	if st := f.runtimeStatus(t, depB.RuntimeToken); st != http.StatusUnauthorized {
+		t.Fatalf("expected unpublished token B to be rejected, got %d", st)
+	}
+	if !hasStep(depB.StepsLog, "restore_previous_active", "ok") {
+		t.Fatalf("expected restore_previous_active ok step, got %+v", depB.StepsLog)
+	}
+	if !strings.Contains(depB.ErrorMessage, "retry") {
+		t.Fatalf("expected actionable retry message, got %q", depB.ErrorMessage)
+	}
+
+	// Retrying after reads recover makes the new deployment live and rotates the token.
+	codeC, depC := f.deploy(t, "v3")
+	if codeC != http.StatusCreated || depC.RuntimeToken == "" {
+		t.Fatalf("retry deploy C: code=%d token=%q", codeC, depC.RuntimeToken)
+	}
+	if v := f.liveVersion(); v != depC.WorkerVersionID {
+		t.Fatalf("retry deploy C did not become the live version, got %s", v)
+	}
+	if st := f.runtimeStatus(t, depC.RuntimeToken); st != http.StatusOK {
+		t.Fatalf("expected token C accepted after retry, got %d", st)
+	}
+	if st := f.runtimeStatus(t, depA.RuntimeToken); st != http.StatusUnauthorized {
+		t.Fatalf("expected token A rejected after retry, got %d", st)
+	}
+
+	// A single transient verify read failure is retried and does not keep the old version live.
+	cfState.verifyFailOnce.Store(1)
+	codeD, depD := f.deploy(t, "v4")
+	if codeD != http.StatusCreated || depD.RuntimeToken == "" {
+		t.Fatalf("deploy D with one transient verify failure: code=%d token=%q", codeD, depD.RuntimeToken)
+	}
+	if st := f.runtimeStatus(t, depD.RuntimeToken); st != http.StatusOK {
+		t.Fatalf("expected token D accepted after transient verify failure, got %d", st)
+	}
+	if st := f.runtimeStatus(t, depC.RuntimeToken); st != http.StatusUnauthorized {
+		t.Fatalf("expected token C rejected after D went live, got %d", st)
+	}
+	if left := cfState.verifyFailOnce.Load(); left != 0 {
+		t.Fatalf("expected injected transient verify failure to be consumed, left=%d", left)
+	}
+}
+
+func TestRollbackVerifyFailureRestoresActiveVersion(t *testing.T) {
+	cfSrv, cfState := newMockCloudflareServer(t, "cf-secret-token")
+	f := newVerifyFixture(t, cfSrv.URL, cfState, "verifyrollback")
+
+	_, depA := f.deploy(t, "v1")
+	codeB, depB := f.deploy(t, "v2")
+	if codeB != http.StatusCreated || depB.RuntimeToken == "" || f.liveVersion() != depB.WorkerVersionID {
+		t.Fatalf("setup deploy B failed: code=%d token=%q live=%s", codeB, depB.RuntimeToken, f.liveVersion())
+	}
+
+	// Rollback activation succeeds remotely while verify read fails: the currently active
+	// deployment B must remain the remote active version with its token accepted by Core.
+	cfState.failVerify.Store(http.StatusServiceUnavailable)
+	codeRB, depRB := f.rollback(t, depA.ID)
+	cfState.failVerify.Store(0)
+	if codeRB != http.StatusBadGateway {
+		t.Fatalf("expected 502 when rollback verify fails, got %d", codeRB)
+	}
+	if v := f.liveVersion(); v != depB.WorkerVersionID {
+		t.Fatalf("failed rollback left remote active version %s, expected restored %s", v, depB.WorkerVersionID)
+	}
+	if st := f.runtimeStatus(t, depB.RuntimeToken); st != http.StatusOK {
+		t.Fatalf("expected active token B accepted after failed rollback verification, got %d", st)
+	}
+	if st := f.runtimeStatus(t, depA.RuntimeToken); st != http.StatusUnauthorized {
+		t.Fatalf("expected token A rejected while B stays active, got %d", st)
+	}
+	if !hasStep(depRB.StepsLog, "rollback_restore_previous", "ok") {
+		t.Fatalf("expected rollback_restore_previous ok step, got %+v", depRB.StepsLog)
+	}
+
+	// Retrying the rollback once verification reads recover succeeds and restores token A.
+	codeOK, _ := f.rollback(t, depA.ID)
+	if codeOK != http.StatusOK {
+		t.Fatalf("retry rollback to A: code=%d", codeOK)
+	}
+	if v := f.liveVersion(); v != depA.WorkerVersionID {
+		t.Fatalf("expected live version A after retry rollback, got %s", v)
+	}
+	if st := f.runtimeStatus(t, depA.RuntimeToken); st != http.StatusOK {
+		t.Fatalf("expected token A accepted after rollback, got %d", st)
+	}
+	if st := f.runtimeStatus(t, depB.RuntimeToken); st != http.StatusUnauthorized {
+		t.Fatalf("expected token B rejected after rollback, got %d", st)
 	}
 }
 

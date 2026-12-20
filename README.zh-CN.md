@@ -208,7 +208,7 @@ API 密钥每日限额按预留发生时的 UTC 日期计算，包括进行中�
 3. **请求日志与采集保留**。`internal/analytics` 在队列饱和时同步写入 `request_logs`，或回退到 `request_log_outbox`。后台每 2 秒及正常关闭时处理待写记录。脱敏会话采集默认关闭（`session_capture_enabled = false`），开启后记录到期会定期清理。
 4. **按小时重建汇总**。手动或定时调用 `POST /api/v1/analytics/rollups/rebuild`，可按 `workspace_id`、`from`、`to` 限定范围。系统从 `request_logs` 幂等重建 `usage_hourly_rollups`，并与 `ledger_entries` 核对总额。
 5. **缺失上游成本（`cost_known`）**。计费请求未配置采购价时，`request_logs.cost_known`（及 `video_jobs.cost_known`）为 `false`，此时记录的 0 成本表示「未知」而非免费。`GET /api/v1/request-logs` 汇总与 `/api/v1/analytics/overview` 返回 `unknown_cost_requests` 与 `cost_complete`，小时汇总按分桶累计 `unknown_cost_requests`；管理台将这些请求的成本与毛利显示为「未知」，不再呈现 100% 毛利。
-6. **部署运行时令牌（`internal/deploy`）**。每次 Cloudflare Workers 部署都会保存其所上传版本绑定令牌的哈希（`app_deployments.runtime_token_hash`）。只有新版本验证为线上版本后，应用接受的 Runtime Token 才会切换，因此进行中、失败或冲突的部署不会影响线上应用；验证通过的回滚会恢复被重新激活版本的令牌。`0017` 之前创建的部署没有保存哈希，回滚时保持当前令牌不变，重新部署即可轮换。
+6. **部署运行时令牌（`internal/deploy`）**。每次 Cloudflare Workers 部署都会保存其所上传版本绑定令牌的哈希（`app_deployments.runtime_token_hash`）。只有新版本验证为线上版本后，应用接受的 Runtime Token 才会切换，因此进行中、失败或冲突的部署不会影响线上应用；验证通过的回滚会恢复被重新激活版本的令牌。激活发生在验证之前：如果验证读取失败，系统会重试读取；仍然失败时重新激活此前线上版本，使远端 Worker 与仍在使用的令牌保持一致，再以可重试的提示结束本次部署或回滚。`0017` 之前创建的部署没有保存哈希，回滚时保持当前令牌不变，重新部署即可轮换。
 
 ## 完整验证
 

@@ -29,9 +29,48 @@ var (
 	ErrRollbackVerificationFailed = errors.New("remote cloudflare active version did not match rollback target")
 )
 
+// deployCols lists the columns scanned into AppDeployment.
 const deployCols = `id, app_id, workspace_id, integration_id, worker_name, custom_domain,
 	deployed_url, version_tag, worker_version_id, script_sha256, rollback_from_id,
 	verified_at, status, steps_log, error_message, created_by, created_at, updated_at, runtime_token_hash`
+
+const (
+	verifyActiveAttempts = 3
+	verifyActiveBackoff  = 250 * time.Millisecond
+	restoreTimeout       = 10 * time.Second
+)
+
+// getActiveVersionForVerify reads the remote active Worker deployment, retrying transient read
+// errors so a brief Cloudflare API failure after activation does not decide the outcome.
+func (s *Service) getActiveVersionForVerify(ctx context.Context, accountID, plainToken, workerName string) (ActiveWorkerDeployment, error) {
+	var lastErr error
+	for attempt := 1; attempt <= verifyActiveAttempts; attempt++ {
+		active, err := s.cf.GetActiveWorkerDeployment(ctx, accountID, plainToken, workerName)
+		if err == nil {
+			return active, nil
+		}
+		lastErr = err
+		if attempt == verifyActiveAttempts {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ActiveWorkerDeployment{}, fmt.Errorf("%w (request cancelled while retrying: %v)", lastErr, ctx.Err())
+		case <-time.After(verifyActiveBackoff):
+		}
+	}
+	return ActiveWorkerDeployment{}, fmt.Errorf("%w (after %d attempts)", lastErr, verifyActiveAttempts)
+}
+
+// restoreActiveVersion best-effort re-activates the version that was live before an activation
+// whose verification failed. It uses a detached context so a disconnected client cannot prevent
+// the compensating request. The error reports whether the remote state was restored.
+func (s *Service) restoreActiveVersion(ctx context.Context, accountID, plainToken, workerName, versionID string) error {
+	restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreTimeout)
+	defer cancel()
+	_, err := s.cf.ActivateWorkerVersion(restoreCtx, accountID, plainToken, workerName, versionID)
+	return err
+}
 
 // Integration represents a workspace's Cloudflare deployment integration (token never returned).
 type Integration struct {
@@ -301,6 +340,17 @@ func (s *Service) DeployApp(ctx context.Context, in DeployAppInput) (AppDeployme
 	}
 	appendStep("upload_worker", "ok", "uploaded immutable version "+uploadRes.VersionID)
 
+	// Remember the version currently active remotely so a verification failure after activation
+	// can restore it instead of leaving the remote Worker on a token Core does not accept.
+	var previousVersionID string
+	if err := s.pool.QueryRow(ctx, `
+		SELECT COALESCE(worker_version_id, '') FROM app_deployments
+		WHERE app_id = $1 AND status = 'active' AND id <> $2 AND COALESCE(worker_version_id, '') <> ''
+		ORDER BY updated_at DESC LIMIT 1
+	`, in.AppID, depID).Scan(&previousVersionID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return failDeployment("load_previous_active", fmt.Errorf("load previous active version: %w", err))
+	}
+
 	// Step 3: activate_version
 	if _, err := s.cf.ActivateWorkerVersion(ctx, accountID, plainToken, workerName, uploadRes.VersionID); err != nil {
 		return failDeployment("activate_version", err)
@@ -308,9 +358,20 @@ func (s *Service) DeployApp(ctx context.Context, in DeployAppInput) (AppDeployme
 	appendStep("activate_version", "ok", "activated version "+uploadRes.VersionID)
 
 	// Step 4: verify_active remotely
-	activeDep, err := s.cf.GetActiveWorkerDeployment(ctx, accountID, plainToken, workerName)
+	activeDep, err := s.getActiveVersionForVerify(ctx, accountID, plainToken, workerName)
 	if err != nil {
-		return failDeployment("verify_active", err)
+		// Activation completed but the remote active version could not be read. The Worker may
+		// already serve the new version, whose runtime token Core has not accepted. Restore the
+		// previously active version when one exists; retrying the deployment is always safe.
+		if previousVersionID != "" {
+			if restoreErr := s.restoreActiveVersion(ctx, accountID, plainToken, workerName, previousVersionID); restoreErr != nil {
+				appendStep("restore_previous_active", "failed", restoreErr.Error())
+				return failDeployment("verify_active", fmt.Errorf("%w; remote active version is unverified and restoring previous version %s failed: %v; retry the deployment", err, previousVersionID, restoreErr))
+			}
+			appendStep("restore_previous_active", "ok", "re-activated previous version "+previousVersionID)
+			return failDeployment("verify_active", fmt.Errorf("%w; restored previous active version %s; retry the deployment", err, previousVersionID))
+		}
+		return failDeployment("verify_active", fmt.Errorf("%w; remote active version is unverified; retry the deployment", err))
 	}
 	if activeDep.VersionID != uploadRes.VersionID {
 		return failDeployment("verify_active", fmt.Errorf("expected active version %s, got %s", uploadRes.VersionID, activeDep.VersionID))
@@ -470,13 +531,33 @@ func (s *Service) RollbackDeployment(ctx context.Context, wsID, deploymentID uui
 		return failRollback("rollback_validate", err)
 	}
 
+	// Remember the currently active version so a verification failure after activating the
+	// rollback target can restore it, keeping the remote Worker aligned with the token Core
+	// still accepts.
+	var currentActiveVersionID string
+	if err := s.pool.QueryRow(ctx, `
+		SELECT COALESCE(worker_version_id, '') FROM app_deployments
+		WHERE app_id = $1 AND status = 'active' AND id <> $2 AND COALESCE(worker_version_id, '') <> ''
+		ORDER BY updated_at DESC LIMIT 1
+	`, target.AppID, deploymentID).Scan(&currentActiveVersionID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return failRollback("rollback_verify", fmt.Errorf("load current active version: %w", err))
+	}
+
 	if _, err := s.cf.ActivateWorkerVersion(ctx, accountID, plainToken, target.WorkerName, target.WorkerVersionID); err != nil {
 		return failRollback("rollback_activate", err)
 	}
 	appendStep("rollback_activate", "ok", "activated target version "+target.WorkerVersionID)
 
-	activeDep, err := s.cf.GetActiveWorkerDeployment(ctx, accountID, plainToken, target.WorkerName)
+	activeDep, err := s.getActiveVersionForVerify(ctx, accountID, plainToken, target.WorkerName)
 	if err != nil {
+		if currentActiveVersionID != "" {
+			if restoreErr := s.restoreActiveVersion(ctx, accountID, plainToken, target.WorkerName, currentActiveVersionID); restoreErr != nil {
+				appendStep("rollback_restore_previous", "failed", restoreErr.Error())
+				return failRollback("rollback_verify", fmt.Errorf("%w; remote active version is unverified and restoring active version %s failed: %v; retry the rollback", err, currentActiveVersionID, restoreErr))
+			}
+			appendStep("rollback_restore_previous", "ok", "re-activated active version "+currentActiveVersionID)
+			return failRollback("rollback_verify", fmt.Errorf("%w; restored active version %s; retry the rollback", err, currentActiveVersionID))
+		}
 		return failRollback("rollback_verify", err)
 	}
 	if activeDep.VersionID != target.WorkerVersionID {
