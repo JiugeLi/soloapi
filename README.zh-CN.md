@@ -181,6 +181,8 @@ REDIS_URL=redis://redis:6379/0 docker compose -f deploy/docker-compose.yml --pro
 
 部分退款时，调用 `POST /api/v1/payment/orders/{orderId}/refund`，将 `amount_minor` 设为正整数，单位为订单币种的最小货币单位。例如美元订单传 `200` 表示退 2 美元。**新申请省略金额或传 0 会退还全部剩余可退金额。** 负数返回 HTTP 400。重试时请沿用原 `Idempotency-Key` 和金额。同一键改传不同的正数金额会返回 HTTP 409，请先核对原退款记录再决定是否发起新退款。
 
+如果 Stripe 返回退款成功，但金额或币种与申请不符，SoloAPI 会保留待确认状态（HTTP 202），钱包余额不变。请先在 Stripe 核对原退款，再用 SoloAPI 退款 ID 调用 `POST /api/v1/payment/refunds/{refundId}/reconcile`。金额或币种不符的单笔退款回调也无法完成结算。差异未查清前，请勿另发退款。
+
 ## 为一个模型供应商配置多把密钥
 
 进入 **Admin → Providers**，编辑供应商，添加带名称的上游密钥并保存。更换时可在同一次编辑中添加新密钥，并为旧密钥选择 **Remove on save**。模型和路由继续使用原供应商配置。
