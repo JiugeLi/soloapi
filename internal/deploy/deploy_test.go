@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -1159,4 +1160,192 @@ func reqJSON(t *testing.T, h http.Handler, method, path, token string, headers m
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	return rec
+}
+
+func reqJSONWithContext(t *testing.T, ctx context.Context, h http.Handler, method, path, token string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	var buf bytes.Buffer
+	if body != nil {
+		_ = json.NewEncoder(&buf).Encode(body)
+	}
+	req := httptest.NewRequest(method, path, &buf).WithContext(ctx)
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func (f *verifyFixture) deploymentByTag(t *testing.T, tag string) (deploy.AppDeployment, bool) {
+	t.Helper()
+	rec := reqJSON(t, f.handler, http.MethodGet, "/api/v1/apps/"+f.appID+"/deployments", f.owner, nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list deployments: %d %s", rec.Code, rec.Body.String())
+	}
+	var wrapped struct {
+		Deployments []deploy.AppDeployment `json:"deployments"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &wrapped); err != nil {
+		t.Fatalf("decode deployments: %v", err)
+	}
+	for _, d := range wrapped.Deployments {
+		if d.VersionTag == tag {
+			return d, true
+		}
+	}
+	return deploy.AppDeployment{}, false
+}
+
+func (f *verifyFixture) holdActivation() (gate chan struct{}, hit chan struct{}, stop func()) {
+	gate = make(chan struct{})
+	hit = make(chan struct{}, 1)
+	f.cfState.mu.Lock()
+	f.cfState.activateGate = gate
+	f.cfState.activateHit = hit
+	f.cfState.mu.Unlock()
+	stop = func() {
+		f.cfState.mu.Lock()
+		f.cfState.activateGate = nil
+		f.cfState.activateHit = nil
+		f.cfState.mu.Unlock()
+	}
+	return gate, hit, stop
+}
+
+func TestClientDisconnectDuringDeployFinishesAndReleasesInflightSlot(t *testing.T) {
+	cfSrv, cfState := newMockCloudflareServer(t, "cf-secret-token")
+	f := newVerifyFixture(t, cfSrv.URL, cfState, "disconnectdeploy")
+
+	codeA, depA := f.deploy(t, "v1")
+	if codeA != http.StatusCreated || depA.RuntimeToken == "" {
+		t.Fatalf("deploy A: code=%d token=%q", codeA, depA.RuntimeToken)
+	}
+
+	gate, hit, stopGate := f.holdActivation()
+	defer stopGate()
+
+	reqCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var rec *httptest.ResponseRecorder
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		rec = reqJSONWithContext(t, reqCtx, f.handler, http.MethodPost, "/api/v1/apps/"+f.appID+"/deployments", f.owner, map[string]any{
+			"integration_id": f.intID,
+			"worker_name":    "verifyworker",
+			"version_tag":    "v2",
+			"worker_script":  `export default { fetch: () => new Response("v2") }`,
+		})
+	}()
+	select {
+	case <-hit:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the activation request")
+	}
+	// The client disconnects while the activation request is in flight.
+	cancel()
+	close(gate)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("deployment did not finish after the client disconnected")
+	}
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("disconnected deployment response: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var created deploy.AppDeployment
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode deployment response: %v", err)
+	}
+	if created.RuntimeToken == "" {
+		t.Fatal("disconnected deployment did not return its runtime token")
+	}
+
+	depB, ok := f.deploymentByTag(t, "v2")
+	if !ok {
+		t.Fatal("deployment v2 was not recorded")
+	}
+	if depB.Status == "running" {
+		t.Fatalf("client disconnect left the deployment row running and blocking later deploys: %+v", depB)
+	}
+	if depB.Status != "active" {
+		t.Fatalf("expected the disconnected deployment to finish as active, got %s (%s)", depB.Status, depB.ErrorMessage)
+	}
+	if v := f.liveVersion(); v != depB.WorkerVersionID {
+		t.Fatalf("remote active version %s does not match recorded deployment %s", v, depB.WorkerVersionID)
+	}
+	if st := f.runtimeStatus(t, created.RuntimeToken); st != http.StatusOK {
+		t.Fatalf("expected the finished deployment token to be accepted, got %d", st)
+	}
+
+	codeC, depC := f.deploy(t, "v3")
+	if codeC != http.StatusCreated || depC.RuntimeToken == "" {
+		t.Fatalf("follow-up deploy after disconnect: code=%d token=%q", codeC, depC.RuntimeToken)
+	}
+	if v := f.liveVersion(); v != depC.WorkerVersionID {
+		t.Fatalf("follow-up deploy did not become the live version, got %s", v)
+	}
+	if st := f.runtimeStatus(t, depC.RuntimeToken); st != http.StatusOK {
+		t.Fatalf("expected follow-up deployment token accepted, got %d", st)
+	}
+}
+
+func TestClientDisconnectDuringRollbackFinishes(t *testing.T) {
+	cfSrv, cfState := newMockCloudflareServer(t, "cf-secret-token")
+	f := newVerifyFixture(t, cfSrv.URL, cfState, "disconnectrollback")
+
+	_, depA := f.deploy(t, "v1")
+	codeB, depB := f.deploy(t, "v2")
+	if codeB != http.StatusCreated || depB.RuntimeToken == "" || f.liveVersion() != depB.WorkerVersionID {
+		t.Fatalf("setup deploy B failed: code=%d token=%q live=%s", codeB, depB.RuntimeToken, f.liveVersion())
+	}
+
+	gate, hit, stopGate := f.holdActivation()
+	defer stopGate()
+
+	reqCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = reqJSONWithContext(t, reqCtx, f.handler, http.MethodPost, "/api/v1/deployments/"+depA.ID.String()+"/rollback", f.owner, nil)
+	}()
+	select {
+	case <-hit:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the rollback activation request")
+	}
+	cancel()
+	close(gate)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("rollback did not finish after the client disconnected")
+	}
+
+	got, ok := f.deploymentByTag(t, "v1")
+	if !ok {
+		t.Fatal("rollback target v1 was not recorded")
+	}
+	if got.Status == "rolling_back" {
+		t.Fatalf("client disconnect left the rollback stuck in rolling_back and blocking later deploys: %+v", got)
+	}
+	if got.Status != "active" {
+		t.Fatalf("expected rollback target to become active, got %s (%s)", got.Status, got.ErrorMessage)
+	}
+	prev, ok := f.deploymentByTag(t, "v2")
+	if !ok || prev.Status != "rolled_back" {
+		t.Fatalf("expected previous deployment v2 to be rolled_back, got %+v (found=%v)", prev, ok)
+	}
+	if v := f.liveVersion(); v != depA.WorkerVersionID {
+		t.Fatalf("remote active version %s does not match rollback target %s", v, depA.WorkerVersionID)
+	}
+	if st := f.runtimeStatus(t, depA.RuntimeToken); st != http.StatusOK {
+		t.Fatalf("expected rolled-back token A accepted, got %d", st)
+	}
+	if st := f.runtimeStatus(t, depB.RuntimeToken); st != http.StatusUnauthorized {
+		t.Fatalf("expected superseded token B rejected, got %d", st)
+	}
 }

@@ -38,7 +38,20 @@ const (
 	verifyActiveAttempts = 3
 	verifyActiveBackoff  = 250 * time.Millisecond
 	restoreTimeout       = 10 * time.Second
+	// operationTimeout bounds a deployment or rollback after its in-flight row is committed.
+	// The operation is detached from the request context so a client disconnect cannot leave
+	// the row stuck in running/rolling_back and block every later deploy with a conflict.
+	operationTimeout = 5 * time.Minute
+	// statusWriteTimeout bounds terminal status writes so a failed or timed-out operation still
+	// records its outcome even after the operation context itself has ended.
+	statusWriteTimeout = 15 * time.Second
 )
+
+// detachedWriteContext returns a bounded context that is not cancelled when the caller or the
+// operation context ends, so terminal deployment state is still persisted.
+func detachedWriteContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), statusWriteTimeout)
+}
 
 // getActiveVersionForVerify reads the remote active Worker deployment, retrying transient read
 // errors so a brief Cloudflare API failure after activation does not decide the outcome.
@@ -276,7 +289,11 @@ func (s *Service) DeployApp(ctx context.Context, in DeployAppInput) (AppDeployme
 	tokenHash := crypto.HashToken(runtimeToken)
 
 	depID := uuid.New()
-	_, err = s.pool.Exec(ctx, `
+	// Create the in-flight row on a context detached from request cancellation: a client that
+	// disconnects while the INSERT is in flight must not leave an orphaned running row either.
+	insertCtx, cancelInsert := detachedWriteContext(ctx)
+	defer cancelInsert()
+	_, err = s.pool.Exec(insertCtx, `
 		INSERT INTO app_deployments (
 			id, app_id, workspace_id, integration_id, worker_name, custom_domain, version_tag,
 			script_sha256, script_content, status, created_by, runtime_token_hash
@@ -290,6 +307,12 @@ func (s *Service) DeployApp(ctx context.Context, in DeployAppInput) (AppDeployme
 		return AppDeployment{}, fmt.Errorf("create deployment row: %w", err)
 	}
 
+	// Once the running row is committed the deployment is a durable remote operation. Detach
+	// it from the client request so a disconnect cannot abandon it half-applied or leave the
+	// row holding the per-App in-flight slot.
+	opCtx, cancelOp := context.WithTimeout(context.WithoutCancel(ctx), operationTimeout)
+	defer cancelOp()
+
 	var steps []StepLog
 	appendStep := func(step, status, msg string) {
 		steps = append(steps, StepLog{
@@ -302,23 +325,25 @@ func (s *Service) DeployApp(ctx context.Context, in DeployAppInput) (AppDeployme
 	failDeployment := func(step string, stepErr error) (AppDeployment, error) {
 		appendStep(step, "failed", stepErr.Error())
 		stepsBytes, _ := json.Marshal(steps)
-		_, _ = s.pool.Exec(ctx, `
+		writeCtx, cancelWrite := detachedWriteContext(opCtx)
+		defer cancelWrite()
+		_, _ = s.pool.Exec(writeCtx, `
 			UPDATE app_deployments
 			SET status = 'failed', steps_log = $2, error_message = $3, updated_at = NOW()
 			WHERE id = $1
 		`, depID, stepsBytes, stepErr.Error())
-		dep, _ := s.getDeployment(ctx, depID)
+		dep, _ := s.getDeployment(writeCtx, depID)
 		return dep, stepErr
 	}
 
 	// Step 1: validate
-	if err := s.cf.VerifyToken(ctx, accountID, plainToken); err != nil {
+	if err := s.cf.VerifyToken(opCtx, accountID, plainToken); err != nil {
 		return failDeployment("validate", err)
 	}
 	appendStep("validate", "ok", "cloudflare account and token verified")
 
 	// Step 2: upload_worker version
-	uploadRes, err := s.cf.UploadWorker(ctx, UploadWorkerInput{
+	uploadRes, err := s.cf.UploadWorker(opCtx, UploadWorkerInput{
 		AccountID:    accountID,
 		APIToken:     plainToken,
 		WorkerName:   workerName,
@@ -333,7 +358,7 @@ func (s *Service) DeployApp(ctx context.Context, in DeployAppInput) (AppDeployme
 	if err != nil {
 		return failDeployment("upload_worker", err)
 	}
-	if _, err := s.pool.Exec(ctx, `
+	if _, err := s.pool.Exec(opCtx, `
 		UPDATE app_deployments SET worker_version_id = $2, updated_at = NOW() WHERE id = $1
 	`, depID, uploadRes.VersionID); err != nil {
 		return failDeployment("upload_worker", err)
@@ -343,7 +368,7 @@ func (s *Service) DeployApp(ctx context.Context, in DeployAppInput) (AppDeployme
 	// Remember the version currently active remotely so a verification failure after activation
 	// can restore it instead of leaving the remote Worker on a token Core does not accept.
 	var previousVersionID string
-	if err := s.pool.QueryRow(ctx, `
+	if err := s.pool.QueryRow(opCtx, `
 		SELECT COALESCE(worker_version_id, '') FROM app_deployments
 		WHERE app_id = $1 AND status = 'active' AND id <> $2 AND COALESCE(worker_version_id, '') <> ''
 		ORDER BY updated_at DESC LIMIT 1
@@ -352,19 +377,19 @@ func (s *Service) DeployApp(ctx context.Context, in DeployAppInput) (AppDeployme
 	}
 
 	// Step 3: activate_version
-	if _, err := s.cf.ActivateWorkerVersion(ctx, accountID, plainToken, workerName, uploadRes.VersionID); err != nil {
+	if _, err := s.cf.ActivateWorkerVersion(opCtx, accountID, plainToken, workerName, uploadRes.VersionID); err != nil {
 		return failDeployment("activate_version", err)
 	}
 	appendStep("activate_version", "ok", "activated version "+uploadRes.VersionID)
 
 	// Step 4: verify_active remotely
-	activeDep, err := s.getActiveVersionForVerify(ctx, accountID, plainToken, workerName)
+	activeDep, err := s.getActiveVersionForVerify(opCtx, accountID, plainToken, workerName)
 	if err != nil {
 		// Activation completed but the remote active version could not be read. The Worker may
 		// already serve the new version, whose runtime token Core has not accepted. Restore the
 		// previously active version when one exists; retrying the deployment is always safe.
 		if previousVersionID != "" {
-			if restoreErr := s.restoreActiveVersion(ctx, accountID, plainToken, workerName, previousVersionID); restoreErr != nil {
+			if restoreErr := s.restoreActiveVersion(opCtx, accountID, plainToken, workerName, previousVersionID); restoreErr != nil {
 				appendStep("restore_previous_active", "failed", restoreErr.Error())
 				return failDeployment("verify_active", fmt.Errorf("%w; remote active version is unverified and restoring previous version %s failed: %v; retry the deployment", err, previousVersionID, restoreErr))
 			}
@@ -381,7 +406,7 @@ func (s *Service) DeployApp(ctx context.Context, in DeployAppInput) (AppDeployme
 	// App's accepted runtime token. Persisting it here, before optional domain binding, keeps
 	// the live worker authenticated if bind_domain fails. Failures before this point leave
 	// apps.runtime_token_hash on the previously live deployment.
-	if _, err := s.pool.Exec(ctx, `
+	if _, err := s.pool.Exec(opCtx, `
 		UPDATE apps SET runtime_token_hash = $2, updated_at = NOW() WHERE id = $1
 	`, in.AppID, tokenHash); err != nil {
 		return failDeployment("verify_active", fmt.Errorf("activate runtime token: %w", err))
@@ -390,7 +415,7 @@ func (s *Service) DeployApp(ctx context.Context, in DeployAppInput) (AppDeployme
 	// Step 5: bind_domain (optional)
 	deployedURL := fmt.Sprintf("https://%s.workers.dev", workerName)
 	if customDomain != "" {
-		if err := s.cf.BindCustomDomain(ctx, accountID, plainToken, workerName, customDomain); err != nil {
+		if err := s.cf.BindCustomDomain(opCtx, accountID, plainToken, workerName, customDomain); err != nil {
 			return failDeployment("bind_domain", err)
 		}
 		deployedURL = "https://" + customDomain
@@ -398,15 +423,17 @@ func (s *Service) DeployApp(ctx context.Context, in DeployAppInput) (AppDeployme
 	}
 
 	stepsBytes, _ := json.Marshal(steps)
-	err = db.WithTx(ctx, s.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `
+	statusCtx, cancelStatus := detachedWriteContext(opCtx)
+	defer cancelStatus()
+	err = db.WithTx(statusCtx, s.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(statusCtx, `
 			UPDATE app_deployments
 			SET status = 'rolled_back', updated_at = NOW()
 			WHERE app_id = $1 AND status = 'active' AND id <> $2
 		`, in.AppID, depID); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `
+		if _, err := tx.Exec(statusCtx, `
 			UPDATE app_deployments
 			SET status = 'active', deployed_url = $2, steps_log = $3, verified_at = NOW(), error_message = '', updated_at = NOW()
 			WHERE id = $1
@@ -419,7 +446,7 @@ func (s *Service) DeployApp(ctx context.Context, in DeployAppInput) (AppDeployme
 		return AppDeployment{}, err
 	}
 
-	dep, err := s.getDeployment(ctx, depID)
+	dep, err := s.getDeployment(statusCtx, depID)
 	if err != nil {
 		return AppDeployment{}, err
 	}
@@ -456,8 +483,12 @@ func (s *Service) ListAppDeployments(ctx context.Context, appID uuid.UUID) ([]Ap
 // active version matches the target deployment's version ID, and only then updates PostgreSQL.
 func (s *Service) RollbackDeployment(ctx context.Context, wsID, deploymentID uuid.UUID) (AppDeployment, error) {
 	var target AppDeployment
-	err := db.WithTx(ctx, s.pool, func(tx pgx.Tx) error {
-		row := tx.QueryRow(ctx, `
+	// Claim the in-flight slot on a bounded context detached from request cancellation so a
+	// disconnect cannot commit rolling_back without the rest of the rollback running.
+	startCtx, cancelStart := detachedWriteContext(ctx)
+	defer cancelStart()
+	err := db.WithTx(startCtx, s.pool, func(tx pgx.Tx) error {
+		row := tx.QueryRow(startCtx, `
 			SELECT `+deployCols+` FROM app_deployments WHERE id = $1 FOR UPDATE
 		`, deploymentID)
 		dep, err := scanDeployment(row)
@@ -484,7 +515,7 @@ func (s *Service) RollbackDeployment(ctx context.Context, wsID, deploymentID uui
 		}
 
 		// Acquire per-app inflight lock via unique partial index and 'rolling_back' state.
-		if _, err := tx.Exec(ctx, `
+		if _, err := tx.Exec(startCtx, `
 			UPDATE app_deployments SET status = 'rolling_back', updated_at = NOW() WHERE id = $1
 		`, deploymentID); err != nil {
 			var pgErr *pgconn.PgError
@@ -501,6 +532,11 @@ func (s *Service) RollbackDeployment(ctx context.Context, wsID, deploymentID uui
 		return AppDeployment{}, err
 	}
 
+	// Same as DeployApp: once the rolling_back row is committed, a client disconnect must not
+	// abandon the remote rollback or leave the per-App in-flight slot held forever.
+	opCtx, cancelOp := context.WithTimeout(context.WithoutCancel(ctx), operationTimeout)
+	defer cancelOp()
+
 	steps := append([]StepLog{}, target.StepsLog...)
 	appendStep := func(step, status, msg string) {
 		steps = append(steps, StepLog{
@@ -513,21 +549,23 @@ func (s *Service) RollbackDeployment(ctx context.Context, wsID, deploymentID uui
 	failRollback := func(step string, stepErr error) (AppDeployment, error) {
 		appendStep(step, "failed", stepErr.Error())
 		stepsBytes, _ := json.Marshal(steps)
+		writeCtx, cancelWrite := detachedWriteContext(opCtx)
+		defer cancelWrite()
 		// Revert target back to 'rolled_back' and preserve the active row unchanged.
-		_, _ = s.pool.Exec(ctx, `
+		_, _ = s.pool.Exec(writeCtx, `
 			UPDATE app_deployments
 			SET status = 'rolled_back', steps_log = $2, error_message = $3, updated_at = NOW()
 			WHERE id = $1 AND status = 'rolling_back'
 		`, deploymentID, stepsBytes, stepErr.Error())
-		dep, _ := s.getDeployment(ctx, deploymentID)
+		dep, _ := s.getDeployment(writeCtx, deploymentID)
 		return dep, stepErr
 	}
 
-	accountID, plainToken, err := s.loadIntegrationToken(ctx, target.WorkspaceID, *target.IntegrationID)
+	accountID, plainToken, err := s.loadIntegrationToken(opCtx, target.WorkspaceID, *target.IntegrationID)
 	if err != nil {
 		return failRollback("rollback_auth", err)
 	}
-	if err := s.cf.VerifyToken(ctx, accountID, plainToken); err != nil {
+	if err := s.cf.VerifyToken(opCtx, accountID, plainToken); err != nil {
 		return failRollback("rollback_validate", err)
 	}
 
@@ -535,7 +573,7 @@ func (s *Service) RollbackDeployment(ctx context.Context, wsID, deploymentID uui
 	// rollback target can restore it, keeping the remote Worker aligned with the token Core
 	// still accepts.
 	var currentActiveVersionID string
-	if err := s.pool.QueryRow(ctx, `
+	if err := s.pool.QueryRow(opCtx, `
 		SELECT COALESCE(worker_version_id, '') FROM app_deployments
 		WHERE app_id = $1 AND status = 'active' AND id <> $2 AND COALESCE(worker_version_id, '') <> ''
 		ORDER BY updated_at DESC LIMIT 1
@@ -543,15 +581,15 @@ func (s *Service) RollbackDeployment(ctx context.Context, wsID, deploymentID uui
 		return failRollback("rollback_verify", fmt.Errorf("load current active version: %w", err))
 	}
 
-	if _, err := s.cf.ActivateWorkerVersion(ctx, accountID, plainToken, target.WorkerName, target.WorkerVersionID); err != nil {
+	if _, err := s.cf.ActivateWorkerVersion(opCtx, accountID, plainToken, target.WorkerName, target.WorkerVersionID); err != nil {
 		return failRollback("rollback_activate", err)
 	}
 	appendStep("rollback_activate", "ok", "activated target version "+target.WorkerVersionID)
 
-	activeDep, err := s.getActiveVersionForVerify(ctx, accountID, plainToken, target.WorkerName)
+	activeDep, err := s.getActiveVersionForVerify(opCtx, accountID, plainToken, target.WorkerName)
 	if err != nil {
 		if currentActiveVersionID != "" {
-			if restoreErr := s.restoreActiveVersion(ctx, accountID, plainToken, target.WorkerName, currentActiveVersionID); restoreErr != nil {
+			if restoreErr := s.restoreActiveVersion(opCtx, accountID, plainToken, target.WorkerName, currentActiveVersionID); restoreErr != nil {
 				appendStep("rollback_restore_previous", "failed", restoreErr.Error())
 				return failRollback("rollback_verify", fmt.Errorf("%w; remote active version is unverified and restoring active version %s failed: %v; retry the rollback", err, currentActiveVersionID, restoreErr))
 			}
@@ -566,17 +604,19 @@ func (s *Service) RollbackDeployment(ctx context.Context, wsID, deploymentID uui
 	appendStep("rollback_verify", "ok", "verified remote active version "+activeDep.VersionID)
 
 	if target.CustomDomain != "" {
-		if err := s.cf.BindCustomDomain(ctx, accountID, plainToken, target.WorkerName, target.CustomDomain); err != nil {
+		if err := s.cf.BindCustomDomain(opCtx, accountID, plainToken, target.WorkerName, target.CustomDomain); err != nil {
 			return failRollback("rollback_bind_domain", err)
 		}
 		appendStep("rollback_bind_domain", "ok", "verified custom domain "+target.CustomDomain)
 	}
 
 	stepsBytes, _ := json.Marshal(steps)
-	err = db.WithTx(ctx, s.pool, func(tx pgx.Tx) error {
+	statusCtx, cancelStatus := detachedWriteContext(opCtx)
+	defer cancelStatus()
+	err = db.WithTx(statusCtx, s.pool, func(tx pgx.Tx) error {
 		var prevActiveID *uuid.UUID
 		var currentActive uuid.UUID
-		scanErr := tx.QueryRow(ctx, `
+		scanErr := tx.QueryRow(statusCtx, `
 			SELECT id FROM app_deployments
 			WHERE app_id = $1 AND status = 'active' AND id <> $2
 			ORDER BY updated_at DESC LIMIT 1
@@ -588,13 +628,13 @@ func (s *Service) RollbackDeployment(ctx context.Context, wsID, deploymentID uui
 			return scanErr
 		}
 
-		if _, err := tx.Exec(ctx, `
+		if _, err := tx.Exec(statusCtx, `
 			UPDATE app_deployments SET status = 'rolled_back', updated_at = NOW()
 			WHERE app_id = $1 AND status = 'active' AND id <> $2
 		`, target.AppID, deploymentID); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `
+		if _, err := tx.Exec(statusCtx, `
 			UPDATE app_deployments
 			SET status = 'active', rollback_from_id = $2, verified_at = NOW(),
 				steps_log = $3, error_message = '', updated_at = NOW()
@@ -606,7 +646,7 @@ func (s *Service) RollbackDeployment(ctx context.Context, wsID, deploymentID uui
 		// that token as the App's accepted runtime token. Deployments recorded before
 		// migration 0017 have no stored hash and leave the current token in place.
 		if target.runtimeTokenHash != "" {
-			if _, err := tx.Exec(ctx, `
+			if _, err := tx.Exec(statusCtx, `
 				UPDATE apps SET runtime_token_hash = $2, updated_at = NOW() WHERE id = $1
 			`, target.AppID, target.runtimeTokenHash); err != nil {
 				return err
@@ -617,7 +657,7 @@ func (s *Service) RollbackDeployment(ctx context.Context, wsID, deploymentID uui
 	if err != nil {
 		return AppDeployment{}, err
 	}
-	return s.getDeployment(ctx, deploymentID)
+	return s.getDeployment(statusCtx, deploymentID)
 }
 
 func (s *Service) getDeployment(ctx context.Context, depID uuid.UUID) (AppDeployment, error) {
