@@ -45,7 +45,55 @@ const (
 	// statusWriteTimeout bounds terminal status writes so a failed or timed-out operation still
 	// records its outcome even after the operation context itself has ended.
 	statusWriteTimeout = 15 * time.Second
+	// inflightStaleAfter is how old an in-flight row must be before it can be reclaimed.
+	// Deployments and rollbacks are bounded by operationTimeout once their row is committed
+	// and refresh updated_at as they progress, so a row still running/rolling_back after
+	// this window cannot belong to a live operation. Without this bound, a row orphaned by
+	// a crash or a failed terminal status write would permanently block the App's later
+	// deployments and rollbacks on the one-inflight-per-App index.
+	inflightStaleAfter = operationTimeout + time.Minute
 )
+
+type sqlExecer interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+}
+
+// recoverStaleInflight marks orphaned in-flight rows as terminal so the
+// one-inflight-per-App index stops rejecting later deployments and rollbacks. A stale
+// running deployment becomes failed; a stale rolling_back rollback returns to its
+// pre-claim rolled_back state. Both carry a retry instruction. A nil appID sweeps
+// every App. Rows younger than inflightStaleAfter are never touched.
+func recoverStaleInflight(ctx context.Context, q sqlExecer, appID *uuid.UUID) (int64, error) {
+	var appParam any
+	if appID != nil {
+		appParam = *appID
+	}
+	tag, err := q.Exec(ctx, `
+		UPDATE app_deployments
+		SET status = CASE WHEN status = 'rolling_back' THEN 'rolled_back' ELSE 'failed' END,
+			error_message = CASE WHEN status = 'rolling_back'
+				THEN 'rollback was interrupted before completion; retry the rollback'
+				ELSE 'deployment was interrupted before completion; retry the deployment' END,
+			updated_at = NOW()
+		WHERE status IN ('running', 'rolling_back')
+		  AND updated_at < NOW() - $1::int * interval '1 second'
+		  AND ($2::uuid IS NULL OR app_id = $2::uuid)
+	`, int(inflightStaleAfter/time.Second), appParam)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
+// RecoverStaleInflight sweeps interrupted deployment and rollback rows at server startup
+// so an App left blocked by a crashed process accepts new deploys or rollbacks without
+// manual SQL. It is safe to run alongside live requests and across instances because it
+// only reclaims rows older than the bounded operation window.
+func (s *Service) RecoverStaleInflight(ctx context.Context) (int64, error) {
+	sweepCtx, cancel := context.WithTimeout(ctx, statusWriteTimeout)
+	defer cancel()
+	return recoverStaleInflight(sweepCtx, s.pool, nil)
+}
 
 // detachedWriteContext returns a bounded context that is not cancelled when the caller or the
 // operation context ends, so terminal deployment state is still persisted.
@@ -293,6 +341,11 @@ func (s *Service) DeployApp(ctx context.Context, in DeployAppInput) (AppDeployme
 	// disconnects while the INSERT is in flight must not leave an orphaned running row either.
 	insertCtx, cancelInsert := detachedWriteContext(ctx)
 	defer cancelInsert()
+	// Release rows orphaned by an earlier crash or failed terminal write before inserting,
+	// otherwise the one-inflight-per-App index would reject this deploy forever.
+	if _, err := recoverStaleInflight(insertCtx, s.pool, &in.AppID); err != nil {
+		return AppDeployment{}, fmt.Errorf("recover stale deployments: %w", err)
+	}
 	_, err = s.pool.Exec(insertCtx, `
 		INSERT INTO app_deployments (
 			id, app_id, workspace_id, integration_id, worker_name, custom_domain, version_tag,
@@ -488,6 +541,20 @@ func (s *Service) RollbackDeployment(ctx context.Context, wsID, deploymentID uui
 	startCtx, cancelStart := detachedWriteContext(ctx)
 	defer cancelStart()
 	err := db.WithTx(startCtx, s.pool, func(tx pgx.Tx) error {
+		var appID uuid.UUID
+		if err := tx.QueryRow(startCtx, `
+			SELECT app_id FROM app_deployments WHERE id = $1
+		`, deploymentID).Scan(&appID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrDeploymentNotFound
+			}
+			return err
+		}
+		// Reclaim an orphaned in-flight row for this App before checking the target's
+		// status, so a rollback interrupted by a crash does not block retrying it.
+		if _, err := recoverStaleInflight(startCtx, tx, &appID); err != nil {
+			return err
+		}
 		row := tx.QueryRow(startCtx, `
 			SELECT `+deployCols+` FROM app_deployments WHERE id = $1 FOR UPDATE
 		`, deploymentID)

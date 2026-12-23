@@ -927,6 +927,7 @@ func TestDeploymentRuntimeTokenSurvivesFailureAndRestoresOnRollback(t *testing.T
 
 type verifyFixture struct {
 	handler http.Handler
+	pool    *pgxpool.Pool
 	cfState *mockCFState
 	appID   string
 	intID   string
@@ -935,7 +936,7 @@ type verifyFixture struct {
 
 func newVerifyFixture(t *testing.T, cfURL string, cfState *mockCFState, slug string) *verifyFixture {
 	t.Helper()
-	r, _, authSvc, _ := setupDeployRouter(t, cfURL)
+	r, pool, authSvc, _ := setupDeployRouter(t, cfURL)
 	initRes, err := authSvc.SetupInit(context.Background(), auth.SetupInitInput{
 		WorkspaceName: "Verify " + slug,
 		WorkspaceSlug: slug + "-ws",
@@ -970,7 +971,7 @@ func newVerifyFixture(t *testing.T, cfURL string, cfState *mockCFState, slug str
 	}
 	_ = json.Unmarshal(intRec.Body.Bytes(), &integ)
 
-	return &verifyFixture{handler: r, cfState: cfState, appID: app.ID, intID: integ.ID, owner: initRes.Token}
+	return &verifyFixture{handler: r, pool: pool, cfState: cfState, appID: app.ID, intID: integ.ID, owner: initRes.Token}
 }
 
 func (f *verifyFixture) deploy(t *testing.T, tag string) (int, deploy.AppDeployment) {
@@ -1347,5 +1348,161 @@ func TestClientDisconnectDuringRollbackFinishes(t *testing.T) {
 	}
 	if st := f.runtimeStatus(t, depB.RuntimeToken); st != http.StatusUnauthorized {
 		t.Fatalf("expected superseded token B rejected, got %d", st)
+	}
+}
+
+// insertStaleInflightRow simulates a deployment row left in an in-flight state by a
+// crashed process or a failed terminal status write: the row was committed, never
+// reached a terminal state, and its updated_at predates the bounded operation window.
+func (f *verifyFixture) insertStaleInflightRow(t *testing.T, status, tag string, age time.Duration) uuid.UUID {
+	t.Helper()
+	id := uuid.New()
+	if _, err := f.pool.Exec(context.Background(), `
+		INSERT INTO app_deployments (
+			id, app_id, workspace_id, integration_id, worker_name, version_tag,
+			script_sha256, script_content, status, error_message, runtime_token_hash, updated_at
+		)
+		SELECT $1, $2, workspace_id, $3, 'verifyworker', $4, 'sha', 'script', $5, '', '', NOW() - $6 * interval '1 second'
+		FROM apps WHERE id = $2
+	`, id, f.appID, f.intID, tag, status, int(age/time.Second)); err != nil {
+		t.Fatalf("insert stale %s deployment row: %v", status, err)
+	}
+	return id
+}
+
+func (f *verifyFixture) deploymentRow(t *testing.T, id uuid.UUID) (status, errMsg string) {
+	t.Helper()
+	if err := f.pool.QueryRow(context.Background(), `
+		SELECT status, error_message FROM app_deployments WHERE id = $1
+	`, id).Scan(&status, &errMsg); err != nil {
+		t.Fatalf("read deployment row: %v", err)
+	}
+	return status, errMsg
+}
+
+func TestStaleInflightDeployRowRecoversOnNextDeploy(t *testing.T) {
+	cfSrv, cfState := newMockCloudflareServer(t, "cf-secret-token")
+	f := newVerifyFixture(t, cfSrv.URL, cfState, "staledeploy")
+
+	_, depA := f.deploy(t, "v1")
+	if depA.Status != "active" {
+		t.Fatalf("setup deploy v1 failed: %+v", depA)
+	}
+
+	// A deploy that died mid-flight leaves its running row behind, holding the
+	// one-inflight-per-App index that blocks every later deployment.
+	staleID := f.insertStaleInflightRow(t, "running", "crashed", 10*time.Minute)
+
+	codeB, depB := f.deploy(t, "v2")
+	if codeB != http.StatusCreated || depB.Status != "active" {
+		t.Fatalf("deploy after a crashed deployment: code=%d status=%s err=%s", codeB, depB.Status, depB.ErrorMessage)
+	}
+	staleStatus, staleErr := f.deploymentRow(t, staleID)
+	if staleStatus != "failed" || !strings.Contains(staleErr, "retry the deployment") {
+		t.Fatalf("expected stale running row to be marked failed with a retry instruction, got status=%s error=%q", staleStatus, staleErr)
+	}
+	if v := f.liveVersion(); v != depB.WorkerVersionID {
+		t.Fatalf("remote active version %s does not match the follow-up deployment %s", v, depB.WorkerVersionID)
+	}
+	if st := f.runtimeStatus(t, depB.RuntimeToken); st != http.StatusOK {
+		t.Fatalf("expected the recovered deployment token to be accepted, got %d", st)
+	}
+	if st := f.runtimeStatus(t, depA.RuntimeToken); st != http.StatusUnauthorized {
+		t.Fatalf("expected superseded token A rejected, got %d", st)
+	}
+
+	// Negative case: a fresh in-flight row committed by another operation must still
+	// reject a concurrent deployment instead of being reaped.
+	freshID := f.insertStaleInflightRow(t, "running", "concurrent", 0)
+	if codeC, _ := f.deploy(t, "v3"); codeC != http.StatusConflict {
+		t.Fatalf("deploy during a live in-flight deployment: expected 409, got %d", codeC)
+	}
+	if status, _ := f.deploymentRow(t, freshID); status != "running" {
+		t.Fatalf("live in-flight row must not be reaped, got status=%s", status)
+	}
+}
+
+func TestStaleRollingBackRowRecoversOnNextRollback(t *testing.T) {
+	cfSrv, cfState := newMockCloudflareServer(t, "cf-secret-token")
+	f := newVerifyFixture(t, cfSrv.URL, cfState, "stalerollback")
+
+	_, depA := f.deploy(t, "v1")
+	codeB, depB := f.deploy(t, "v2")
+	if codeB != http.StatusCreated || depB.Status != "active" {
+		t.Fatalf("setup deploy v2 failed: code=%d %+v", codeB, depB)
+	}
+
+	// Simulate a process crash mid-rollback of v1 after the rolling_back claim committed.
+	if _, err := f.pool.Exec(context.Background(), `
+		UPDATE app_deployments SET status = 'rolling_back', updated_at = NOW() - interval '10 minutes' WHERE id = $1
+	`, depA.ID); err != nil {
+		t.Fatalf("mark rollback target rolling_back: %v", err)
+	}
+
+	code, got := f.rollback(t, depA.ID)
+	if code != http.StatusOK || got.Status != "active" {
+		t.Fatalf("rollback after a crashed rollback: code=%d status=%s err=%s", code, got.Status, got.ErrorMessage)
+	}
+	if v := f.liveVersion(); v != depA.WorkerVersionID {
+		t.Fatalf("remote active version %s does not match rollback target %s", v, depA.WorkerVersionID)
+	}
+	if st := f.runtimeStatus(t, depA.RuntimeToken); st != http.StatusOK {
+		t.Fatalf("expected rolled-back token A accepted, got %d", st)
+	}
+	prev, ok := f.deploymentByTag(t, "v2")
+	if !ok || prev.Status != "rolled_back" {
+		t.Fatalf("expected v2 rolled_back after the recovered rollback, got %+v (found=%v)", prev, ok)
+	}
+
+	// Negative case: a fresh rolling_back claim must still block another rollback.
+	if _, err := f.pool.Exec(context.Background(), `
+		UPDATE app_deployments SET status = 'rolling_back', updated_at = NOW() WHERE id = $1
+	`, depB.ID); err != nil {
+		t.Fatalf("mark v2 rolling_back: %v", err)
+	}
+	if code2, _ := f.rollback(t, depB.ID); code2 != http.StatusConflict {
+		t.Fatalf("rollback during a live in-flight rollback: expected 409, got %d", code2)
+	}
+	if status, _ := f.deploymentRow(t, depB.ID); status != "rolling_back" {
+		t.Fatalf("live in-flight row must not be reaped, got status=%s", status)
+	}
+}
+
+func TestRecoverStaleInflightSweepsOrphanedRows(t *testing.T) {
+	cfSrv, cfState := newMockCloudflareServer(t, "cf-secret-token")
+	f := newVerifyFixture(t, cfSrv.URL, cfState, "sweepstale")
+
+	svc := deploy.NewService(f.pool, testMasterKey, "https://soloapi.example.com", deploy.NewHTTPCloudflareClient(cfSrv.URL))
+	ctx := context.Background()
+
+	staleRun := f.insertStaleInflightRow(t, "running", "crashed-deploy", 10*time.Minute)
+	n, err := svc.RecoverStaleInflight(ctx)
+	if err != nil || n != 1 {
+		t.Fatalf("RecoverStaleInflight running sweep: n=%d err=%v", n, err)
+	}
+	status, msg := f.deploymentRow(t, staleRun)
+	if status != "failed" || !strings.Contains(msg, "retry the deployment") {
+		t.Fatalf("expected stale running row failed with retry instruction, got status=%s error=%q", status, msg)
+	}
+	if n, err := svc.RecoverStaleInflight(ctx); err != nil || n != 0 {
+		t.Fatalf("repeated sweep must be a no-op: n=%d err=%v", n, err)
+	}
+
+	staleRB := f.insertStaleInflightRow(t, "rolling_back", "crashed-rollback", 10*time.Minute)
+	n, err = svc.RecoverStaleInflight(ctx)
+	if err != nil || n != 1 {
+		t.Fatalf("RecoverStaleInflight rollback sweep: n=%d err=%v", n, err)
+	}
+	status, msg = f.deploymentRow(t, staleRB)
+	if status != "rolled_back" || !strings.Contains(msg, "retry the rollback") {
+		t.Fatalf("expected stale rolling_back row returned to rolled_back, got status=%s error=%q", status, msg)
+	}
+
+	fresh := f.insertStaleInflightRow(t, "running", "concurrent", 0)
+	if n, err := svc.RecoverStaleInflight(ctx); err != nil || n != 0 {
+		t.Fatalf("sweep must not touch a live in-flight row: n=%d err=%v", n, err)
+	}
+	if status, _ := f.deploymentRow(t, fresh); status != "running" {
+		t.Fatalf("live in-flight row must not be reaped, got status=%s", status)
 	}
 }
