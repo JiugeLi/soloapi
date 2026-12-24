@@ -1506,3 +1506,203 @@ func TestRecoverStaleInflightSweepsOrphanedRows(t *testing.T) {
 		t.Fatalf("live in-flight row must not be reaped, got status=%s", status)
 	}
 }
+
+func (f *verifyFixture) appRuntimeTokenHash(t *testing.T) string {
+	t.Helper()
+	var hash string
+	if err := f.pool.QueryRow(context.Background(), `
+		SELECT COALESCE(runtime_token_hash, '') FROM apps WHERE id = $1
+	`, f.appID).Scan(&hash); err != nil {
+		t.Fatalf("read app runtime token hash: %v", err)
+	}
+	return hash
+}
+
+func (f *verifyFixture) insertStaleVersionedRow(t *testing.T, status, workerVersionID string, age time.Duration) uuid.UUID {
+	t.Helper()
+	id := uuid.New()
+	if _, err := f.pool.Exec(context.Background(), `
+		INSERT INTO app_deployments (
+			id, app_id, workspace_id, integration_id, worker_name, version_tag, worker_version_id,
+			script_sha256, script_content, status, error_message, runtime_token_hash, updated_at
+		)
+		SELECT $1, $2, workspace_id, $3, 'verifyworker', 'crashed-versioned', $4, 'sha', 'script', $5, '', '',
+		       NOW() - $6 * interval '1 second'
+		FROM apps WHERE id = $2
+	`, id, f.appID, f.intID, workerVersionID, status, int(age/time.Second)); err != nil {
+		t.Fatalf("insert stale versioned %s row: %v", status, err)
+	}
+	return id
+}
+
+// simulateCrashAfterActivation rewinds the persisted record to what a process leaves behind
+// when it dies after Cloudflare activated an operation's version but before verify_active
+// switched the App's accepted runtime token: the interrupted row is back in its in-flight
+// status, the previous deployment is recorded active with its token hash in apps, and the
+// remote Worker serves the interrupted operation's version.
+func simulateCrashAfterActivation(t *testing.T, f *verifyFixture, prev deploy.AppDeployment, prevTokenHash string, interrupted deploy.AppDeployment, interruptedStatus string, age time.Duration) {
+	t.Helper()
+	ctx := context.Background()
+	secs := int(age / time.Second)
+	if _, err := f.pool.Exec(ctx, `
+		UPDATE apps SET runtime_token_hash = $2, updated_at = NOW() WHERE id = $1
+	`, f.appID, prevTokenHash); err != nil {
+		t.Fatalf("restore app token hash: %v", err)
+	}
+	if _, err := f.pool.Exec(ctx, `
+		UPDATE app_deployments
+		SET status = 'active', verified_at = NOW() - $2 * interval '1 second', updated_at = NOW() - $2 * interval '1 second'
+		WHERE id = $1
+	`, prev.ID, secs); err != nil {
+		t.Fatalf("restore previous active deployment: %v", err)
+	}
+	if _, err := f.pool.Exec(ctx, `
+		UPDATE app_deployments
+		SET status = $3, verified_at = NULL, error_message = '', steps_log = '[]'::jsonb,
+			updated_at = NOW() - $2 * interval '1 second'
+		WHERE id = $1
+	`, interrupted.ID, secs, interruptedStatus); err != nil {
+		t.Fatalf("mark interrupted deployment %s: %v", interruptedStatus, err)
+	}
+	f.cfState.mu.Lock()
+	f.cfState.activeByWorker[interrupted.WorkerName] = interrupted.WorkerVersionID
+	f.cfState.mu.Unlock()
+}
+
+func TestRecoverStaleDeployAfterActivationRestoresPreviousActiveVersion(t *testing.T) {
+	cfSrv, cfState := newMockCloudflareServer(t, "cf-secret-token")
+	f := newVerifyFixture(t, cfSrv.URL, cfState, "crashdeploy")
+	svc := deploy.NewService(f.pool, testMasterKey, "https://soloapi.example.com", deploy.NewHTTPCloudflareClient(cfSrv.URL))
+	ctx := context.Background()
+
+	_, depA := f.deploy(t, "v1")
+	tokenHashA := f.appRuntimeTokenHash(t)
+	codeB, depB := f.deploy(t, "v2")
+	if codeB != http.StatusCreated || depB.Status != "active" {
+		t.Fatalf("setup deploy v2: code=%d %+v", codeB, depB)
+	}
+
+	simulateCrashAfterActivation(t, f, depA, tokenHashA, depB, "running", 10*time.Minute)
+	if v := f.liveVersion(); v != depB.WorkerVersionID {
+		t.Fatalf("setup: expected remote active version %s, got %s", depB.WorkerVersionID, v)
+	}
+	if st := f.runtimeStatus(t, depB.RuntimeToken); st != http.StatusUnauthorized {
+		t.Fatalf("setup: expected unaccepted v2 token rejected before recovery, got %d", st)
+	}
+
+	n, err := svc.RecoverStaleInflight(ctx)
+	if err != nil || n != 1 {
+		t.Fatalf("RecoverStaleInflight: n=%d err=%v", n, err)
+	}
+	status, msg := f.deploymentRow(t, depB.ID)
+	if status != "failed" || !strings.Contains(msg, "restored previous active version "+depA.WorkerVersionID) || !strings.Contains(msg, "retry the deployment") {
+		t.Fatalf("expected stale running row failed with restored previous version, got status=%s error=%q", status, msg)
+	}
+	if v := f.liveVersion(); v != depA.WorkerVersionID {
+		t.Fatalf("recovery left remote active version %s, expected restored %s", v, depA.WorkerVersionID)
+	}
+	if st := f.runtimeStatus(t, depA.RuntimeToken); st != http.StatusOK {
+		t.Fatalf("expected live token A accepted after recovery, got %d", st)
+	}
+	if st := f.runtimeStatus(t, depB.RuntimeToken); st != http.StatusUnauthorized {
+		t.Fatalf("expected unpublished token B rejected after recovery, got %d", st)
+	}
+}
+
+func TestRecoverStaleRollbackAfterActivationRestoresActiveVersion(t *testing.T) {
+	cfSrv, cfState := newMockCloudflareServer(t, "cf-secret-token")
+	f := newVerifyFixture(t, cfSrv.URL, cfState, "crashrollback")
+	svc := deploy.NewService(f.pool, testMasterKey, "https://soloapi.example.com", deploy.NewHTTPCloudflareClient(cfSrv.URL))
+	ctx := context.Background()
+
+	_, depA := f.deploy(t, "v1")
+	codeB, depB := f.deploy(t, "v2")
+	if codeB != http.StatusCreated || depB.Status != "active" {
+		t.Fatalf("setup deploy v2: code=%d %+v", codeB, depB)
+	}
+	tokenHashB := f.appRuntimeTokenHash(t)
+
+	// Crash mid-rollback to v1 after Cloudflare activated v1 but before the rollback's final
+	// transaction switched the App token: the remote serves v1 while Core still accepts token B.
+	simulateCrashAfterActivation(t, f, depB, tokenHashB, depA, "rolling_back", 10*time.Minute)
+	if v := f.liveVersion(); v != depA.WorkerVersionID {
+		t.Fatalf("setup: expected remote active version %s, got %s", depA.WorkerVersionID, v)
+	}
+
+	n, err := svc.RecoverStaleInflight(ctx)
+	if err != nil || n != 1 {
+		t.Fatalf("RecoverStaleInflight: n=%d err=%v", n, err)
+	}
+	status, msg := f.deploymentRow(t, depA.ID)
+	if status != "rolled_back" || !strings.Contains(msg, "restored active version "+depB.WorkerVersionID) || !strings.Contains(msg, "retry the rollback") {
+		t.Fatalf("expected stale rolling_back row restored to rolled_back with message, got status=%s error=%q", status, msg)
+	}
+	if v := f.liveVersion(); v != depB.WorkerVersionID {
+		t.Fatalf("rollback recovery left remote active version %s, expected restored %s", v, depB.WorkerVersionID)
+	}
+	if st := f.runtimeStatus(t, depB.RuntimeToken); st != http.StatusOK {
+		t.Fatalf("expected live token B accepted after rollback recovery, got %d", st)
+	}
+	if st := f.runtimeStatus(t, depA.RuntimeToken); st != http.StatusUnauthorized {
+		t.Fatalf("expected rollback target token A rejected after recovery, got %d", st)
+	}
+}
+
+func TestNextDeployReconcilesInterruptedActivationAndSkipsUnswitchedRemote(t *testing.T) {
+	cfSrv, cfState := newMockCloudflareServer(t, "cf-secret-token")
+	f := newVerifyFixture(t, cfSrv.URL, cfState, "nextdeploy")
+	svc := deploy.NewService(f.pool, testMasterKey, "https://soloapi.example.com", deploy.NewHTTPCloudflareClient(cfSrv.URL))
+	ctx := context.Background()
+
+	_, depA := f.deploy(t, "v1")
+
+	// Negative case: the interrupted deployment never reached the remote Worker. Recovery
+	// marks the row failed with the generic retry instruction and leaves the live version
+	// and accepted token untouched.
+	unsent := f.insertStaleVersionedRow(t, "running", "ver_never_activated", 10*time.Minute)
+	if n, err := svc.RecoverStaleInflight(ctx); err != nil || n != 1 {
+		t.Fatalf("RecoverStaleInflight unswitched: n=%d err=%v", n, err)
+	}
+	status, msg := f.deploymentRow(t, unsent)
+	if status != "failed" || !strings.Contains(msg, "retry the deployment") || strings.Contains(msg, "restored") {
+		t.Fatalf("expected generic failed row without restore, got status=%s error=%q", status, msg)
+	}
+	if v := f.liveVersion(); v != depA.WorkerVersionID {
+		t.Fatalf("unswitched recovery changed remote active version to %s, expected %s", v, depA.WorkerVersionID)
+	}
+	if st := f.runtimeStatus(t, depA.RuntimeToken); st != http.StatusOK {
+		t.Fatalf("expected live token A accepted after unswitched recovery, got %d", st)
+	}
+
+	codeB, depB := f.deploy(t, "v2")
+	if codeB != http.StatusCreated || depB.Status != "active" {
+		t.Fatalf("deploy v2 after unswitched recovery: code=%d %+v", codeB, depB)
+	}
+	tokenHashB := f.appRuntimeTokenHash(t)
+
+	// Crash after activating v3: the next deploy's pre-insert recovery must restore v2 before
+	// uploading v4 instead of only clearing the row.
+	codeC, depC := f.deploy(t, "v3")
+	if codeC != http.StatusCreated || depC.Status != "active" {
+		t.Fatalf("setup deploy v3: code=%d %+v", codeC, depC)
+	}
+	simulateCrashAfterActivation(t, f, depB, tokenHashB, depC, "running", 10*time.Minute)
+
+	codeD, depD := f.deploy(t, "v4")
+	if codeD != http.StatusCreated || depD.Status != "active" {
+		t.Fatalf("deploy v4 after interrupted v3: code=%d status=%s err=%s", codeD, depD.Status, depD.ErrorMessage)
+	}
+	status, msg = f.deploymentRow(t, depC.ID)
+	if status != "failed" || !strings.Contains(msg, "restored previous active version "+depB.WorkerVersionID) {
+		t.Fatalf("expected next-deploy recovery to restore previous active version, got status=%s error=%q", status, msg)
+	}
+	if v := f.liveVersion(); v != depD.WorkerVersionID {
+		t.Fatalf("remote active version %s does not match deployment v4 %s", v, depD.WorkerVersionID)
+	}
+	if st := f.runtimeStatus(t, depD.RuntimeToken); st != http.StatusOK {
+		t.Fatalf("expected v4 token accepted, got %d", st)
+	}
+	if st := f.runtimeStatus(t, depA.RuntimeToken); st != http.StatusUnauthorized {
+		t.Fatalf("expected superseded token A rejected, got %d", st)
+	}
+}

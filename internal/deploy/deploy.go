@@ -52,18 +52,22 @@ const (
 	// a crash or a failed terminal status write would permanently block the App's later
 	// deployments and rollbacks on the one-inflight-per-App index.
 	inflightStaleAfter = operationTimeout + time.Minute
+	// staleReconcileTimeout bounds each remote active-version read (and optional restore)
+	// performed while reclaiming a stale in-flight row, so a slow Cloudflare API cannot
+	// stall the next deploy or rollback.
+	staleReconcileTimeout = 5 * time.Second
 )
 
 type sqlExecer interface {
 	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
 }
 
-// recoverStaleInflight marks orphaned in-flight rows as terminal so the
+// reclaimStaleInflightRows marks orphaned in-flight rows as terminal so the
 // one-inflight-per-App index stops rejecting later deployments and rollbacks. A stale
 // running deployment becomes failed; a stale rolling_back rollback returns to its
 // pre-claim rolled_back state. Both carry a retry instruction. A nil appID sweeps
 // every App. Rows younger than inflightStaleAfter are never touched.
-func recoverStaleInflight(ctx context.Context, q sqlExecer, appID *uuid.UUID) (int64, error) {
+func reclaimStaleInflightRows(ctx context.Context, q sqlExecer, appID *uuid.UUID) (int64, error) {
 	var appParam any
 	if appID != nil {
 		appParam = *appID
@@ -85,14 +89,149 @@ func recoverStaleInflight(ctx context.Context, q sqlExecer, appID *uuid.UUID) (i
 	return tag.RowsAffected(), nil
 }
 
+// staleInflightCandidate is a stale in-flight row whose interrupted operation may already
+// have activated its recorded remote version.
+type staleInflightCandidate struct {
+	id              uuid.UUID
+	appID           uuid.UUID
+	workspaceID     uuid.UUID
+	integrationID   *uuid.UUID
+	workerName      string
+	workerVersionID string
+	wasRollback     bool
+}
+
+// staleInflightCandidates lists stale in-flight rows that recorded a remote version, so
+// recovery can compare the remote active version before only clearing the local row.
+func (s *Service) staleInflightCandidates(ctx context.Context, appID *uuid.UUID) ([]staleInflightCandidate, error) {
+	var appParam any
+	if appID != nil {
+		appParam = *appID
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, app_id, workspace_id, integration_id, worker_name, worker_version_id,
+		       status = 'rolling_back'
+		FROM app_deployments
+		WHERE status IN ('running', 'rolling_back')
+		  AND updated_at < NOW() - $1::int * interval '1 second'
+		  AND integration_id IS NOT NULL
+		  AND COALESCE(worker_version_id, '') <> ''
+		  AND ($2::uuid IS NULL OR app_id = $2::uuid)
+	`, int(inflightStaleAfter/time.Second), appParam)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []staleInflightCandidate
+	for rows.Next() {
+		var c staleInflightCandidate
+		if err := rows.Scan(&c.id, &c.appID, &c.workspaceID, &c.integrationID, &c.workerName, &c.workerVersionID, &c.wasRollback); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// reconcileStaleRemote compares the remote active Worker version against the version an
+// interrupted deployment or rollback recorded. Activation happens before verification and
+// before the App token switch, so a process that dies in between leaves the remote Worker
+// serving a version whose token Core has not accepted. When the remote still serves that
+// version, re-activate the previously recorded active version so the live App keeps
+// matching the accepted token. It returns the error message for the reclaimed row and
+// whether remote state needed reconciliation. On any read failure the caller keeps the
+// generic retry message, which matches the behavior without remote verification.
+func (s *Service) reconcileStaleRemote(ctx context.Context, c staleInflightCandidate) (string, bool) {
+	action := "deployment"
+	retry := "retry the deployment"
+	restoredPrefix := "restored previous active version "
+	if c.wasRollback {
+		action = "rollback"
+		retry = "retry the rollback"
+		restoredPrefix = "restored active version "
+	}
+	defaultMsg := action + " was interrupted before completion; " + retry
+	if c.integrationID == nil {
+		return defaultMsg, false
+	}
+	rctx, cancel := context.WithTimeout(ctx, staleReconcileTimeout)
+	defer cancel()
+	accountID, plainToken, err := s.loadIntegrationToken(rctx, c.workspaceID, *c.integrationID)
+	if err != nil {
+		return defaultMsg, false
+	}
+	var previousVersionID string
+	if err := s.pool.QueryRow(rctx, `
+		SELECT COALESCE(worker_version_id, '') FROM app_deployments
+		WHERE app_id = $1 AND id <> $2 AND status = 'active' AND COALESCE(worker_version_id, '') <> ''
+		ORDER BY updated_at DESC LIMIT 1
+	`, c.appID, c.id).Scan(&previousVersionID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return defaultMsg, false
+	}
+	active, err := s.cf.GetActiveWorkerDeployment(rctx, accountID, plainToken, c.workerName)
+	if err != nil {
+		return defaultMsg, false
+	}
+	if active.VersionID != c.workerVersionID {
+		return defaultMsg, false
+	}
+	if previousVersionID == "" {
+		return fmt.Sprintf("%s was interrupted after activating version %s and there is no previous active version to restore; %s", action, c.workerVersionID, retry), true
+	}
+	if err := s.restoreActiveVersion(rctx, accountID, plainToken, c.workerName, previousVersionID); err != nil {
+		return fmt.Sprintf("%s was interrupted after activating version %s; remote active version is unverified and restoring previous version %s failed: %v; %s", action, c.workerVersionID, previousVersionID, err, retry), true
+	}
+	return fmt.Sprintf("%s was interrupted after activating version %s; %s%s; %s", action, c.workerVersionID, restoredPrefix, previousVersionID, retry), true
+}
+
+// recoverStaleInflight reclaims orphaned in-flight rows and reconciles the remote Worker
+// when the interrupted operation already activated its version.
+func (s *Service) recoverStaleInflight(ctx context.Context, appID *uuid.UUID) (int64, error) {
+	candidates, err := s.staleInflightCandidates(ctx, appID)
+	if err != nil {
+		return 0, err
+	}
+	messages := make(map[uuid.UUID]string)
+	for _, c := range candidates {
+		if ctx.Err() != nil {
+			break
+		}
+		if msg, ok := s.reconcileStaleRemote(ctx, c); ok {
+			messages[c.id] = msg
+		}
+	}
+	var total int64
+	staleSecs := int(inflightStaleAfter / time.Second)
+	for id, msg := range messages {
+		tag, err := s.pool.Exec(ctx, `
+			UPDATE app_deployments
+			SET status = CASE WHEN status = 'rolling_back' THEN 'rolled_back' ELSE 'failed' END,
+				error_message = $2, updated_at = NOW()
+			WHERE id = $1 AND status IN ('running', 'rolling_back')
+			  AND updated_at < NOW() - $3::int * interval '1 second'
+		`, id, msg, staleSecs)
+		if err != nil {
+			return total, err
+		}
+		total += tag.RowsAffected()
+	}
+	rest, err := reclaimStaleInflightRows(ctx, s.pool, appID)
+	if err != nil {
+		return total, err
+	}
+	return total + rest, nil
+}
+
 // RecoverStaleInflight sweeps interrupted deployment and rollback rows at server startup
 // so an App left blocked by a crashed process accepts new deploys or rollbacks without
-// manual SQL. It is safe to run alongside live requests and across instances because it
-// only reclaims rows older than the bounded operation window.
+// manual SQL, and restores the previously active version when the crashed operation had
+// already activated a new remote version. It is safe to run alongside live requests and
+// across instances because it only reclaims rows older than the bounded operation window.
 func (s *Service) RecoverStaleInflight(ctx context.Context) (int64, error) {
 	sweepCtx, cancel := context.WithTimeout(ctx, statusWriteTimeout)
 	defer cancel()
-	return recoverStaleInflight(sweepCtx, s.pool, nil)
+	return s.recoverStaleInflight(sweepCtx, nil)
 }
 
 // detachedWriteContext returns a bounded context that is not cancelled when the caller or the
@@ -343,7 +482,7 @@ func (s *Service) DeployApp(ctx context.Context, in DeployAppInput) (AppDeployme
 	defer cancelInsert()
 	// Release rows orphaned by an earlier crash or failed terminal write before inserting,
 	// otherwise the one-inflight-per-App index would reject this deploy forever.
-	if _, err := recoverStaleInflight(insertCtx, s.pool, &in.AppID); err != nil {
+	if _, err := s.recoverStaleInflight(insertCtx, &in.AppID); err != nil {
 		return AppDeployment{}, fmt.Errorf("recover stale deployments: %w", err)
 	}
 	_, err = s.pool.Exec(insertCtx, `
@@ -540,21 +679,23 @@ func (s *Service) RollbackDeployment(ctx context.Context, wsID, deploymentID uui
 	// disconnect cannot commit rolling_back without the rest of the rollback running.
 	startCtx, cancelStart := detachedWriteContext(ctx)
 	defer cancelStart()
+	// Reclaim an orphaned in-flight row for this App before claiming the rollback slot, and
+	// restore the previously active remote version when the interrupted operation had already
+	// activated its target. This runs before the claim transaction so remote checks never
+	// hold row locks.
+	var appID uuid.UUID
+	if err := s.pool.QueryRow(startCtx, `
+		SELECT app_id FROM app_deployments WHERE id = $1
+	`, deploymentID).Scan(&appID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return AppDeployment{}, ErrDeploymentNotFound
+		}
+		return AppDeployment{}, err
+	}
+	if _, err := s.recoverStaleInflight(startCtx, &appID); err != nil {
+		return AppDeployment{}, err
+	}
 	err := db.WithTx(startCtx, s.pool, func(tx pgx.Tx) error {
-		var appID uuid.UUID
-		if err := tx.QueryRow(startCtx, `
-			SELECT app_id FROM app_deployments WHERE id = $1
-		`, deploymentID).Scan(&appID); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return ErrDeploymentNotFound
-			}
-			return err
-		}
-		// Reclaim an orphaned in-flight row for this App before checking the target's
-		// status, so a rollback interrupted by a crash does not block retrying it.
-		if _, err := recoverStaleInflight(startCtx, tx, &appID); err != nil {
-			return err
-		}
 		row := tx.QueryRow(startCtx, `
 			SELECT `+deployCols+` FROM app_deployments WHERE id = $1 FOR UPDATE
 		`, deploymentID)
