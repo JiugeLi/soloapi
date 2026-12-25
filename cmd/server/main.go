@@ -102,6 +102,11 @@ func main() {
 		paymentSvc.RunOrderExpiry(ctx)
 	}()
 	deploySvc := deploy.NewService(pool, cfg.MasterEncryptionKey, cfg.PublicOrigin, nil)
+	if n, err := deploySvc.RecoverStaleInflight(ctx); err != nil {
+		slog.Warn("stale deployment recovery failed", "error", err)
+	} else if n > 0 {
+		slog.Info("recovered interrupted deployments and rollbacks", "count", n)
+	}
 
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
