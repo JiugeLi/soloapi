@@ -145,11 +145,13 @@ docker compose -f deploy/docker-compose.yml up -d --build
 
 默认访问 [初始化页面](http://localhost/setup)。使用 CLI 时，在对应终端执行 `export SOLOAPI_URL=http://localhost`。Compose 默认通过 80 端口提供 Web 代理。请在受控环境中完成初始化，替换开发凭据后再对外开放。
 
-如需启用 Redis 加速，执行以下命令。
+如需启用 Redis 加速，叠加 Redis override 文件并启用同名的 profile：
 
 ```bash
-REDIS_URL=redis://redis:6379/0 docker compose -f deploy/docker-compose.yml --profile redis up -d --build
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.redis.yml --profile redis up -d --build
 ```
+
+`soloapi-core` 只有在 `/healthz` 返回成功（该接口会探测 PostgreSQL）后才标记为健康，`soloapi-web` 等待其健康后再启动。Redis override 为 Core 设置 `REDIS_URL=redis://redis:6379/0` 并等待 `redis-cli ping`，因此仅启用 profile 不会拉起一个未被使用的 Redis。使用外部 Redis 时不要叠加 override 文件，直接设置 `REDIS_URL` 即可。
 
 ## Redis 可选加速与故障处理
 
@@ -173,7 +175,7 @@ REDIS_URL=redis://redis:6379/0 docker compose -f deploy/docker-compose.yml --pro
 
 使用 `soloapi chat --stream` 或 `soloapi text --stream` 时，请先检查退出码，再使用输出结果。即使 HTTP 状态为 200，只要读取失败或 CLI 收到错误尾字段，命令就会返回非零退出码，并将错误写到标准错误流。已打印的内容仍保留在标准输出中。部分用量可能已经结算，请先核对请求日志再重试。
 
-缓冲响应通过 `X-SoloAPI-Charge-Nano-USD`（整数 nano-USD）返回本次实扣金额，客户端无需查询请求日志即可展示本次请求费用。钱包无法覆盖全部应付金额时，同一响应通过 `X-SoloAPI-Undercollected-Nano-USD` 返回未收差额，请求日志同时记录两项金额。图片生成、语音合成与转写的缓冲响应返回同样的响应头。流式响应在响应头发出后才结算，因此只在请求日志中记录费用。视频任务通过任务对象的 `charge_nano_usd` 字段展示收费金额，仅在任务完成后扣款。
+缓冲响应通过 `X-SoloAPI-Charge-Nano-USD`（整数 nano-USD）返回本次实扣金额，客户端无需查询请求日志即可展示本次请求费用。钱包无法覆盖全部应付金额时，同一响应通过 `X-SoloAPI-Undercollected-Nano-USD` 返回未收差额，请求日志同时记录两项金额。图片生成、语音合成与转写的缓冲响应返回同样的响应头。流式响应在响应头发出后才结算，因此只在请求日志中记录费用。视频任务通过任务对象的 `charge_nano_usd` 字段展示收费金额，仅在任务完成后扣款；任务完成后下载 `GET /v1/videos/{id}/content` 时，同一实扣金额通过响应头 `X-SoloAPI-Charge-Nano-USD` 返回。
 
 任务预算的过期时间随活动顺延。每次携带 `X-SoloAPI-Task-Id` 的子调用会把预留过期时间向后推 30 分钟，不改变预留金额，因此长时间运行的智能体在持续调用期间不会丢失预算。停止调用的任务通过预留回收释放未使用预算。
 

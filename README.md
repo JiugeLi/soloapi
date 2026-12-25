@@ -144,11 +144,13 @@ docker compose -f deploy/docker-compose.yml up -d --build
 
 Open `http://localhost/setup` on the default port. For the CLI, set `export SOLOAPI_URL=http://localhost` in the CLI shell. Compose publishes the web proxy on port 80 by default. Keep initial setup private and replace development credentials before exposing a deployment.
 
-To enable optional Redis acceleration with Docker Compose:
+To enable optional Redis acceleration with Docker Compose, add the Redis override and its profile:
 
 ```bash
-REDIS_URL=redis://redis:6379/0 docker compose -f deploy/docker-compose.yml --profile redis up -d --build
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.redis.yml --profile redis up -d --build
 ```
+
+`soloapi-core` reports healthy only after `/healthz` answers, which pings PostgreSQL; `soloapi-web` waits for that before it starts. The Redis override sets `REDIS_URL=redis://redis:6379/0` on Core and waits for `redis-cli ping`, so the profile alone cannot start an unwired Redis. Omit the override and profile when pointing Core at an external Redis.
 
 ## Optional Redis & Outage Behavior
 
@@ -172,7 +174,7 @@ An interrupted stream settles any token usage received before the interruption. 
 
 For `soloapi chat --stream` and `soloapi text --stream`, check the exit status before accepting the output. A read error or an error trailer received by the CLI produces a nonzero exit status and a diagnostic on stderr, even after HTTP 200. Text already printed remains on stdout. Check the request log before retrying because some usage may already have settled.
 
-A buffered response reports the settled debit in `X-SoloAPI-Charge-Nano-USD` (integer nano-USD), so a client can show the cost of its own request without querying the request log. When the wallet cannot cover the computed charge, the same response reports the uncovered remainder in `X-SoloAPI-Undercollected-Nano-USD`; the request log records both amounts. Buffered image, speech and transcription responses publish the same headers. Streaming responses settle after their headers are sent, so they report the charge only in the request log. Video jobs expose `charge_nano_usd` on the job object and debit it only when the job completes.
+A buffered response reports the settled debit in `X-SoloAPI-Charge-Nano-USD` (integer nano-USD), so a client can show the cost of its own request without querying the request log. When the wallet cannot cover the computed charge, the same response reports the uncovered remainder in `X-SoloAPI-Undercollected-Nano-USD`; the request log records both amounts. Buffered image, speech and transcription responses publish the same headers. Streaming responses settle after their headers are sent, so they report the charge only in the request log. Video jobs expose `charge_nano_usd` on the job object and debit it only when the job completes; the completed job's `GET /v1/videos/{id}/content` download reports that settled debit in `X-SoloAPI-Charge-Nano-USD`.
 
 A task budget's expiry follows activity. Each sub-call that presents `X-SoloAPI-Task-Id` pushes the hold's expiry forward by 30 minutes without changing the reserved amount, so a long agent run keeps its budget while it is working. A run that stops calling releases its unused budget through hold recovery.
 
