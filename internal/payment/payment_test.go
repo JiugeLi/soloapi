@@ -940,6 +940,7 @@ func TestProviderRefundFailureTimeoutConcurrencyAndCrashRecovery(t *testing.T) {
 		mu          sync.Mutex
 		mode        = "fail_400"
 		refundCalls atomic.Int32
+		refundReads atomic.Int32
 	)
 	mockStripe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -959,6 +960,8 @@ func TestProviderRefundFailureTimeoutConcurrencyAndCrashRecovery(t *testing.T) {
 			case "fail_500":
 				w.WriteHeader(http.StatusBadGateway)
 				_, _ = io.WriteString(w, `{"error":{"message":"upstream timeout"}}`)
+			case "wrong_amount":
+				_, _ = io.WriteString(w, `{"id":"re_pi_rf_4","status":"succeeded","amount":200,"currency":"usd","payment_intent":"pi_rf_4"}`)
 			case "succeed":
 				time.Sleep(30 * time.Millisecond)
 				_ = r.ParseForm()
@@ -978,6 +981,10 @@ func TestProviderRefundFailureTimeoutConcurrencyAndCrashRecovery(t *testing.T) {
 		}
 		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/refunds/") {
 			rid := strings.TrimPrefix(r.URL.Path, "/v1/refunds/")
+			if rid == "re_pi_rf_4" && refundReads.Add(1) == 1 {
+				_, _ = io.WriteString(w, `{"id":"re_pi_rf_4","status":"succeeded","amount":1000,"currency":"eur","payment_intent":"pi_rf_4"}`)
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id":             rid,
 				"status":         "succeeded",
@@ -1135,6 +1142,66 @@ func TestProviderRefundFailureTimeoutConcurrencyAndCrashRecovery(t *testing.T) {
 	}
 	if err := env.ledger.ReconcileWallet(ctx, wFinal.ID); err != nil {
 		t.Fatalf("final wallet reconcile: %v", err)
+	}
+
+	// 5. A successful response with a mismatched amount or currency must not reverse the requested credit.
+	order4 := seedPaidOrder("pi_rf_4")
+	mu.Lock()
+	mode = "wrong_amount"
+	mu.Unlock()
+	refundCalls.Store(0)
+	retry := func(amount int) *httptest.ResponseRecorder {
+		return callJSONWithHeaders(t, env.router, http.MethodPost, "/api/v1/payment/orders/"+order4+"/refund", env.ownerTok,
+			map[string]string{"Idempotency-Key": "rf-mismatch"}, map[string]any{"amount_minor": amount})
+	}
+	pending := retry(1000)
+	if pending.Code != http.StatusAccepted {
+		wallet, _ := env.ledger.GetWallet(ctx, env.wsID, env.appID, env.buyerID)
+		t.Fatalf("Stripe confirmed 200 of 1000, got HTTP %d and wallet %d, want 202 and unchanged balance", pending.Code, wallet.BalanceNanoUSD)
+	}
+	var result struct {
+		Refund payment.PaymentRefund `json:"refund"`
+	}
+	if err := json.Unmarshal(pending.Body.Bytes(), &result); err != nil || result.Refund.ProviderRefundID != "re_pi_rf_4" {
+		t.Fatalf("missing original provider refund: %s", pending.Body.String())
+	}
+	if conflict := retry(200); conflict.Code != http.StatusConflict || refundReads.Load() != 0 {
+		t.Fatal("changed amount must conflict before contacting Stripe")
+	}
+	reconcile := func() int {
+		return callJSON(t, env.router, http.MethodPost, "/api/v1/payment/refunds/"+result.Refund.ID.String()+"/reconcile", env.ownerTok, nil).Code
+	}
+	if code := reconcile(); code != http.StatusAccepted {
+		t.Fatalf("wrong currency returned %d, want pending", code)
+	}
+	event := []byte(`{"id":"evt_wrong_amount","type":"refund.updated","data":{"object":{"id":"re_pi_rf_4","status":"succeeded","amount":200,"currency":"usd","payment_intent":"pi_rf_4"}}}`)
+	now := time.Now()
+	_, err := env.paySvc.VerifyAndApplyStripeWebhook(ctx, acct.ID.String(), signStripePayload("whsec_rf", now.Unix(), event), event, now)
+	if !errors.Is(err, payment.ErrAmountMismatch) {
+		t.Fatalf("mismatched webhook: %v", err)
+	}
+	refs, err := env.paySvc.ListRefundsForOrder(ctx, env.wsID, uuid.MustParse(order4))
+	if err != nil || len(refs) != 1 || refs[0].Status != "pending" || refs[0].LedgerApplied {
+		t.Fatalf("expected one pending refund, got %+v, %v", refs, err)
+	}
+	wallet, err := env.ledger.GetWallet(ctx, env.wsID, env.appID, env.buyerID)
+	if err != nil || wallet.BalanceNanoUSD != 10*billing.NanoUSDPerUSD {
+		t.Fatalf("wallet changed on mismatch: %v, %v", wallet, err)
+	}
+	for attempt := 1; attempt <= 2; attempt++ {
+		if code := reconcile(); code != http.StatusOK {
+			t.Fatalf("reconciliation attempt %d returned HTTP %d", attempt, code)
+		}
+	}
+	if refundCalls.Load() != 1 || refundReads.Load() != 2 {
+		t.Fatal("expected one creation and two polls through recovery and replay")
+	}
+	wallet, err = env.ledger.GetWallet(ctx, env.wsID, env.appID, env.buyerID)
+	if err != nil || wallet.BalanceNanoUSD != 0 {
+		t.Fatalf("expected one reversal after recovery: %v, %v", wallet, err)
+	}
+	if err := env.ledger.ReconcileWallet(ctx, wallet.ID); err != nil {
+		t.Fatal(err)
 	}
 }
 

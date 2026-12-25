@@ -346,6 +346,7 @@ func (h *Handler) handleGetVideoContent(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	setChargeHeaders(w, job.ChargeNanoUSD, 0)
 	if ct := resp.Header.Get("Content-Type"); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	} else {

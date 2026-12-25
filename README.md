@@ -144,11 +144,13 @@ docker compose -f deploy/docker-compose.yml up -d --build
 
 Open `http://localhost/setup` on the default port. For the CLI, set `export SOLOAPI_URL=http://localhost` in the CLI shell. Compose publishes the web proxy on port 80 by default. Keep initial setup private and replace development credentials before exposing a deployment.
 
-To enable optional Redis acceleration with Docker Compose:
+To enable optional Redis acceleration with Docker Compose, add the Redis override and its profile:
 
 ```bash
-REDIS_URL=redis://redis:6379/0 docker compose -f deploy/docker-compose.yml --profile redis up -d --build
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.redis.yml --profile redis up -d --build
 ```
+
+`soloapi-core` reports healthy only after `/healthz` answers, which pings PostgreSQL; `soloapi-web` waits for that before it starts. The Redis override sets `REDIS_URL=redis://redis:6379/0` on Core and waits for `redis-cli ping`, so the profile alone cannot start an unwired Redis. Omit the override and profile when pointing Core at an external Redis.
 
 ## Optional Redis & Outage Behavior
 
@@ -172,9 +174,11 @@ An interrupted stream settles any token usage received before the interruption. 
 
 For `soloapi chat --stream` and `soloapi text --stream`, check the exit status before accepting the output. A read error or an error trailer received by the CLI produces a nonzero exit status and a diagnostic on stderr, even after HTTP 200. Text already printed remains on stdout. Check the request log before retrying because some usage may already have settled.
 
-A buffered response reports the settled debit in `X-SoloAPI-Charge-Nano-USD` (integer nano-USD), so a client can show the cost of its own request without querying the request log. When the wallet cannot cover the computed charge, the same response reports the uncovered remainder in `X-SoloAPI-Undercollected-Nano-USD`; the request log records both amounts. Buffered image, speech and transcription responses publish the same headers. Streaming responses settle after their headers are sent, so they report the charge only in the request log. Video jobs expose `charge_nano_usd` on the job object and debit it only when the job completes.
+A buffered response reports the settled debit in `X-SoloAPI-Charge-Nano-USD` (integer nano-USD), so a client can show the cost of its own request without querying the request log. When the wallet cannot cover the computed charge, the same response reports the uncovered remainder in `X-SoloAPI-Undercollected-Nano-USD`; the request log records both amounts. Buffered image, speech and transcription responses publish the same headers. Streaming responses settle after their headers are sent, so they report the charge only in the request log. Video jobs expose `charge_nano_usd` on the job object and debit it only when the job completes; the completed job's `GET /v1/videos/{id}/content` download reports that settled debit in `X-SoloAPI-Charge-Nano-USD`.
 
 A task budget's expiry follows activity. Each sub-call that presents `X-SoloAPI-Task-Id` pushes the hold's expiry forward by 30 minutes without changing the reserved amount, so a long agent run keeps its budget while it is working. A run that stops calling releases its unused budget through hold recovery.
+
+A paid membership invoice activates the subscription, credits its included wallet amount and creates its request-quota grant in one PostgreSQL transaction. If any step fails, none of them stays applied, so a retried webhook for the same invoice delivers the missing credit and quota once. Duplicate deliveries of a settled invoice do not credit or grant again.
 
 ## Workspace and App boundaries
 
@@ -182,7 +186,21 @@ A task budget's expiry follows activity. Each sub-call that presents `X-SoloAPI-
 
 Public registration, login and password recovery accept an `app_id` selector, and reject any App that does not belong to the resolved Workspace. System owners administer the installation; workspace members act only inside Workspaces where they have a membership role or their home Workspace.
 
+Disabling a non-default App (`PATCH /api/v1/workspaces/{workspaceId}/apps/{appId}` with `{"status":"disabled"}`) immediately rejects its gateway API keys and runtime tokens (`401`) as well as its existing portal sessions, registration, login and password recovery (`403 app_disabled`). Existing users, wallets, sessions, request logs and ledger rows are kept, so re-enabling the App restores access. The built-in SoloMux App cannot be disabled.
+
 Payment accounts are configured per Workspace under `billing:manage`. A Workspace that can configure a payment account also supplies its own provider credentials and webhook secret, so it can sign webhook events for its own orders and credit its own wallet. Treat `billing:manage` as control of that Workspace's credit balance: grant it only to people you would trust to top up the wallet, and when the installation funds upstream providers centrally, reconcile wallet credits against the payment provider before treating them as revenue.
+
+After session authentication, the console sends `X-SoloAPI-Admin-Workspace` with the selected slug. Unknown or inaccessible selections return 403. Each operation still requires its own permission.
+
+Public and App Runtime password login share five attempts per Workspace, App and normalized email in a fixed 15-minute window. Success clears the counter. Further attempts return HTTP 429 until expiry.
+
+Workspace owner roles are protected across both member updates and invitation acceptance: accepting an invitation cannot demote the last remaining owner, and granting ownership or changing an owner's role requires an invitation created by someone who still holds owner-transfer authority.
+
+## Refunds
+
+For a partial refund, send a positive integer `amount_minor` in the order currency’s smallest unit to `POST /api/v1/payment/orders/{orderId}/refund`. For example, `200` refunds USD 2 on a USD order. **Omitting the amount or sending zero refunds the entire remaining amount on a new request.** Negative amounts return HTTP 400. Retry with the same `Idempotency-Key` and amount. A different positive amount under that key returns HTTP 409. Check the original refund before starting another one.
+
+If a Stripe refund response reports success with a different amount or currency, SoloAPI keeps the refund pending (HTTP 202) and leaves the wallet unchanged. Check the original refund in Stripe, then call `POST /api/v1/payment/refunds/{refundId}/reconcile` with the SoloAPI refund ID. A conflicting individual refund webhook also cannot settle the request. Investigate persistent differences before issuing any new refund.
 
 ## Multiple API keys for one model provider
 
@@ -204,7 +222,7 @@ A daily API-key limit counts both in-flight reservations and actual debits on th
 
 ### Additive Schema Upgrades
 
-Migrations `migrations/0001_init.sql` through `0015_request_cost_known.sql` are strictly additive and idempotent, executed automatically at `cmd/server` startup via `db.Migrate`. Take a PostgreSQL backup (`deploy/backup.sh`) before upgrading production deployments.
+Migrations `migrations/0001_init.sql` through `0017_deployment_runtime_tokens.sql` are strictly additive and idempotent, executed automatically at `cmd/server` startup via `db.Migrate`. Take a PostgreSQL backup (`deploy/backup.sh`) before upgrading production deployments.
 
 ### Background Recovery & Analytics Reconciliation
 
@@ -213,6 +231,7 @@ Migrations `migrations/0001_init.sql` through `0015_request_cost_known.sql` are 
 3. **Request Log Outbox & Capture Retention (`internal/analytics`)**: Queue saturation writes synchronously to `request_logs` or falls back to `request_log_outbox`, drained automatically every 2 seconds and on clean shutdown. Opt-in redacted session captures (`session_capture_enabled = false` by default) expire automatically and are purged periodically.
 4. **Idempotent Hourly Rollup Rebuild**: Trigger manually or via cron using `POST /api/v1/analytics/rollups/rebuild` (optionally scoped by `workspace_id`, `from`, `to`) to recompute `usage_hourly_rollups` from `request_logs` and reconcile totals against `ledger_entries`.
 5. **Unknown Upstream Cost (`cost_known`)**: When a billed request had no procurement price configured, `request_logs.cost_known` (and `video_jobs.cost_known`) is `false`, so its recorded zero cost means "unknown" rather than free. `GET /api/v1/request-logs` summary and `/api/v1/analytics/overview` expose `unknown_cost_requests` and `cost_complete`; hourly rollups count them per bucket (`unknown_cost_requests`), and the Admin console labels those costs and profits as unknown instead of showing a 100% margin.
+6. **Deployment Runtime Tokens (`internal/deploy`)**: Each Cloudflare Workers deployment stores the hash of the `SOLOAPI_RUNTIME_TOKEN` bound into its uploaded version (`app_deployments.runtime_token_hash`). The App's accepted token switches only after the new version is verified active, so an in-flight, failed or conflicting deployment leaves the live App usable; a verified rollback restores the token of the re-activated version. Activation happens before verification: if the verification read fails, Core retries it and, if it still fails, re-activates the previously live version so the remote Worker keeps matching the accepted token, then fails the deployment or rollback with a retry instruction. Once the in-flight row is created, the deployment or rollback runs on a bounded context detached from the client request, so a disconnect during activation still finishes and records its final state instead of leaving the row blocking later attempts. Deployments created before migration `0017` have no stored hash and keep the current token on rollback; redeploy to rotate. A deployment or rollback row left in `running` or `rolling_back` by a process crash or a failed terminal write is reclaimed once its last update is older than the bounded operation window (5 minutes plus a 1-minute margin): at server startup and before the next deploy or rollback for that App, a stale `running` row becomes `failed` and a stale `rolling_back` row returns to `rolled_back`, both with an updated error message telling the operator to retry. Rows updated within that window are never touched, so a concurrent operation still fails with `409 deployment_in_progress`. When the interrupted operation had already recorded a Worker version, reclamation first reads the remote active version: if Cloudflare already serves that version, Core re-activates the previously recorded active version so the remote Worker keeps matching the accepted runtime token, and the row records the restore (or, if there is no previous active version or the restore fails, that the remote version is unverified). If Cloudflare serves another version or the check fails, only the local row is finalized.
 
 ## Full Verification Suite
 

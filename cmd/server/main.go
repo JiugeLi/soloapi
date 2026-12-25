@@ -102,6 +102,11 @@ func main() {
 		paymentSvc.RunOrderExpiry(ctx)
 	}()
 	deploySvc := deploy.NewService(pool, cfg.MasterEncryptionKey, cfg.PublicOrigin, nil)
+	if n, err := deploySvc.RecoverStaleInflight(ctx); err != nil {
+		slog.Warn("stale deployment recovery failed", "error", err)
+	} else if n > 0 {
+		slog.Info("recovered interrupted deployments and rollbacks", "count", n)
+	}
 
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
@@ -161,7 +166,7 @@ func corsMiddleware(next http.Handler) http.Handler {
 		if origin != "" {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, x-api-key, Content-Type, Content-Encoding, X-SoloAPI-Workspace-Slug, X-SoloAPI-Task-Id, X-SoloAPI-App-Id, Mcp-Session-Id, Idempotency-Key")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, x-api-key, Content-Type, Content-Encoding, X-SoloAPI-Workspace-Slug, X-SoloAPI-Admin-Workspace, X-SoloAPI-Task-Id, X-SoloAPI-App-Id, Mcp-Session-Id, Idempotency-Key")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, PUT, DELETE, OPTIONS")
 		}
 		if r.Method == http.MethodOptions {

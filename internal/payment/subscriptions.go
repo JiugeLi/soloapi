@@ -647,6 +647,8 @@ func (s *Service) resolveSubscriptionRow(ctx context.Context, wsID uuid.UUID, pr
 
 // settleSubscriptionInvoicePaid deduplicates on (workspace_id, provider, provider_invoice_id)
 // so duplicate webhooks or replays never grant duplicate credits or quota allowances.
+// The invoice claim, subscription update, wallet credit and quota grant commit in one
+// transaction, so a transient failure rolls all of them back for a later retry.
 func (s *Service) settleSubscriptionInvoicePaid(
 	ctx context.Context,
 	wsID uuid.UUID,
@@ -667,9 +669,9 @@ func (s *Service) settleSubscriptionInvoicePaid(
 		currency = "USD"
 	}
 
-	var claimedInvoiceRowID uuid.UUID
 	alreadySettled := false
 	err = db.WithTx(ctx, s.pool, func(tx pgx.Tx) error {
+		var claimedInvoiceRowID uuid.UUID
 		err := tx.QueryRow(ctx, `
 			INSERT INTO subscription_invoices (
 				id, subscription_id, workspace_id, app_id, user_id,
@@ -687,7 +689,7 @@ func (s *Service) settleSubscriptionInvoicePaid(
 		if err != nil {
 			return err
 		}
-		return tx.QueryRow(ctx, `
+		if err := tx.QueryRow(ctx, `
 			UPDATE user_subscriptions
 			SET status = 'active',
 			    provider_subscription_id = COALESCE(NULLIF($2, ''), provider_subscription_id),
@@ -699,7 +701,50 @@ func (s *Service) settleSubscriptionInvoicePaid(
 			RETURNING status, provider_subscription_id, current_period_start, current_period_end, latest_invoice_id, updated_at
 		`, sub.ID, strings.TrimSpace(providerSubID), periodStart, periodEnd, invoiceID).Scan(
 			&sub.Status, &sub.ProviderSubscriptionID, &sub.CurrentPeriodStart, &sub.CurrentPeriodEnd, &sub.LatestInvoiceID, &sub.UpdatedAt,
-		)
+		); err != nil {
+			return err
+		}
+
+		if plan.MonthlyCreditNanoUSD > 0 {
+			if _, err := billing.ApplyBalanceTx(ctx, tx, billing.CreditInput{
+				WorkspaceID:    sub.WorkspaceID,
+				AppID:          sub.AppID,
+				UserID:         sub.UserID,
+				AmountNanoUSD:  plan.MonthlyCreditNanoUSD,
+				EntryType:      "recharge",
+				IdempotencyKey: fmt.Sprintf("sub_invoice:%s:%s", provider, invoiceID),
+				ReferenceType:  "subscription_invoice",
+				ReferenceID:    claimedInvoiceRowID.String(),
+				Metadata: map[string]any{
+					"plan_id":             plan.ID,
+					"plan_slug":           plan.Slug,
+					"provider_invoice_id": invoiceID,
+				},
+			}); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `UPDATE subscription_invoices SET credited_nano_usd = $2 WHERE id = $1`, claimedInvoiceRowID, plan.MonthlyCreditNanoUSD); err != nil {
+				return err
+			}
+		}
+
+		if plan.MonthlyRequestQuota > 0 {
+			grant, err := billing.CreateQuotaGrantTx(ctx, tx, billing.CreateQuotaGrantInput{
+				WorkspaceID: sub.WorkspaceID,
+				AppID:       sub.AppID,
+				UserID:      sub.UserID,
+				Name:        fmt.Sprintf("%s (%s)", plan.Name, invoiceID),
+				LimitCount:  plan.MonthlyRequestQuota,
+				ExpiresAt:   periodEnd,
+			})
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `UPDATE subscription_invoices SET quota_grant_id = $2 WHERE id = $1`, claimedInvoiceRowID, grant.ID); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -711,43 +756,6 @@ func (s *Service) settleSubscriptionInvoicePaid(
 		}
 		return &cur, nil
 	}
-
-	if plan.MonthlyCreditNanoUSD > 0 {
-		if _, err := s.ledger.Credit(ctx, billing.CreditInput{
-			WorkspaceID:    sub.WorkspaceID,
-			AppID:          sub.AppID,
-			UserID:         sub.UserID,
-			AmountNanoUSD:  plan.MonthlyCreditNanoUSD,
-			EntryType:      "recharge",
-			IdempotencyKey: fmt.Sprintf("sub_invoice:%s:%s", provider, invoiceID),
-			ReferenceType:  "subscription_invoice",
-			ReferenceID:    claimedInvoiceRowID.String(),
-			Metadata: map[string]any{
-				"plan_id":             plan.ID,
-				"plan_slug":           plan.Slug,
-				"provider_invoice_id": invoiceID,
-			},
-		}); err != nil {
-			return nil, err
-		}
-		_, _ = s.pool.Exec(ctx, `UPDATE subscription_invoices SET credited_nano_usd = $2 WHERE id = $1`, claimedInvoiceRowID, plan.MonthlyCreditNanoUSD)
-	}
-
-	if plan.MonthlyRequestQuota > 0 {
-		grant, err := s.ledger.CreateQuotaGrant(ctx, billing.CreateQuotaGrantInput{
-			WorkspaceID: sub.WorkspaceID,
-			AppID:       sub.AppID,
-			UserID:      sub.UserID,
-			Name:        fmt.Sprintf("%s (%s)", plan.Name, invoiceID),
-			LimitCount:  plan.MonthlyRequestQuota,
-			ExpiresAt:   periodEnd,
-		})
-		if err != nil {
-			return nil, err
-		}
-		_, _ = s.pool.Exec(ctx, `UPDATE subscription_invoices SET quota_grant_id = $2 WHERE id = $1`, claimedInvoiceRowID, grant.ID)
-	}
-
 	return &sub, nil
 }
 

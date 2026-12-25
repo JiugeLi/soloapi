@@ -145,11 +145,13 @@ docker compose -f deploy/docker-compose.yml up -d --build
 
 默认访问 [初始化页面](http://localhost/setup)。使用 CLI 时，在对应终端执行 `export SOLOAPI_URL=http://localhost`。Compose 默认通过 80 端口提供 Web 代理。请在受控环境中完成初始化，替换开发凭据后再对外开放。
 
-如需启用 Redis 加速，执行以下命令。
+如需启用 Redis 加速，叠加 Redis override 文件并启用同名的 profile：
 
 ```bash
-REDIS_URL=redis://redis:6379/0 docker compose -f deploy/docker-compose.yml --profile redis up -d --build
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.redis.yml --profile redis up -d --build
 ```
+
+`soloapi-core` 只有在 `/healthz` 返回成功（该接口会探测 PostgreSQL）后才标记为健康，`soloapi-web` 等待其健康后再启动。Redis override 为 Core 设置 `REDIS_URL=redis://redis:6379/0` 并等待 `redis-cli ping`，因此仅启用 profile 不会拉起一个未被使用的 Redis。使用外部 Redis 时不要叠加 override 文件，直接设置 `REDIS_URL` 即可。
 
 ## Redis 可选加速与故障处理
 
@@ -173,11 +175,32 @@ REDIS_URL=redis://redis:6379/0 docker compose -f deploy/docker-compose.yml --pro
 
 使用 `soloapi chat --stream` 或 `soloapi text --stream` 时，请先检查退出码，再使用输出结果。即使 HTTP 状态为 200，只要读取失败或 CLI 收到错误尾字段，命令就会返回非零退出码，并将错误写到标准错误流。已打印的内容仍保留在标准输出中。部分用量可能已经结算，请先核对请求日志再重试。
 
-缓冲响应通过 `X-SoloAPI-Charge-Nano-USD`（整数 nano-USD）返回本次实扣金额，客户端无需查询请求日志即可展示本次请求费用。钱包无法覆盖全部应付金额时，同一响应通过 `X-SoloAPI-Undercollected-Nano-USD` 返回未收差额，请求日志同时记录两项金额。图片生成、语音合成与转写的缓冲响应返回同样的响应头。流式响应在响应头发出后才结算，因此只在请求日志中记录费用。视频任务通过任务对象的 `charge_nano_usd` 字段展示收费金额，仅在任务完成后扣款。
+缓冲响应通过 `X-SoloAPI-Charge-Nano-USD`（整数 nano-USD）返回本次实扣金额，客户端无需查询请求日志即可展示本次请求费用。钱包无法覆盖全部应付金额时，同一响应通过 `X-SoloAPI-Undercollected-Nano-USD` 返回未收差额，请求日志同时记录两项金额。图片生成、语音合成与转写的缓冲响应返回同样的响应头。流式响应在响应头发出后才结算，因此只在请求日志中记录费用。视频任务通过任务对象的 `charge_nano_usd` 字段展示收费金额，仅在任务完成后扣款；任务完成后下载 `GET /v1/videos/{id}/content` 时，同一实扣金额通过响应头 `X-SoloAPI-Charge-Nano-USD` 返回。
 
 任务预算的过期时间随活动顺延。每次携带 `X-SoloAPI-Task-Id` 的子调用会把预留过期时间向后推 30 分钟，不改变预留金额，因此长时间运行的智能体在持续调用期间不会丢失预算。停止调用的任务通过预留回收释放未使用预算。
 
+已支付的会员订阅发票在同一个 PostgreSQL 事务中激活订阅、计入包含的钱包额度并创建请求配额。任一步骤失败时这些变更都不会保留，支付渠道重试同一发票的 webhook 会且只会补发一次额度与配额。已结算发票的重复投递不会再次计入额度或创建配额。
+
 工作区通过 `billing:manage` 权限配置支付账户。能配置支付账户的工作区也会自行提供支付凭据与 webhook 密钥，因此可以为自己工作区的订单签署 webhook 事件并给钱包充值。请把 `billing:manage` 视为该工作区余额的控制权，只授予可信人员；若由平台方统一承担上游模型成本，请先将钱包充值记录与支付渠道核对，再计入收入。漏洞报告方式见 [SECURITY.md](SECURITY.md)。
+
+## 工作空间与应用边界
+
+生产环境按主机名或自定义域名定位工作空间，忽略开发用的 `X-SoloAPI-Workspace-Slug`。公开注册、登录和密码找回只接受当前空间的 `app_id`。控制台通过会话认证后，用 `X-SoloAPI-Admin-Workspace` 指定空间短名。空间不存在或无权访问时返回 403。具体操作仍需单独授权。
+
+公开登录与应用运行时登录共用密码尝试次数。按工作空间、应用和规范化邮箱计数，固定 15 分钟内可尝试 5 次。成功后清零，超限后返回 HTTP 429，直到窗口到期。
+
+持有 `billing:manage` 权限的人可以配置支付回调密钥并为本空间钱包入账。仅向可信人员授权，确认收入前应与支付机构对账。参见[安全说明](SECURITY.md)和[双应用交付与对账示例](examples/reference-journeys/README.md)。
+
+停用非默认 App（`PATCH /api/v1/workspaces/{workspaceId}/apps/{appId}`，请求体 `{"status":"disabled"}`）会立即拒绝该 App 的网关 API 密钥与 Runtime Token（`401`），以及已有门户会话、注册、登录与密码找回（`403 app_disabled`）。已有用户、钱包、会话、请求日志与账本记录全部保留，重新启用后即可恢复访问；内置 SoloMux App 不可停用。
+
+工作区所有者角色同时受成员修改与邀请接受保护：接受邀请不能移除最后一个所有者；授予所有者权限或修改现有所有者角色需要由当前仍具备所有者转移权限的人创建邀请。
+
+## 退款
+
+部分退款时，调用 `POST /api/v1/payment/orders/{orderId}/refund`，将 `amount_minor` 设为正整数，单位为订单币种的最小货币单位。例如美元订单传 `200` 表示退 2 美元。**新申请省略金额或传 0 会退还全部剩余可退金额。** 负数返回 HTTP 400。重试时请沿用原 `Idempotency-Key` 和金额。同一键改传不同的正数金额会返回 HTTP 409，请先核对原退款记录再决定是否发起新退款。
+
+如果 Stripe 返回退款成功，但金额或币种与申请不符，SoloAPI 会保留待确认状态（HTTP 202），钱包余额不变。请先在 Stripe 核对原退款，再用 SoloAPI 退款 ID 调用 `POST /api/v1/payment/refunds/{refundId}/reconcile`。金额或币种不符的单笔退款回调也无法完成结算。差异未查清前，请勿另发退款。
+
 
 ## 为一个模型供应商配置多把密钥
 
@@ -199,7 +222,7 @@ API 密钥每日限额按预留发生时的 UTC 日期计算，包括进行中�
 
 ### 数据库升级
 
-从 `migrations/0001_init.sql` 到 `0015_request_cost_known.sql` 的迁移采用增量、幂等设计。`cmd/server` 启动时通过 `db.Migrate` 自动执行。升级生产环境前，先使用 `deploy/backup.sh` 备份 PostgreSQL。
+从 `migrations/0001_init.sql` 到 `0017_deployment_runtime_tokens.sql` 的迁移采用增量、幂等设计。`cmd/server` 启动时通过 `db.Migrate` 自动执行。升级生产环境前，先使用 `deploy/backup.sh` 备份 PostgreSQL。
 
 ### 后台恢复与分析对账
 
@@ -208,6 +231,7 @@ API 密钥每日限额按预留发生时的 UTC 日期计算，包括进行中�
 3. **请求日志与采集保留**。`internal/analytics` 在队列饱和时同步写入 `request_logs`，或回退到 `request_log_outbox`。后台每 2 秒及正常关闭时处理待写记录。脱敏会话采集默认关闭（`session_capture_enabled = false`），开启后记录到期会定期清理。
 4. **按小时重建汇总**。手动或定时调用 `POST /api/v1/analytics/rollups/rebuild`，可按 `workspace_id`、`from`、`to` 限定范围。系统从 `request_logs` 幂等重建 `usage_hourly_rollups`，并与 `ledger_entries` 核对总额。
 5. **缺失上游成本（`cost_known`）**。计费请求未配置采购价时，`request_logs.cost_known`（及 `video_jobs.cost_known`）为 `false`，此时记录的 0 成本表示「未知」而非免费。`GET /api/v1/request-logs` 汇总与 `/api/v1/analytics/overview` 返回 `unknown_cost_requests` 与 `cost_complete`，小时汇总按分桶累计 `unknown_cost_requests`；管理台将这些请求的成本与毛利显示为「未知」，不再呈现 100% 毛利。
+6. **部署运行时令牌（`internal/deploy`）**。每次 Cloudflare Workers 部署都会保存其所上传版本绑定令牌的哈希（`app_deployments.runtime_token_hash`）。只有新版本验证为线上版本后，应用接受的 Runtime Token 才会切换，因此进行中、失败或冲突的部署不会影响线上应用；验证通过的回滚会恢复被重新激活版本的令牌。激活发生在验证之前：如果验证读取失败，系统会重试读取；仍然失败时重新激活此前线上版本，使远端 Worker 与仍在使用的令牌保持一致，再以可重试的提示结束本次部署或回滚。在写入进行中的部署记录后，部署或回滚会在不受客户端请求取消影响的有界上下文中继续执行，因此客户端在激活阶段断开也会完成并记录最终状态，不会留下阻塞后续操作的记录。`0017` 之前创建的部署没有保存哈希，回滚时保持当前令牌不变，重新部署即可轮换。因进程崩溃或最终状态写入失败而停留在 `running` 或 `rolling_back` 的部署/回滚记录，在其最后更新时间超过有界操作窗口（5 分钟加 1 分钟余量）后会被回收：服务器启动时以及该应用下一次部署或回滚前，过期的 `running` 记录转为 `failed`，过期的 `rolling_back` 记录恢复为 `rolled_back`，并更新错误信息提示重试。窗口内更新过的记录不会被改动，因此并发操作仍会返回 `409 deployment_in_progress`。如果被中断的操作已经记录了某个 Worker 版本，回收前会先读取远端当前激活版本：若 Cloudflare 已经在提供该版本，Core 会重新激活此前记录的活跃版本，使远端 Worker 继续与仍被接受的 Runtime Token 保持一致，并在记录中写明恢复结果（若没有此前的活跃版本或恢复失败，则注明远端版本未经验证）；若远端提供的是其他版本或读取失败，则只完成本地记录的状态收敛。
 
 ## 完整验证
 
