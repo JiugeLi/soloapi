@@ -186,11 +186,14 @@ Public registration, login and password recovery accept an `app_id` selector, an
 
 Disabling a non-default App (`PATCH /api/v1/workspaces/{workspaceId}/apps/{appId}` with `{"status":"disabled"}`) immediately rejects its gateway API keys and runtime tokens (`401`) as well as its existing portal sessions, registration, login and password recovery (`403 app_disabled`). Existing users, wallets, sessions, request logs and ledger rows are kept, so re-enabling the App restores access. The built-in SoloMux App cannot be disabled.
 
+
 Payment accounts are configured per Workspace under `billing:manage`. A Workspace that can configure a payment account also supplies its own provider credentials and webhook secret, so it can sign webhook events for its own orders and credit its own wallet. Treat `billing:manage` as control of that Workspace's credit balance: grant it only to people you would trust to top up the wallet, and when the installation funds upstream providers centrally, reconcile wallet credits against the payment provider before treating them as revenue.
 
 After session authentication, the console sends `X-SoloAPI-Admin-Workspace` with the selected slug. Unknown or inaccessible selections return 403. Each operation still requires its own permission.
 
 Public and App Runtime password login share five attempts per Workspace, App and normalized email in a fixed 15-minute window. Success clears the counter. Further attempts return HTTP 429 until expiry.
+
+Workspace owner roles are protected across both member updates and invitation acceptance: accepting an invitation cannot demote the last remaining owner, and changing an existing owner's role requires an invitation created by someone who still holds owner-transfer authority.
 
 ## Refunds
 

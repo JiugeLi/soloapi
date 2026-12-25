@@ -357,6 +357,61 @@ func (h *Handler) handleAcceptInvitation(w http.ResponseWriter, r *http.Request)
 			return errEmailMismatch
 		}
 
+		// Accepting an invitation must not bypass the owner-role guards enforced on direct
+		// member updates: an existing member's role may only change through an invitation
+		// whose creator still holds owner-transfer authority, and the last remaining owner
+		// cannot be demoted.
+		rows, err := tx.Query(r.Context(), `
+			SELECT user_id, role
+			FROM workspace_members
+			WHERE workspace_id = $1
+			FOR UPDATE
+		`, inv.WorkspaceID)
+		if err != nil {
+			return err
+		}
+		var (
+			existingRole  string
+			hasMembership bool
+			ownerCount    int
+		)
+		for rows.Next() {
+			var (
+				uid  uuid.UUID
+				role string
+			)
+			if err := rows.Scan(&uid, &role); err != nil {
+				rows.Close()
+				return err
+			}
+			if role == auth.WorkspaceRoleOwner {
+				ownerCount++
+			}
+			if uid == p.UserID {
+				hasMembership = true
+				existingRole = role
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if hasMembership && (existingRole == auth.WorkspaceRoleOwner || inv.Role == auth.WorkspaceRoleOwner) {
+			if existingRole == auth.WorkspaceRoleOwner && inv.Role != auth.WorkspaceRoleOwner && ownerCount <= 1 {
+				return errLastOwnerProtected
+			}
+			canOwner := false
+			if inv.InvitedBy != nil {
+				canOwner, err = canGrantOwnerRoleTx(r.Context(), tx, inv.WorkspaceID, *inv.InvitedBy)
+				if err != nil {
+					return err
+				}
+			}
+			if !canOwner {
+				return errOwnerPrivilege
+			}
+		}
+
 		perms := auth.WorkspaceRolePermissions(inv.Role)
 		if _, err := tx.Exec(r.Context(), `
 			INSERT INTO workspace_members (workspace_id, user_id, role, permissions, updated_at)
@@ -385,6 +440,10 @@ func (h *Handler) handleAcceptInvitation(w http.ResponseWriter, r *http.Request)
 			httpx.WriteError(w, http.StatusConflict, "invitation_conflict", err.Error())
 		case errors.Is(err, errEmailMismatch):
 			httpx.WriteError(w, http.StatusForbidden, "email_mismatch", err.Error())
+		case errors.Is(err, errOwnerPrivilege):
+			httpx.WriteError(w, http.StatusForbidden, "forbidden", err.Error())
+		case errors.Is(err, errLastOwnerProtected):
+			httpx.WriteError(w, http.StatusConflict, "last_owner_protected", err.Error())
 		default:
 			httpx.WriteError(w, http.StatusInternalServerError, "accept_failed", err.Error())
 		}
@@ -400,6 +459,38 @@ func (h *Handler) handleAcceptInvitation(w http.ResponseWriter, r *http.Request)
 		"ok":         true,
 		"invitation": inv,
 	})
+}
+
+// canGrantOwnerRoleTx reports whether userID currently holds owner-transfer authority in
+// workspaceID: the system owner, or a workspace member whose role allows transferring ownership.
+func canGrantOwnerRoleTx(ctx context.Context, tx pgx.Tx, workspaceID, userID uuid.UUID) (bool, error) {
+	var systemRole string
+	err := tx.QueryRow(ctx, `SELECT system_role FROM users WHERE id = $1`, userID).Scan(&systemRole)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	if systemRole == "owner" {
+		return true, nil
+	}
+	var (
+		role  string
+		perms []string
+	)
+	err = tx.QueryRow(ctx, `
+		SELECT role, permissions
+		FROM workspace_members
+		WHERE workspace_id = $1 AND user_id = $2
+	`, workspaceID, userID).Scan(&role, &perms)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	return auth.WorkspaceRoleAllows(role, perms, auth.WorkspaceActionTransferOwner), nil
 }
 
 func (h *Handler) handleUpdateMemberRole(authSvc *auth.Service) http.HandlerFunc {
