@@ -178,6 +178,8 @@ A buffered response reports the settled debit in `X-SoloAPI-Charge-Nano-USD` (in
 
 A task budget's expiry follows activity. Each sub-call that presents `X-SoloAPI-Task-Id` pushes the hold's expiry forward by 30 minutes without changing the reserved amount, so a long agent run keeps its budget while it is working. A run that stops calling releases its unused budget through hold recovery.
 
+A paid membership invoice activates the subscription, credits its included wallet amount and creates its request-quota grant in one PostgreSQL transaction. If any step fails, none of them stays applied, so a retried webhook for the same invoice delivers the missing credit and quota once. Duplicate deliveries of a settled invoice do not credit or grant again.
+
 ## Workspace and App boundaries
 
 `X-SoloAPI-Workspace-Slug` is a development affordance for addressing a second Workspace from `localhost` and for tests. With `ENV=prod` the server ignores the header and resolves Workspaces from Host or `custom_domain` only.

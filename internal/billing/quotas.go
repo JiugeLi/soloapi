@@ -91,6 +91,19 @@ func normalizeQuotaModels(in []string) []string {
 
 // CreateQuotaGrant creates a request-quota grant for a unified user.
 func (l *Ledger) CreateQuotaGrant(ctx context.Context, in CreateQuotaGrantInput) (QuotaGrant, error) {
+	return createQuotaGrant(ctx, l.pool, in)
+}
+
+// CreateQuotaGrantTx creates a request-quota grant inside an existing transaction.
+func CreateQuotaGrantTx(ctx context.Context, tx pgx.Tx, in CreateQuotaGrantInput) (QuotaGrant, error) {
+	return createQuotaGrant(ctx, tx, in)
+}
+
+type quotaGrantQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func createQuotaGrant(ctx context.Context, q quotaGrantQuerier, in CreateQuotaGrantInput) (QuotaGrant, error) {
 	in.Name = strings.TrimSpace(in.Name)
 	if in.Name == "" || in.LimitCount <= 0 {
 		return QuotaGrant{}, errors.New("valid name and positive limit_count are required")
@@ -101,7 +114,7 @@ func (l *Ledger) CreateQuotaGrant(ctx context.Context, in CreateQuotaGrantInput)
 	models := normalizeQuotaModels(in.AllowedModels)
 
 	var g QuotaGrant
-	err := l.pool.QueryRow(ctx, `
+	err := q.QueryRow(ctx, `
 		INSERT INTO quota_grants (id, workspace_id, app_id, user_id, name, limit_count, allowed_models, expires_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
 		RETURNING id, workspace_id, app_id, user_id, name, limit_count, used_count, reserved_count, allowed_models, expires_at, is_active, created_at, updated_at
