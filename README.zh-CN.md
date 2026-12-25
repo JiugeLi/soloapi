@@ -189,6 +189,8 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.redis.yml -
 
 持有 `billing:manage` 权限的人可以配置支付回调密钥并为本空间钱包入账。仅向可信人员授权，确认收入前应与支付机构对账。参见[安全说明](SECURITY.md)和[双应用交付与对账示例](examples/reference-journeys/README.md)。
 
+停用非默认 App（`PATCH /api/v1/workspaces/{workspaceId}/apps/{appId}`，请求体 `{"status":"disabled"}`）会立即拒绝该 App 的网关 API 密钥与 Runtime Token（`401`），以及已有门户会话、注册、登录与密码找回（`403 app_disabled`）。已有用户、钱包、会话、请求日志与账本记录全部保留，重新启用后即可恢复访问；内置 SoloMux App 不可停用。
+
 ## 为一个模型供应商配置多把密钥
 
 进入 **Admin → Providers**，编辑供应商，添加带名称的上游密钥并保存。更换时可在同一次编辑中添加新密钥，并为旧密钥选择 **Remove on save**。模型和路由继续使用原供应商配置。
