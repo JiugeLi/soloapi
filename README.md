@@ -192,6 +192,12 @@ After session authentication, the console sends `X-SoloAPI-Admin-Workspace` with
 
 Public and App Runtime password login share five attempts per Workspace, App and normalized email in a fixed 15-minute window. Success clears the counter. Further attempts return HTTP 429 until expiry.
 
+## Refunds
+
+For a partial refund, send a positive integer `amount_minor` in the order currency’s smallest unit to `POST /api/v1/payment/orders/{orderId}/refund`. For example, `200` refunds USD 2 on a USD order. **Omitting the amount or sending zero refunds the entire remaining amount on a new request.** Negative amounts return HTTP 400. Retry with the same `Idempotency-Key` and amount. A different positive amount under that key returns HTTP 409. Check the original refund before starting another one.
+
+If a Stripe refund response reports success with a different amount or currency, SoloAPI keeps the refund pending (HTTP 202) and leaves the wallet unchanged. Check the original refund in Stripe, then call `POST /api/v1/payment/refunds/{refundId}/reconcile` with the SoloAPI refund ID. A conflicting individual refund webhook also cannot settle the request. Investigate persistent differences before issuing any new refund.
+
 ## Multiple API keys for one model provider
 
 Open **Admin → Providers** and edit the existing provider. Add a named upstream key and save. To replace a key, add its replacement and select **Remove on save** on the old key in the same edit. The model and its routes keep using the provider you already configured.

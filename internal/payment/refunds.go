@@ -68,6 +68,10 @@ func (s *Service) RefundOrder(ctx context.Context, orderID uuid.UUID) (RechargeO
 
 // RefundOrderWithOptions executes a two-phase lock-free provider refund and reverses wallet credits only after provider confirmation.
 func (s *Service) RefundOrderWithOptions(ctx context.Context, in RefundOrderInput) (RechargeOrder, PaymentRefund, error) {
+	if in.AmountMinor < 0 {
+		return RechargeOrder{}, PaymentRefund{}, ErrAmountMismatch
+	}
+
 	opKey := strings.TrimSpace(in.OperationKey)
 	if opKey == "" {
 		opKey = "refund-" + uuid.NewString()
@@ -108,7 +112,7 @@ func (s *Service) RefundOrderWithOptions(ctx context.Context, in RefundOrderInpu
 			FOR UPDATE
 		`, opKey), &refund)
 		if err == nil {
-			if refund.OrderID != order.ID {
+			if refund.OrderID != order.ID || (in.AmountMinor > 0 && refund.AmountMinor != in.AmountMinor) {
 				return ErrIdempotencyConflict
 			}
 			if refund.Status == "confirmed" {
@@ -202,6 +206,17 @@ func (s *Service) RefundOrderWithOptions(ctx context.Context, in RefundOrderInpu
 	return s.executeProviderRefundAndConfirm(ctx, order, refund)
 }
 
+// Stripe reports amounts in the same minor units as the persisted refund.
+func checkStripeRefundMoney(refund PaymentRefund, resp stripeRefundResp) error {
+	if resp.Amount != refund.AmountMinor {
+		return ErrAmountMismatch
+	}
+	if !strings.EqualFold(resp.Currency, refund.Currency) {
+		return ErrCurrencyMismatch
+	}
+	return nil
+}
+
 func (s *Service) executeProviderRefundAndConfirm(ctx context.Context, order RechargeOrder, refund PaymentRefund) (RechargeOrder, PaymentRefund, error) {
 	if order.Provider == "manual" || order.PaymentAccountID == nil {
 		return s.confirmRefundTx(ctx, order.ID, refund.ID, "manual:"+refund.ID.String(), []byte(`{"manual":true}`))
@@ -267,6 +282,10 @@ func (s *Service) executeProviderRefundAndConfirm(ctx context.Context, order Rec
 
 		switch strings.ToLower(resp.Status) {
 		case "succeeded":
+			// Keep the provider ID for polling. A mismatch is not proof of failure.
+			if err := checkStripeRefundMoney(refund, resp); err != nil {
+				return s.failRefundAttempt(ctx, order.ID, refund.ID, err.Error(), false)
+			}
 			return s.confirmRefundTx(ctx, order.ID, refund.ID, resp.ID, rawResp)
 		case "failed", "canceled":
 			msg := resp.FailureReason
@@ -721,6 +740,9 @@ func (s *Service) reconcileStripeSingleRefundWebhook(ctx context.Context, acct P
 
 		switch strings.ToLower(rf.Status) {
 		case "succeeded":
+			if err := checkStripeRefundMoney(ref, rf); err != nil {
+				return err
+			}
 			return s.applyConfirmedRefundInTx(ctx, tx, &order, &ref)
 		case "failed", "canceled":
 			msg := rf.FailureReason

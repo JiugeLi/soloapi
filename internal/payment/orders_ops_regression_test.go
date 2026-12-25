@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+
+	"github.com/JiugeLi/soloapi/internal/billing"
 )
 
 func TestManualMarkPaidGuardsAndCancelledOrder(t *testing.T) {
@@ -216,4 +218,54 @@ func TestPackageAndPlanRejectUnsupportedCurrency(t *testing.T) {
 	if badPlan.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for unsupported plan currency, got %d %s", badPlan.Code, badPlan.Body.String())
 	}
+}
+
+func TestManualRefundAmount(t *testing.T) {
+	env := setupPaymentEnv(t)
+	ctx := context.Background()
+	created := callJSON(t, env.router, http.MethodPost, "/api/v1/payment/orders", env.buyerTok, map[string]any{
+		"package_id": env.pkgID.String(), "provider": "manual",
+	})
+	var order struct {
+		ID string `json:"id"`
+	}
+	if created.Code != http.StatusCreated || json.Unmarshal(created.Body.Bytes(), &order) != nil || order.ID == "" {
+		t.Fatalf("create manual order: %d %s", created.Code, created.Body.String())
+	}
+	path := "/api/v1/payment/orders/" + order.ID
+	if paid := callJSON(t, env.router, http.MethodPost, path+"/mark-paid", env.ownerTok, map[string]any{}); paid.Code != http.StatusOK {
+		t.Fatalf("mark paid: %d %s", paid.Code, paid.Body.String())
+	}
+
+	refund := func(key string, amount, want int) {
+		t.Helper()
+		rec := callJSONWithHeaders(t, env.router, http.MethodPost, path+"/refund", env.ownerTok, map[string]string{"Idempotency-Key": key}, map[string]any{"amount_minor": amount})
+		if rec.Code != want {
+			t.Errorf("refund %s amount %d: got HTTP %d, want %d", key, amount, rec.Code, want)
+		}
+	}
+	check := func(rows, refunded int, balance int64) {
+		t.Helper()
+		var count, minor int
+		if err := env.pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM payment_refunds WHERE order_id = o.id), o.refunded_minor FROM recharge_orders o WHERE o.id = $1`, order.ID).Scan(&count, &minor); err != nil {
+			t.Fatal(err)
+		}
+		wallet, err := env.ledger.GetWallet(ctx, env.wsID, env.appID, env.buyerID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if count != rows || minor != refunded || wallet.BalanceNanoUSD != balance {
+			t.Fatalf("refund rows / refunded minor / wallet nano USD = %d / %d / %d, want %d / %d / %d", count, minor, wallet.BalanceNanoUSD, rows, refunded, balance)
+		}
+	}
+	refund("partial", 200, http.StatusOK)
+	refund("partial", 200, http.StatusOK)
+	refund("partial", 300, http.StatusConflict)
+	refund("partial", -1, http.StatusBadRequest)
+	refund("remainder", -1, http.StatusBadRequest)
+	check(1, 200, 8*billing.NanoUSDPerUSD)
+	// A rejected request must leave its key available for the corrected request.
+	refund("remainder", 0, http.StatusOK)
+	refund("remainder", 0, http.StatusOK)
+	check(2, 1000, 0)
 }
