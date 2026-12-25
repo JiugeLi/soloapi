@@ -153,4 +153,17 @@ func TestInvitationAcceptanceCannotBypassOwnerGuards(t *testing.T) {
 	if role, ok := memberRole(thirdOwnerID); !ok || role != "owner" {
 		t.Fatalf("third owner role: role=%q found=%v", role, ok)
 	}
+
+	// Recheck authority even when the recipient has never joined the workspace.
+	newID, newTok := register("newowner@test.dev")
+	pending := invite(secondOwnerTok, "newowner@test.dev", "owner")
+	if r := doJSON(t, h, http.MethodDelete, "/api/v1/workspaces/"+initRes.WorkspaceID+"/members/"+secondOwnerID, "main.soloapi.test", ownerTok, nil); r.Code != http.StatusOK {
+		t.Fatalf("remove inviter: %d %s", r.Code, r.Body.String())
+	}
+	if r := accept(newTok, pending); r.Code != http.StatusForbidden {
+		t.Fatalf("owner invite after inviter removal: got %d, want 403", r.Code)
+	}
+	if _, ok := memberRole(newID); ok || ownerRows() != 2 {
+		t.Fatal("rejected invitation changed workspace membership")
+	}
 }

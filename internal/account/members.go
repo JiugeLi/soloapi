@@ -358,7 +358,7 @@ func (h *Handler) handleAcceptInvitation(w http.ResponseWriter, r *http.Request)
 		}
 
 		// Accepting an invitation must not bypass the owner-role guards enforced on direct
-		// member updates: an existing member's role may only change through an invitation
+		// member updates: owner grants and demotions require an invitation
 		// whose creator still holds owner-transfer authority, and the last remaining owner
 		// cannot be demoted.
 		rows, err := tx.Query(r.Context(), `
@@ -371,9 +371,8 @@ func (h *Handler) handleAcceptInvitation(w http.ResponseWriter, r *http.Request)
 			return err
 		}
 		var (
-			existingRole  string
-			hasMembership bool
-			ownerCount    int
+			existingRole string
+			ownerCount   int
 		)
 		for rows.Next() {
 			var (
@@ -388,7 +387,6 @@ func (h *Handler) handleAcceptInvitation(w http.ResponseWriter, r *http.Request)
 				ownerCount++
 			}
 			if uid == p.UserID {
-				hasMembership = true
 				existingRole = role
 			}
 		}
@@ -396,7 +394,7 @@ func (h *Handler) handleAcceptInvitation(w http.ResponseWriter, r *http.Request)
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		if hasMembership && (existingRole == auth.WorkspaceRoleOwner || inv.Role == auth.WorkspaceRoleOwner) {
+		if existingRole == auth.WorkspaceRoleOwner || inv.Role == auth.WorkspaceRoleOwner {
 			if existingRole == auth.WorkspaceRoleOwner && inv.Role != auth.WorkspaceRoleOwner && ownerCount <= 1 {
 				return errLastOwnerProtected
 			}

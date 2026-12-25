@@ -44,6 +44,7 @@ This file applies to the whole repository, regardless of the coding tool. Start 
   - First bootstrapped user is `system_role = 'owner'`; delegated admins have `system_role = 'admin'` with explicit `system_permissions TEXT[]`.
   - Default Workspace (`is_default = true`) maps to the main domain; custom Workspaces resolve by `custom_domain` (or dev header). Production ignores `X-SoloAPI-Workspace-Slug`. Validate public App selectors with `AppBelongsToWorkspace`.
   - Apply `X-SoloAPI-Admin-Workspace` only after session authentication. Preserve principal identity and check membership and action permissions separately. Keep invitations and roles in `internal/account` and `internal/auth`.
+  - At invitation acceptance, recheck owner-transfer authority for owner grants (including new members) and demotions. Preserve the last owner.
   - Public and App Runtime password login must share `Service.Login` and its PostgreSQL limit.
 
 For open-ended work follow the [goals, priorities and autonomous protocol](docs/iteration.md). Treat [dated audits](docs/audit/) as historical leads. Verify against current issues, PRs and tests. Keep run notes in the PR.
