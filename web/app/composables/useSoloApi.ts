@@ -67,6 +67,7 @@ export function useSoloApi() {
   const activeWorkspacePermissions = useState<string[]>('soloapi_active_ws_perms', () => [])
 
   function setToken(value: string) {
+    if (token.value !== value) setWorkspaceSlug('')
     token.value = value
     if (import.meta.client) {
       if (value) localStorage.setItem(TOKEN_KEY, value)
@@ -91,8 +92,8 @@ export function useSoloApi() {
     if (token.value) {
       headers['Authorization'] = `Bearer ${token.value}`
     }
-    if (workspaceSlug.value) {
-      headers['X-SoloAPI-Workspace-Slug'] = workspaceSlug.value
+    if (token.value && workspaceSlug.value && path !== '/api/v1/auth/logout') {
+      headers['X-SoloAPI-Admin-Workspace'] = workspaceSlug.value
     }
 
     const res = await fetch(path, { ...opts, headers })

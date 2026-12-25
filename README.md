@@ -184,6 +184,10 @@ Public registration, login and password recovery accept an `app_id` selector, an
 
 Payment accounts are configured per Workspace under `billing:manage`. A Workspace that can configure a payment account also supplies its own provider credentials and webhook secret, so it can sign webhook events for its own orders and credit its own wallet. Treat `billing:manage` as control of that Workspace's credit balance: grant it only to people you would trust to top up the wallet, and when the installation funds upstream providers centrally, reconcile wallet credits against the payment provider before treating them as revenue.
 
+After session authentication, the console sends `X-SoloAPI-Admin-Workspace` with the selected slug. Unknown or inaccessible selections return 403. Each operation still requires its own permission.
+
+Public and App Runtime password login share five attempts per Workspace, App and normalized email in a fixed 15-minute window. Success clears the counter. Further attempts return HTTP 429 until expiry.
+
 ## Multiple API keys for one model provider
 
 Open **Admin → Providers** and edit the existing provider. Add a named upstream key and save. To replace a key, add its replacement and select **Remove on save** on the old key in the same edit. The model and its routes keep using the provider you already configured.

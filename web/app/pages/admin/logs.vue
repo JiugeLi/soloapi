@@ -122,7 +122,7 @@ async function exportLogs(format: 'csv' | 'jsonl') {
     query.set('format', format)
     const headers: Record<string, string> = {}
     if (token.value) headers.Authorization = `Bearer ${token.value}`
-    if (workspaceSlug.value) headers['X-SoloAPI-Workspace-Slug'] = workspaceSlug.value
+    if (workspaceSlug.value) headers['X-SoloAPI-Admin-Workspace'] = workspaceSlug.value
     const res = await fetch(`/api/v1/request-logs/export?${query.toString()}`, { headers })
     if (!res.ok) throw new Error(`Export failed (HTTP ${res.status})`)
     const blob = await res.blob()
