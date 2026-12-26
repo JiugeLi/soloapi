@@ -113,10 +113,7 @@ function badgeColor(status: string): 'success' | 'error' | 'warning' | 'neutral'
 <template>
   <div class="space-y-6">
     <div>
-      <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? 'App 发布到 Cloudflare Workers' : 'App Deployment (Cloudflare Workers)' }}</h1>
-      <p class="text-sm text-slate-500 mt-0.5">
-        {{ isZh ? '可选发布通道：SoloAPI Core 自身零云绑定，仅帮你的用户 App 自动发布至 Cloudflare 并注入 Runtime 凭证' : 'Optional outbound publisher to Cloudflare Workers with auto-injected SOLOAPI_* runtime bindings.' }}
-      </p>
+      <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? 'Cloudflare 发布' : 'Cloudflare deployment' }}</h1>
     </div>
 
     <UAlert v-if="notice" color="success" :title="notice" />

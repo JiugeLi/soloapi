@@ -344,10 +344,7 @@ async function reconcileRefund(refundId: string) {
 <template>
   <div class="space-y-6">
     <div>
-      <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '账务充值、套餐与订单管理' : 'Billing, Packages, Codes & Orders' }}</h1>
-      <p class="text-sm text-slate-500 mt-0.5">
-        {{ isZh ? 'PostgreSQL 强一致账本（nano-USD 整型结算），区分人工调账与原渠道验证支付/退款' : 'Authoritative PostgreSQL ledger with integer nano-USD accounting, verified checkout, and provider refunds.' }}
-      </p>
+      <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '账务与支付' : 'Billing & payments' }}</h1>
     </div>
 
     <UAlert v-if="notice" color="success" :title="notice" />

@@ -220,10 +220,7 @@ function canManageOwner(wsID: string): boolean {
 <template>
   <div class="space-y-6">
     <div>
-      <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? 'Workspace 与 App 管理' : 'Workspaces & Apps' }}</h1>
-      <p class="text-sm text-slate-500 mt-0.5">
-        {{ isZh ? '每个 Workspace 自动拥有一个独立 SoloAPI 用户门户；仅默认空间占用主域名，其余空间通过自定义域名访问' : 'Each Workspace owns a built-in SoloAPI portal and optional custom Apps.' }}
-      </p>
+      <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '空间与应用' : 'Workspaces & apps' }}</h1>
     </div>
 
     <UAlert v-if="errorMsg" color="error" :title="errorMsg" />

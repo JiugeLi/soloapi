@@ -103,10 +103,7 @@ async function toggleUserStatus(u: any) {
 <template>
   <div class="space-y-6">
     <div>
-      <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '统一用户与部分管理员权限' : 'Unified Users & Admin RBAC' }}</h1>
-      <p class="text-sm text-slate-500 mt-0.5">
-        {{ isZh ? '涵盖 SoloAPI 网关用户与各 App 产品终端用户；Owner 可按权限点授予部分管理权限' : 'Manage SoloAPI and App users; Owner may delegate granular admin permissions.' }}
-      </p>
+      <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '用户与权限' : 'Users & permissions' }}</h1>
     </div>
 
     <UAlert v-if="notice" color="success" :title="notice" />

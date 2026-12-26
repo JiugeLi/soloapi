@@ -204,10 +204,7 @@ async function loadCapture() {
   <div class="space-y-6">
     <div class="flex flex-wrap items-center justify-between gap-4">
       <div>
-        <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '请求记录' : 'Gateway Request Logs' }}</h1>
-        <p class="text-sm text-slate-500 mt-0.5">
-          {{ isZh ? '服务端索引分页、多维筛选、脱敏导出与可选会话抓包查看' : 'Server-indexed filtering, pagination, redacted export, and optional session capture inspection.' }}
-        </p>
+        <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '请求记录' : 'Request logs' }}</h1>
       </div>
       <div class="flex flex-wrap gap-2">
         <UButton variant="outline" color="neutral" size="sm" icon="i-lucide-download" @click="exportLogs('csv')">

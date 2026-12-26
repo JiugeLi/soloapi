@@ -467,10 +467,7 @@ async function deleteRouteMapping(id: string) {
     <!-- Header -->
     <div class="flex flex-wrap items-center justify-between gap-4">
       <div>
-        <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '供应商管理' : 'Provider Management' }}</h1>
-        <p class="text-sm text-slate-500 mt-0.5">
-          {{ isZh ? '接入并管理上游大模型/Tool/MCP 供应商，AES-256-GCM 加密密钥并实时探测可用模型' : 'Manage upstream providers, encrypted credentials, and route bindings.' }}
-        </p>
+        <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '供应商' : 'Providers' }}</h1>
       </div>
       <div class="flex flex-wrap gap-2">
         <UButton to="/admin/models" variant="outline" color="neutral" icon="i-lucide-sparkles">

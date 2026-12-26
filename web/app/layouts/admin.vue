@@ -10,62 +10,30 @@ const user = ref<Principal | null>(null)
 const workspace = ref<PortalContext | null>(null)
 const accessibleWorkspaces = ref<Array<{ id: string; slug: string; name: string }>>([])
 const sidebarOpen = ref(false)
-
-const navGroups = computed(() => {
-  const groups = [
-    {
-      key: 'overview',
-      label: t('groupOverview'),
-      items: [
-        { label: t('navOverview'), to: '/admin', icon: 'i-lucide-bar-chart-3', show: hasPermission(user.value, 'analytics:read') },
-      ],
-    },
-    {
-      key: 'gateway',
-      label: t('groupGateway'),
-      items: [
-        { label: t('navProviders'), to: '/admin/providers', icon: 'i-lucide-boxes', show: hasPermission(user.value, 'providers:manage') },
-        { label: t('navModels'), to: '/admin/models', icon: 'i-lucide-sparkles', show: hasPermission(user.value, 'providers:manage') },
-        { label: t('navRouter'), to: '/admin/router', icon: 'i-lucide-route', show: hasPermission(user.value, 'providers:manage') },
-        { label: t('navLogs'), to: '/admin/logs', icon: 'i-lucide-clock', show: hasPermission(user.value, 'analytics:read') },
-        { label: t('navSettings'), to: '/admin/settings', icon: 'i-lucide-settings-2', show: hasPermission(user.value, 'workspaces:manage') },
-      ],
-    },
-    {
-      key: 'workspace',
-      label: t('groupWorkspace'),
-      items: [
-        { label: t('navWorkspaces'), to: '/admin/workspaces', icon: 'i-lucide-briefcase-business', show: hasPermission(user.value, 'workspaces:manage') },
-        { label: t('navDeploy'), to: '/admin/deploy', icon: 'i-lucide-cloud-cog', show: hasPermission(user.value, 'deploy:manage') },
-      ],
-    },
-    {
-      key: 'commerce',
-      label: t('groupCommerce'),
-      items: [
-        { label: t('navBilling'), to: '/admin/billing', icon: 'i-lucide-wallet-cards', show: hasPermission(user.value, 'billing:manage') },
-      ],
-    },
-    {
-      key: 'system',
-      label: t('groupSystem'),
-      items: [
-        { label: t('navUsers'), to: '/admin/users', icon: 'i-lucide-users', show: hasPermission(user.value, 'users:manage') },
-        { label: t('navAccount'), to: '/admin/account', icon: 'i-lucide-user-cog', show: true },
-      ],
-    },
-  ]
-  return groups
-    .map(g => ({ ...g, items: g.items.filter(i => i.show) }))
-    .filter(g => g.items.length > 0)
-})
-
+const desktopNav = ref(true)
 const avatarChar = computed(() => (user.value?.display_name || user.value?.email || 'A').slice(0, 1).toUpperCase())
 
-function isActive(to: string) {
-  if (to === '/admin') return route.path === '/admin'
-  return route.path.startsWith(to)
-}
+const navGroups = computed(() => {
+  return [
+    [
+      { label: t('navOverview'), to: '/admin', icon: 'i-lucide-layout-dashboard', show: hasPermission(user.value, 'analytics:read') },
+      { label: t('navProviders'), to: '/admin/providers', icon: 'i-lucide-boxes', show: hasPermission(user.value, 'providers:manage') },
+      { label: t('navModels'), to: '/admin/models', icon: 'i-lucide-layers', show: hasPermission(user.value, 'providers:manage') },
+      { label: t('navRouter'), to: '/admin/router', icon: 'i-lucide-route', show: hasPermission(user.value, 'providers:manage') },
+      { label: t('navLogs'), to: '/admin/logs', icon: 'i-lucide-clock', show: hasPermission(user.value, 'analytics:read') },
+    ],
+    [
+      { label: t('navWorkspaces'), to: '/admin/workspaces', icon: 'i-lucide-briefcase-business', show: hasPermission(user.value, 'workspaces:manage') },
+      { label: t('navDeploy'), to: '/admin/deploy', icon: 'i-lucide-cloud-cog', show: hasPermission(user.value, 'deploy:manage') },
+      { label: t('navBilling'), to: '/admin/billing', icon: 'i-lucide-wallet-cards', show: hasPermission(user.value, 'billing:manage') },
+    ],
+    [
+      { label: t('navUsers'), to: '/admin/users', icon: 'i-lucide-users', show: hasPermission(user.value, 'users:manage') },
+      { label: t('navSettings'), to: '/admin/settings', icon: 'i-lucide-settings-2', show: hasPermission(user.value, 'workspaces:manage') },
+      { label: t('navAccount'), to: '/admin/account', icon: 'i-lucide-user-cog', show: true },
+    ],
+  ].map(group => group.filter(item => item.show)).filter(group => group.length)
+})
 
 async function loadShellWorkspaces(meUser: Principal) {
   try {
@@ -142,72 +110,37 @@ async function handleLogout() {
 
 <template>
   <div class="sa-console min-h-screen bg-[#f5f7fb] text-slate-900">
-    <!-- Desktop Fixed 220px Sidebar -->
-    <aside class="hidden lg:flex fixed inset-y-0 left-0 z-20 w-[224px] flex-col border-r border-slate-200/80 bg-white shadow-sm">
-      <div class="h-14 px-4 flex items-center gap-2.5 border-b border-slate-100">
-        <div class="w-8 h-8 rounded-lg bg-blue-600 text-white flex items-center justify-center font-bold text-sm shadow-sm">
-          S
-        </div>
-        <div class="min-w-0">
-          <div class="font-semibold text-sm text-slate-900 truncate">{{ t('brand') }}</div>
-          <div class="text-[11px] text-slate-400 truncate">{{ workspace?.name || 'Workspace' }}</div>
-        </div>
-      </div>
-
-      <nav class="flex-1 overflow-y-auto px-3 py-4 space-y-5">
-        <div v-for="group in navGroups" :key="group.key" class="space-y-1">
-          <div class="px-2.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-            {{ group.label }}
-          </div>
-          <NuxtLink
-            v-for="item in group.items"
-            :key="item.to"
-            :to="item.to"
-            class="flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[13px] font-medium transition-colors"
-            :class="isActive(item.to)
-              ? 'bg-blue-50 text-blue-700'
-              : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'"
-          >
-            <UIcon :name="item.icon" class="w-4 h-4 shrink-0" />
-            <span class="truncate">{{ item.label }}</span>
-          </NuxtLink>
-        </div>
-      </nav>
-
-      <div class="p-3 border-t border-slate-100 space-y-2">
-        <UButton to="/" variant="soft" color="primary" block size="sm" icon="i-lucide-sparkles">
-          {{ t('openPortal') }}
-        </UButton>
-      </div>
+    <aside v-if="desktopNav" id="admin-sidebar" class="hidden lg:flex fixed inset-y-0 left-0 z-20 w-[196px] flex-col bg-[#151e30] text-white">
+      <NuxtLink to="/admin" class="flex h-14 shrink-0 items-center gap-2.5 px-5 font-semibold text-lg tracking-tight">
+        <svg width="26" height="26" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+          <rect width="28" height="28" rx="8" fill="#446cff" />
+          <path d="M20 8H11a3 3 0 0 0 0 6h6a3 3 0 0 1 0 6H8" stroke="white" stroke-width="3" stroke-linecap="round" />
+        </svg>
+        {{ t('brand') }}
+      </NuxtLink>
+      <AdminNavigation :groups="navGroups" />
+      <NuxtLink to="/" class="flex items-center gap-2 px-5 py-4 border-t border-white/10 text-[13px] text-slate-300 hover:text-white">
+        <UIcon name="i-lucide-arrow-up-right" class="size-4" />
+        {{ t('openPortal') }}
+      </NuxtLink>
     </aside>
 
-    <!-- Mobile Slideover -->
-    <USlideover v-model:open="sidebarOpen" side="left" :title="t('brand')">
+    <USlideover v-model:open="sidebarOpen" side="left" :title="t('brand')" :ui="{ content: 'max-w-64', body: 'p-0 sm:p-0 bg-[#151e30]' }">
       <template #body>
-        <nav class="space-y-4">
-          <div v-for="group in navGroups" :key="group.key" class="space-y-1">
-            <div class="px-2 text-xs font-semibold uppercase text-slate-400">{{ group.label }}</div>
-            <NuxtLink
-              v-for="item in group.items"
-              :key="item.to"
-              :to="item.to"
-              class="flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-sm font-medium"
-              :class="isActive(item.to) ? 'bg-blue-50 text-blue-700' : 'text-slate-600'"
-              @click="sidebarOpen = false"
-            >
-              <UIcon :name="item.icon" class="w-4 h-4" />
-              <span>{{ item.label }}</span>
-            </NuxtLink>
-          </div>
-        </nav>
+        <AdminNavigation :groups="navGroups" @navigate="sidebarOpen = false" />
       </template>
     </USlideover>
 
     <!-- Main Workspace -->
-    <div class="lg:pl-[224px] flex flex-col min-h-screen">
-      <header class="sticky top-0 z-10 h-14 bg-white/90 backdrop-blur border-b border-slate-200/80 px-3 sm:px-6 flex items-center justify-between gap-2">
+    <div class="flex flex-col min-h-screen" :class="{ 'lg:pl-[196px]': desktopNav }">
+      <header class="sticky top-0 z-10 h-14 bg-white/90 backdrop-blur border-b border-slate-200/80 px-3 sm:px-8 flex items-center justify-between gap-2">
         <div class="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
-          <UButton class="lg:hidden shrink-0" data-testid="mobile-menu-btn" icon="i-lucide-menu" variant="ghost" color="neutral" size="sm" @click="sidebarOpen = true" />
+          <UButton
+            class="hidden lg:inline-flex" variant="ghost" color="neutral" size="sm" icon="i-lucide-panel-left"
+            aria-controls="admin-sidebar" :aria-expanded="desktopNav" :aria-label="isZh ? '切换侧栏' : 'Toggle sidebar'"
+            @click="desktopNav = !desktopNav"
+          />
+          <UButton class="lg:hidden shrink-0" :aria-label="isZh ? '菜单' : 'Menu'" data-testid="mobile-menu-btn" icon="i-lucide-menu" variant="ghost" color="neutral" size="sm" @click="sidebarOpen = true" />
           <div class="flex items-center gap-1.5 sm:gap-2 min-w-0">
             <select
               v-if="accessibleWorkspaces.length > 1"
@@ -220,9 +153,10 @@ async function handleLogout() {
                 {{ ws.name }} ({{ ws.slug }})
               </option>
             </select>
-            <UBadge class="hidden sm:inline-flex shrink-0" color="primary" variant="subtle" size="sm">
-              {{ workspace?.is_default ? (isZh ? '主域名默认空间' : 'Default Workspace') : workspace?.slug }}
-            </UBadge>
+            <div v-else class="flex items-center gap-2 min-w-0 text-sm font-medium text-slate-700">
+              <UIcon name="i-lucide-building-2" class="size-4 shrink-0 text-slate-500" />
+              <span class="truncate">{{ workspace?.name || workspace?.slug }}</span>
+            </div>
           </div>
         </div>
 
@@ -243,7 +177,7 @@ async function handleLogout() {
         </div>
       </header>
 
-      <main class="console-content flex-1 p-4 sm:p-6 max-w-7xl w-full mx-auto">
+      <main class="console-content flex-1 p-4 sm:p-6 min-w-0 w-full lg:px-8">
         <div v-if="user" :key="workspace?.workspace_id || workspaceSlug">
           <slot />
         </div>

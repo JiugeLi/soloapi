@@ -68,10 +68,7 @@ async function save() {
 <template>
   <div class="space-y-6 max-w-3xl">
     <div>
-      <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '网关与门户设置' : 'Gateway & Portal Settings' }}</h1>
-      <p class="text-sm text-slate-500 mt-0.5">
-        {{ isZh ? '配置当前 Workspace 的 SoloAPI 用户门户品牌、默认推荐模型、自定义域名与公告' : 'Configure current Workspace SoloAPI portal branding and custom domain.' }}
-      </p>
+      <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '网关与门户' : 'Gateway & portal' }}</h1>
     </div>
 
     <UAlert v-if="notice" color="success" :title="notice" />

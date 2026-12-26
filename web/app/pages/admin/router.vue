@@ -307,10 +307,7 @@ async function simulate() {
     <!-- Header -->
     <div class="flex flex-wrap items-center justify-between gap-4">
       <div>
-        <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '路由与调度中心' : 'Routing & Pool Center' }}</h1>
-        <p class="text-sm text-slate-500 mt-0.5">
-          {{ isZh ? '统一编排“模型路由池”（多供应商接入、4 项成本价、价格/延迟优先调度）以及 solo-auto 多档位分配（同一模型可同时属于多个等级）' : 'Manage multi-provider model pools, 4-part procurement costs, routing strategies, and multi-tier solo-auto placement.' }}
-        </p>
+        <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '路由与调度' : 'Routing' }}</h1>
       </div>
       <div class="flex flex-wrap gap-2">
         <UButton variant="outline" color="neutral" icon="i-lucide-refresh-cw" @click="load">

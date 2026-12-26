@@ -269,10 +269,7 @@ async function runLiveTest() {
     <!-- Header -->
     <div class="flex flex-wrap items-center justify-between gap-4">
       <div>
-        <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '模型广场与对外定价' : 'Model Marketplace & Tariffs' }}</h1>
-        <p class="text-sm text-slate-500 mt-0.5">
-          {{ isZh ? '只管理面向用户的请求名（Slug）、公开售价（输入/输出/缓存读写）与上下架；多供应商路由池及分级请在「路由与调度」配置' : 'Manage published models/capabilities, 4-part USD tariffs, and live test calls. Configure pools & tiers in Routing & Pools.' }}
-        </p>
+        <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '模型与定价' : 'Models & pricing' }}</h1>
       </div>
       <div class="flex gap-2">
         <UButton to="/admin/router" variant="outline" color="neutral" icon="i-lucide-route">
