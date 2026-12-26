@@ -42,7 +42,7 @@ func ClientSessionHint(headers http.Header, body map[string]any) string {
 }
 
 // ConversationSeed computes a stable fingerprint of a conversation's opening system + first user turn
-// across OpenAI Chat, Anthropic Messages, and OpenAI Responses request bodies.
+// across OpenAI Chat and OpenAI Responses request bodies.
 func ConversationSeed(body map[string]any) string {
 	if body == nil {
 		return ""

@@ -215,6 +215,28 @@ async function run() {
     await tabA.waitForURL('**/admin/providers', { timeout: 15000 })
     await tabA.waitForSelector('h1')
 
+    const addProvider = tabA.getByRole('button', { name: '添加供应商' })
+    await addProvider.click()
+    const dialog = tabA.getByRole('dialog')
+    const preset = dialog.getByRole('combobox').first()
+    await preset.filter({ hasText: '自定义' }).waitFor()
+    await preset.click()
+    assert(await tabA.getByRole('option', { name: 'Anthropic' }).count() === 0, 'Retired preset is still available')
+    await tabA.getByRole('option', { name: 'DeepSeek', exact: true }).click()
+    const endpoint = dialog.getByPlaceholder('https://api.example.com')
+    assert(await endpoint.inputValue() === 'https://api.deepseek.com', 'Preset endpoint missing')
+    await dialog.locator('input[type=password]').fill('fixture')
+    await preset.click()
+    await tabA.getByRole('option', { name: '自定义' }).click()
+    assert(!(await endpoint.inputValue()) && !(await dialog.locator('input[type=password]').inputValue()), 'Custom form retained provider data')
+    await preset.click()
+    await tabA.getByRole('option', { name: 'DeepSeek', exact: true }).click()
+    await dialog.getByRole('button', { name: '取消' }).click()
+    await addProvider.click()
+    await preset.filter({ hasText: '自定义' }).waitFor()
+    assert(!(await endpoint.inputValue()), 'Reopened form retained provider data')
+    await tabA.keyboard.press('Escape')
+
     // 2. Visit every admin screen at 1440px, checking layout overflow & headings
     const adminRoutes = [
       '/admin',
@@ -381,8 +403,8 @@ async function run() {
                 request_id: 'req-fast-fresh',
                 capability_kind: 'model',
                 capability_slug: 'fresh-model',
-                provider_slug: 'anthropic',
-                protocol: 'anthropic_messages',
+                provider_slug: 'secondary',
+                protocol: 'openai_responses',
                 status_code: 200,
                 input_tokens: 20,
                 output_tokens: 10,

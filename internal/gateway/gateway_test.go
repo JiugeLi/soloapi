@@ -460,7 +460,7 @@ func createRouteWithPricing(t *testing.T, env *testEnv, capID, provID, model, pa
 	}
 }
 
-func TestMultiProviderPoolingPriceLatencyAnd3WayProtocolBridging(t *testing.T) {
+func TestMultiProviderPoolingPriceLatencyAndProtocolBridging(t *testing.T) {
 	env := setupGatewayEnv(t)
 
 	// Slow & expensive upstream A: supports /v1/models and /v1/chat/completions only (404 on /v1/responses)
@@ -476,10 +476,6 @@ func TestMultiProviderPoolingPriceLatencyAnd3WayProtocolBridging(t *testing.T) {
 			respEndpointHitsA.Add(1)
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = w.Write([]byte(`{"error":"unknown path"}`))
-			return
-		}
-		if r.URL.Path == "/v1/messages" {
-			w.WriteHeader(http.StatusNotFound)
 			return
 		}
 		hitsA.Add(1)
@@ -512,7 +508,7 @@ func TestMultiProviderPoolingPriceLatencyAnd3WayProtocolBridging(t *testing.T) {
 	// Fast & cheap upstream B (Chat completions only)
 	var hitsB atomic.Int32
 	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/responses" || r.URL.Path == "/v1/messages" {
+		if r.URL.Path == "/v1/responses" {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
@@ -572,16 +568,12 @@ func TestMultiProviderPoolingPriceLatencyAnd3WayProtocolBridging(t *testing.T) {
 		t.Fatalf("expected price_first -> prov-b (upstream-b), got code=%d prov=%s body=%s", rec.Code, rec.Header().Get("X-SoloAPI-Provider"), rec.Body.String())
 	}
 
-	// 2. Client sends Anthropic /v1/messages to same unified-v3 (backed by OpenAI upstream Prov B) -> bridged back to Anthropic format!
-	rec = reqJSON(t, env.handler, http.MethodPost, "/v1/messages", env.apiKey, nil, map[string]any{
-		"model":      "unified-v3",
-		"max_tokens": 128,
-		"messages":   []map[string]any{{"role": "user", "content": "hello anthropic"}},
-	})
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"type":"message"`) || !strings.Contains(rec.Body.String(), "ok:upstream-b") {
-		t.Fatalf("expected bridged Anthropic message, got %d %s", rec.Code, rec.Body.String())
+	for _, path := range []string{"/v1/messages", "/v1/messages/count_tokens"} {
+		rec = reqJSON(t, env.handler, http.MethodPost, path, env.apiKey, nil, map[string]any{"model": "unified-v3"})
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("%s returned %d", path, rec.Code)
+		}
 	}
-
 	// 3. Switch strategy to priority -> Prov A (priority 10) becomes primary!
 	rec = reqJSON(t, env.handler, http.MethodPatch, "/api/v1/capabilities/"+unifiedID, env.sessToken, nil, map[string]any{
 		"routing_strategy": "priority",

@@ -6,7 +6,7 @@ Follow [repository rules and verification gates](../AGENTS.md).
 
 **Help an independent developer turn a working Agent into a self-hosted, independently branded paid product, then launch a second product without rebuilding the business infrastructure.**
 
-The developer owns the UX, workflow, runtime, pricing policy and definition of a valid deliverable. SoloAPI supplies reusable identity and access controls, capability routing, budget enforcement, settlement, operational visibility and publishing integrations. A developer must be able to change model providers or replace an Agent without migrating customers or rewriting billing. Keep the open-source self-hosted path usable without a hosted SoloAPI account.
+The developer owns the UX, workflow, runtime, pricing policy and definition of a valid deliverable. SoloAPI supplies reusable identity and access controls, capability routing, budget enforcement, settlement, operational visibility and publishing integrations. A developer must be able to change model providers or replace an Agent without migrating customers or rewriting billing. Keep the self-hosted path usable without a hosted SoloAPI account.
 
 ### What success looks like
 

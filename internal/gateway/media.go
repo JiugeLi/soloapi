@@ -54,16 +54,6 @@ func (h *Handler) effectiveModelRequestMaxBytes() int64 {
 	return 8 << 20
 }
 
-func writeAnthropicError(w http.ResponseWriter, status int, errType, message string) {
-	httpx.WriteJSON(w, status, map[string]any{
-		"type": "error",
-		"error": map[string]string{
-			"type":    errType,
-			"message": message,
-		},
-	})
-}
-
 func (h *Handler) decodeBoundedRequestBody(w http.ResponseWriter, r *http.Request, limit int64) (raw []byte, status int, code, msg string, err error) {
 	reqID := requestIDFromRequest(r)
 	w.Header().Set("X-Request-Id", reqID)
@@ -149,115 +139,6 @@ func (h *Handler) readBoundedRequestBody(w http.ResponseWriter, r *http.Request,
 		return nil, false
 	}
 	return raw, true
-}
-
-// handleCountTokens implements POST /v1/messages/count_tokens (Anthropic Messages token counting).
-func (h *Handler) handleCountTokens(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.PrincipalFromContext(r.Context())
-	reqID := requestIDFromRequest(r)
-	rawBody, status, code, msg, decErr := h.decodeBoundedRequestBody(w, r, h.effectiveModelRequestMaxBytes())
-	if status != 0 {
-		slog.Warn("gateway request body rejected",
-			"request_id", reqID,
-			"path", r.URL.Path,
-			"status", status,
-			"code", code,
-			"content_encoding", r.Header.Get("Content-Encoding"),
-			"content_type", r.Header.Get("Content-Type"),
-			"content_length", r.ContentLength,
-			"error", decErr,
-		)
-		writeAnthropicError(w, status, "invalid_request_error", msg)
-		return
-	}
-
-	var payload map[string]any
-	if err := json.Unmarshal(rawBody, &payload); err != nil || payload == nil {
-		slog.Warn("gateway invalid JSON body",
-			"request_id", reqID,
-			"path", r.URL.Path,
-			"content_encoding", r.Header.Get("Content-Encoding"),
-			"content_type", r.Header.Get("Content-Type"),
-			"content_length", r.ContentLength,
-			"body_bytes", len(rawBody),
-			"error", err,
-		)
-		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", "invalid JSON request body")
-		return
-	}
-	modelSlug, _ := payload["model"].(string)
-	modelSlug = strings.TrimSpace(modelSlug)
-	if modelSlug == "" {
-		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", "model is required")
-		return
-	}
-	msgs, hasMsgs := payload["messages"].([]any)
-	if !hasMsgs || len(msgs) == 0 {
-		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", "messages must be a non-empty array")
-		return
-	}
-
-	// Verify model scope & app binding without allocating any wallet hold.
-	if isAuto, profileSlug, valid := ParseSoloAutoModel(modelSlug); isAuto {
-		if !valid {
-			writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", "invalid solo-auto routing profile")
-			return
-		}
-		models, err := h.store.ListSoloAutoModels(r.Context(), p.WorkspaceID, p.AppID)
-		if err != nil {
-			writeAnthropicError(w, http.StatusInternalServerError, "api_error", err.Error())
-			return
-		}
-		autoName := "solo-auto"
-		if profileSlug != "" {
-			autoName = "solo-auto-" + profileSlug
-		}
-		if len(p.AllowedModels) > 0 && !p.AllowsModel(autoName) && !p.AllowsModel("solo-auto") {
-			filtered := make([]capability.Capability, 0, len(models))
-			for _, m := range models {
-				if p.AllowsModel(m.Slug) {
-					filtered = append(filtered, m)
-				}
-			}
-			if len(models) > 0 && len(filtered) == 0 {
-				checkAPIKeyModelScope(w, p, autoName, true)
-				return
-			}
-			models = filtered
-		}
-		var profile *RoutingProfile
-		if profileSlug != "" {
-			wsSettings, _ := h.loadWorkspaceGatewaySettings(r.Context(), p.WorkspaceID)
-			prof, ok := wsSettings.RoutingProfiles[profileSlug]
-			if !ok {
-				writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", "unknown routing profile: "+profileSlug)
-				return
-			}
-			profile = &prof
-		}
-		if _, err := ResolveSoloAutoDecision(models, msgs, false, profileSlug, profile); err != nil {
-			writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
-			return
-		}
-	} else {
-		if !checkAPIKeyModelScope(w, p, modelSlug, true) {
-			return
-		}
-		if _, err := h.store.ResolveRoutes(r.Context(), p.WorkspaceID, p.AppID, "model", modelSlug); err != nil {
-			switch {
-			case errors.Is(err, capability.ErrAccessDenied):
-				writeAnthropicError(w, http.StatusForbidden, "permission_error", err.Error())
-			case errors.Is(err, capability.ErrCapabilityNotFound):
-				writeAnthropicError(w, http.StatusNotFound, "not_found_error", err.Error())
-			default:
-				writeAnthropicError(w, http.StatusServiceUnavailable, "api_error", err.Error())
-			}
-			return
-		}
-	}
-
-	tokens, _ := EstimateInputTokens(payload, MaxInputTokens)
-	httpx.WriteJSON(w, http.StatusOK, map[string]int{"input_tokens": tokens})
 }
 
 func (h *Handler) handleImageGenerations(w http.ResponseWriter, r *http.Request) {
@@ -351,7 +232,7 @@ func (h *Handler) dispatchImageRequest(
 	start := time.Now()
 	reqID := requestIDFromRequest(r)
 
-	if !checkAPIKeyModelScope(w, p, modelSlug, false) {
+	if !checkAPIKeyModelScope(w, p, modelSlug) {
 		return
 	}
 
@@ -471,7 +352,7 @@ func (h *Handler) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 	}
 	inputText, _ := payload["input"].(string)
 
-	if !checkAPIKeyModelScope(w, p, modelSlug, false) {
+	if !checkAPIKeyModelScope(w, p, modelSlug) {
 		return
 	}
 
@@ -609,7 +490,7 @@ func (h *Handler) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
-	if !checkAPIKeyModelScope(w, p, modelSlug, false) {
+	if !checkAPIKeyModelScope(w, p, modelSlug) {
 		return
 	}
 

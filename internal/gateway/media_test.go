@@ -196,55 +196,6 @@ func TestMigration0009UpgradeFrom0008(t *testing.T) {
 	}
 }
 
-func TestCountTokensEndpoint(t *testing.T) {
-	env, _ := setupMediaGatewayEnv(t)
-	ctx := context.Background()
-
-	provID := createProvider(t, env, "ct-prov", "anthropic", "https://unused.example.test", "sk-ct")
-	capID := createCapability(t, env, map[string]any{"kind": "model", "slug": "claude-count", "name": "Claude Count"})
-	createRoute(t, env, capID, provID, "claude-count-up", "/v1/messages", 10)
-
-	rec := reqJSON(t, env.handler, http.MethodPost, "/v1/messages/count_tokens", env.apiKey, nil, map[string]any{
-		"model":  "claude-count",
-		"system": "You are concise.",
-		"messages": []map[string]any{
-			{"role": "user", "content": "Count the tokens in this Anthropic Messages request payload accurately."},
-		},
-	})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("count_tokens: %d %s", rec.Code, rec.Body.String())
-	}
-	var out struct {
-		InputTokens int `json:"input_tokens"`
-	}
-	_ = json.Unmarshal(rec.Body.Bytes(), &out)
-	if out.InputTokens < 10 {
-		t.Fatalf("expected reasonable token count >= 10, got %d", out.InputTokens)
-	}
-
-	// Verify Anthropic error format for invalid payload & unknown model
-	badRec := reqJSON(t, env.handler, http.MethodPost, "/v1/messages/count_tokens", env.apiKey, nil, map[string]any{
-		"model": "claude-count",
-	})
-	if badRec.Code != http.StatusBadRequest || !strings.Contains(badRec.Body.String(), `"invalid_request_error"`) {
-		t.Fatalf("expected Anthropic 400 error envelope, got %d %s", badRec.Code, badRec.Body.String())
-	}
-
-	missingRec := reqJSON(t, env.handler, http.MethodPost, "/v1/messages/count_tokens", env.apiKey, nil, map[string]any{
-		"model":    "unknown-model",
-		"messages": []map[string]any{{"role": "user", "content": "hi"}},
-	})
-	if missingRec.Code != http.StatusNotFound || !strings.Contains(missingRec.Body.String(), `"not_found_error"`) {
-		t.Fatalf("expected Anthropic 404 error envelope, got %d %s", missingRec.Code, missingRec.Body.String())
-	}
-
-	// Zero wallet charge
-	w, err := env.ledger.GetWallet(ctx, env.wsID, env.appID, env.userID)
-	if err != nil || w.BalanceNanoUSD != 10*billing.NanoUSDPerUSD {
-		t.Fatalf("count_tokens must not charge wallet: %+v err=%v", w, err)
-	}
-}
-
 func TestImagesGenerationsAndEditsWithSizeLimit(t *testing.T) {
 	env, gw := setupMediaGatewayEnv(t)
 	ctx := context.Background()
@@ -831,5 +782,48 @@ func TestMediaCostKnownTracksProcurementPricing(t *testing.T) {
 	}
 	if !known || cost != 20_000_000 {
 		t.Fatalf("expected priced image capability to log known cost 20000000, got known=%v cost=%d", known, cost)
+	}
+}
+
+func TestMessagesUpgradePreservesOnlySupportedRoutes(t *testing.T) {
+	env, _ := setupMediaGatewayEnv(t)
+	ctx := context.Background()
+	for _, proto := range []string{"anthropic", "anthropic_messages", "messages"} {
+		rec := reqJSON(t, env.handler, http.MethodPost, "/api/v1/providers", env.sessToken, nil, map[string]any{"slug": "legacy", "name": "Legacy", "protocol": proto, "base_url": "https://unused.example"})
+		if rec.Code != 400 {
+			t.Fatalf("provider %s: %d", proto, rec.Code)
+		}
+	}
+	tx, err := env.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	_, err = tx.Exec(ctx, `
+ CREATE TEMP TABLE providers (id int, protocol text, config jsonb, is_enabled boolean DEFAULT true);
+ CREATE TEMP TABLE capability_routes (provider_id int, upstream_protocol text, upstream_path text, is_enabled boolean DEFAULT true);
+ INSERT INTO providers(id,protocol,config) VALUES (1,'anthropic','{}'),(2,'openai','{"detected_protocols":["anthropic_messages","openai_chat"]}');
+ INSERT INTO capability_routes(provider_id,upstream_protocol,upstream_path) VALUES
+ (1,'auto',''),(2,'anthropic_messages',''),(2,'auto','/v1/messages'),(2,'openai_chat',''),(2,'openai_responses','');
+ `)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sql, err := migrations.FS.ReadFile("0018_retire_messages.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(ctx, string(sql)); err != nil {
+		t.Fatal(err)
+	}
+	var ok bool
+	err = tx.QueryRow(ctx, `SELECT count(*)=5 AND bool_and(is_enabled = (upstream_protocol IN ('openai_chat','openai_responses')))
+ AND (SELECT bool_and(is_enabled = (id=2) AND config = CASE WHEN id=2 THEN '{"detected_protocols":["openai_chat"]}'::jsonb ELSE '{}'::jsonb END) FROM providers)
+ FROM capability_routes`).Scan(&ok)
+	if err != nil || !ok {
+		t.Fatalf("retirement state: %t, %v", ok, err)
+	}
+	if _, err = tx.Exec(ctx, `UPDATE capability_routes SET is_enabled=true WHERE upstream_protocol='anthropic_messages'`); err == nil {
+		t.Fatal("retired route re-enabled")
 	}
 }

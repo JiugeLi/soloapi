@@ -36,9 +36,6 @@ var referencePriceCatalog = []refPriceEntry{
 	{patterns: []string{"gpt-4.1-nano"}, inUSDPer1M: 0.10, outUSDPer1M: 0.40, cacheReadUSD: 0.025, cacheWriteUSD: 0.10},
 	{patterns: []string{"gpt-4.1"}, inUSDPer1M: 2.00, outUSDPer1M: 8.00, cacheReadUSD: 0.50, cacheWriteUSD: 2.00},
 	{patterns: []string{"o3-mini", "o4-mini"}, inUSDPer1M: 1.10, outUSDPer1M: 4.40, cacheReadUSD: 0.275, cacheWriteUSD: 1.10},
-	{patterns: []string{"claude-3-5-haiku", "claude-haiku"}, inUSDPer1M: 0.80, outUSDPer1M: 4.00, cacheReadUSD: 0.08, cacheWriteUSD: 1.00},
-	{patterns: []string{"claude-sonnet-4", "claude-3-7-sonnet", "claude-3-5-sonnet"}, inUSDPer1M: 3.00, outUSDPer1M: 15.00, cacheReadUSD: 0.30, cacheWriteUSD: 3.75},
-	{patterns: []string{"claude-opus-4", "claude-3-opus"}, inUSDPer1M: 15.00, outUSDPer1M: 75.00, cacheReadUSD: 1.50, cacheWriteUSD: 18.75},
 	{patterns: []string{"gemini-2.5-flash", "gemini-2.0-flash"}, inUSDPer1M: 0.15, outUSDPer1M: 0.60, cacheReadUSD: 0.0375, cacheWriteUSD: 0.15},
 	{patterns: []string{"gemini-2.5-pro"}, inUSDPer1M: 1.25, outUSDPer1M: 10.00, cacheReadUSD: 0.3125, cacheWriteUSD: 1.25},
 }

@@ -30,6 +30,7 @@ This file applies to the whole repository, regardless of the coding tool. Start 
 - **Optional coordination**: Redis (`internal/redisx`) may accelerate shared limits, cache invalidation and cooldowns. Keep single-instance operation working without it. Preserve PostgreSQL authority for authentication, balances and settlement. Test degraded behavior when changing coordination.
 - **No Cloud Lock-in**: SoloAPI Core must run natively on Linux/Docker + PostgreSQL with zero cloud-provider runtime dependencies. Cloudflare Workers deployment (`internal/deploy`) is strictly an optional outbound target for publishing user Apps.
 - **Capabilities & Boundaries**:
+  - Text generation uses only Responses and Chat Completions. Keep gateway routes, probes, streaming adapters and both consoles aligned. Never fall back from a retired Messages route to Chat.
   - Core supports `model`, `tool`, `mcp`, `agent`.
   - **Skill** is deferred (not implemented yet).
   - **Workflow** is managed by each App; SoloAPI Core only provides `task` budget holds and `X-SoloAPI-Task-Id` cost attribution.

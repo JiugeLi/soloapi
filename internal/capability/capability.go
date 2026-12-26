@@ -50,10 +50,19 @@ func IsValidRoutingStrategy(s string) bool {
 	}
 }
 
+func supportedProviderProtocol(p string) bool {
+	switch p {
+	case "openai", "openai_chat", "openai_responses", "http", "mcp":
+		return true
+	default:
+		return false
+	}
+}
+
 // IsValidUpstreamProtocol reports whether p is a supported upstream protocol setting.
 func IsValidUpstreamProtocol(p string) bool {
 	switch p {
-	case "auto", "openai_chat", "openai_responses", "anthropic_messages":
+	case "auto", "openai_chat", "openai_responses":
 		return true
 	default:
 		return false
@@ -278,6 +287,9 @@ func (s *Store) CreateProvider(ctx context.Context, in CreateProviderInput) (Pro
 	slug := strings.ToLower(strings.TrimSpace(in.Slug))
 	name := strings.TrimSpace(in.Name)
 	proto := strings.ToLower(strings.TrimSpace(in.Protocol))
+	if !supportedProviderProtocol(proto) {
+		return Provider{}, errors.New("unsupported provider protocol")
+	}
 	baseURL := strings.TrimRight(strings.TrimSpace(in.BaseURL), "/")
 	if slug == "" || name == "" || proto == "" || baseURL == "" {
 		return Provider{}, errors.New("slug, name, protocol, and base_url are required")
@@ -1181,13 +1193,16 @@ func (s *Store) TestProvider(ctx context.Context, workspaceID, providerID uuid.U
 	if err != nil {
 		return ProviderTestResult{}, err
 	}
+	if !supportedProviderProtocol(protocol) {
+		return ProviderTestResult{}, errors.New("unsupported provider protocol")
+	}
 	keys, err := s.decryptProviderCredentials(workspaceID, providerID, ids, encrypted, nonces)
 	if err != nil {
 		return ProviderTestResult{}, err
 	}
 
 	probeURL := strings.TrimRight(baseURL, "/")
-	if protocol == "openai" || protocol == "anthropic" {
+	if protocol == "openai" || protocol == "openai_chat" || protocol == "openai_responses" {
 		if strings.HasSuffix(probeURL, "/v1") {
 			probeURL += "/models"
 		} else {
@@ -1207,12 +1222,7 @@ func (s *Store) TestProvider(ctx context.Context, workspaceID, providerID uuid.U
 			return nil, err
 		}
 		if key != "" {
-			if protocol == "anthropic" {
-				req.Header.Set("x-api-key", key)
-				req.Header.Set("anthropic-version", "2023-06-01")
-			} else {
-				req.Header.Set("Authorization", "Bearer "+key)
-			}
+			req.Header.Set("Authorization", "Bearer "+key)
 		}
 		return client.Do(req)
 	})
@@ -1284,8 +1294,8 @@ func (s *Store) TestProvider(ctx context.Context, workspaceID, providerID uuid.U
 		return res, nil
 	}
 
-	if protocol == "openai" || protocol == "anthropic" {
-		res.DetectedProtocols = detectProviderProtocols(ctx, client, protocol, baseURL, apiKey)
+	if protocol == "openai" || protocol == "openai_chat" || protocol == "openai_responses" {
+		res.DetectedProtocols = detectProviderProtocols(ctx, client, baseURL, apiKey)
 	} else {
 		res.DetectedProtocols = []string{protocol}
 	}
@@ -1311,11 +1321,10 @@ func (s *Store) TestProvider(ctx context.Context, workspaceID, providerID uuid.U
 	return res, nil
 }
 
-func detectProviderProtocols(ctx context.Context, client *http.Client, provProto, baseURL, apiKey string) []string {
+func detectProviderProtocols(ctx context.Context, client *http.Client, baseURL, apiKey string) []string {
 	type probeSpec struct {
 		name string
 		path string
-		anth bool
 	}
 	base := strings.TrimRight(baseURL, "/")
 	buildEndpoint := func(suffix string) string {
@@ -1328,7 +1337,6 @@ func detectProviderProtocols(ctx context.Context, client *http.Client, provProto
 	specs := []probeSpec{
 		{name: "openai_chat", path: "/chat/completions"},
 		{name: "openai_responses", path: "/responses"},
-		{name: "anthropic_messages", path: "/messages", anth: true},
 	}
 
 	type probeRes struct {
@@ -1349,12 +1357,7 @@ func detectProviderProtocols(ctx context.Context, client *http.Client, provProto
 			}
 			req.Header.Set("Content-Type", "application/json")
 			if apiKey != "" {
-				if spec.anth {
-					req.Header.Set("x-api-key", apiKey)
-					req.Header.Set("anthropic-version", "2023-06-01")
-				} else {
-					req.Header.Set("Authorization", "Bearer "+apiKey)
-				}
+				req.Header.Set("Authorization", "Bearer "+apiKey)
 			}
 			resp, err := client.Do(req)
 			if err != nil {
@@ -1390,9 +1393,6 @@ func detectProviderProtocols(ctx context.Context, client *http.Client, provProto
 		}
 	}
 	if len(detected) == 0 {
-		if provProto == "anthropic" {
-			return []string{"anthropic_messages"}
-		}
 		return []string{"openai_chat"}
 	}
 	return detected

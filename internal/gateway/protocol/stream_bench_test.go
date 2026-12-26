@@ -19,7 +19,6 @@ func TestUsageTapEscapesAndTerminalMarkers(t *testing.T) {
 	}{
 		{`{"choices":[],"us\u0061ge":{"completion_tokens":7}}`, ProtocolOpenAIChat, 7, false},
 		{`{"type":"response.compl\u0065ted","response":{"usage":{"output_tokens":5}}}`, ProtocolOpenAIResponses, 5, true},
-		{`{"type":"message_stop"}`, ProtocolAnthropicMessages, 0, true},
 		{`{"type":"response.output_text.delta","delta":"response.completed"}`, ProtocolOpenAIResponses, 0, false},
 	} {
 		u, done := tapSSEUsage([]byte(tc.data), tc.proto)

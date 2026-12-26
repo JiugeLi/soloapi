@@ -4,9 +4,9 @@
 
 **把你的 Agent 做成可以收费的 SaaS 产品。下一个产品，复用同一套基础设施。**
 
-SoloAPI 是面向 AI 应用与 Agent Harness 的开源 SaaS 底座，支持自托管。开发者可以保留已有的 Agent、工作流和产品界面，通过 SoloAPI 统一管理模型网关、智能路由、能力调用、订单、计费与运营分析。推出新产品时，团队可以直接复用这些能力。
+SoloAPI 是面向 AI 应用与 Agent Harness 的源码可用的 SaaS 底座，支持自托管。开发者可以保留已有的 Agent、工作流和产品界面，通过 SoloAPI 统一管理模型网关、智能路由、能力调用、订单、计费与运营分析。推出新产品时，团队可以直接复用这些能力。
 
-无论是用 LangGraph 编排工作流，还是围绕 Pi、DeepSeek、OpenCode 或 Claude Code 构建 Agent，都可以在应用侧通过网关 API 或外部 Agent 接口对接 SoloAPI。具体运行时的适配由应用负责，开发者可以独立调整业务逻辑，保留已有的用户与计费体系。
+无论是用 LangGraph 编排工作流，还是围绕 Pi、DeepSeek 或 OpenCode 构建 Agent，都可以在应用侧通过网关 API 或外部 Agent 接口对接 SoloAPI。具体运行时的适配由应用负责，开发者可以独立调整业务逻辑，保留已有的用户与计费体系。
 
 借助 **SoloAPI CLI**，你可以在终端检查服务、试用模型、管理应用和查看用量。核心服务可通过 Go 与 PostgreSQL 或 Docker Compose 部署到自己的服务器。工作区支持绑定自定义域名，应用也可选择发布到 Cloudflare Workers。
 
@@ -167,7 +167,9 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.redis.yml -
 
 ## 请求结算
 
-同协议路由保留原生思考参数和附件。Chat 与 Responses 可转换思考强度、图片精度和文件输入，内嵌 Base64 PDF 也可与 Anthropic Messages 双向转换。网关跳过无法表达输入的协议，所有路由均不兼容时返回 HTTP 422（`unsupported_input`）。上传文件的 ID 需要对实际处理请求的上游账号可见。可通过 `MODEL_REQUEST_MAX_BYTES` 调整 JSON 请求体上限，默认 8 MiB，包含 Base64 编码开销。
+文本生成仅支持 `POST /v1/responses` 和 `POST /v1/chat/completions`。迁移 0018 会停用旧版 Messages 供应商和路由，保留历史记录。切换客户端前请先配置支持上述协议的上游。
+
+同协议路由保留原生思考参数和附件。Chat 与 Responses 可转换思考强度、图片精度和文件输入。网关跳过无法表达输入的协议，所有路由均不兼容时返回 HTTP 422（`unsupported_input`）。上传文件的 ID 需要对实际处理请求的上游账号可见。可通过 `MODEL_REQUEST_MAX_BYTES` 调整 JSON 请求体上限，默认 8 MiB，包含 Base64 编码开销。
 
 按 Token 计价的请求根据上游返回的用量结算。实际费用超过预留金额时，可使用钱包中未预留的余额补足。请求日志会记录实扣金额及限额情况。任务预算是硬上限，成功的子调用累计计入任务，完成任务时从钱包扣款。
 
@@ -255,3 +257,7 @@ TEST_DATABASE_URL="postgres://soloapi:soloapi@127.0.0.1:5432/soloapi_test?sslmod
 ```
 
 `scripts/acceptance-smoke.sh` 会重置 `SMOKE_DATABASE_URL` 的 `public` schema，启动 mock 上游，走完首次交付链路：初始化、供应商、模型计价、路由、网关 Key、充值、一次缓冲调用，再建一个 TTL 为 2 秒的任务并发出两次子调用。以下任一项不成立即失败：响应头 `X-SoloAPI-Charge-Nano-USD` 与实际结算一致、每一步只扣款一次、2 秒 TTL 过后第二次子调用仍成功、`ENV=prod` 下忽略 `X-SoloAPI-Workspace-Slug`、注册时拒绝其他工作区的 `app_id`、钱包余额等于账本求和且 `reserved` 等于活跃 hold 之和。依赖 `go`、`psql`、`python3`、`curl`、`openssl`，约 20 秒，成功时输出 `RESULT: all acceptance checks passed`，并作为 CI 的 `smoke` job 运行。
+
+## 许可协议
+
+本版本采用 [MITNC-1.0](LICENSE)（`LicenseRef-MITNC-1.0`），适用第 2 条的排除限制。此前已按 [Apache 2.0](LICENSES/Apache-2.0.txt) 发布的版本及贡献保留原许可。第三方依赖沿用各自的许可证。

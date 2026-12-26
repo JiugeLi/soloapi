@@ -4,9 +4,9 @@
 
 **Turn your Agent into a paid SaaS product. Reuse the same infrastructure for the next one.**
 
-SoloAPI is an open-source, self-hosted SaaS foundation for AI applications and Agent harnesses. Keep your existing Agent, workflow and user interface. SoloAPI brings together a model gateway, intelligent routing, capability management, orders, billing and operational analytics so you can launch multiple products without rebuilding those systems for each one.
+SoloAPI is a self-hosted, source-available SaaS foundation for AI applications and Agent harnesses. Keep your existing Agent, workflow and user interface. SoloAPI brings together a model gateway, intelligent routing, capability management, orders, billing and operational analytics so you can launch multiple products without rebuilding those systems for each one.
 
-Your App controls orchestration. For a LangGraph workflow or a harness built around Pi, DeepSeek, OpenCode or Claude Code, connect at the App boundary through the gateway API or an external Agent endpoint. This approach keeps runtime-specific integration in your code. It does not assume a bundled adapter for each runtime.
+Your App controls orchestration. For a LangGraph workflow or a harness built around Pi, DeepSeek or OpenCode, connect at the App boundary through the gateway API or an external Agent endpoint. This approach keeps runtime-specific integration in your code. It does not assume a bundled adapter for each runtime.
 
 Use the **SoloAPI CLI** to check connectivity, try models, manage Apps and inspect usage. Run Core on your own infrastructure with Go and PostgreSQL or Docker Compose. Map custom domains to Workspaces and optionally publish Apps to Cloudflare Workers.
 
@@ -166,7 +166,9 @@ SoloAPI runs natively in single-instance mode without Redis (`REDIS_URL` unset).
 
 ## Request settlement
 
-Model requests preserve native reasoning and attachment fields on same-protocol routes. Chat and Responses translate reasoning effort, image detail and file inputs. Inline Base64 PDFs can also bridge to and from Anthropic Messages. When a route cannot represent an input, the gateway tries a compatible route and returns HTTP 422 (`unsupported_input`) if none can carry it. Uploaded file IDs must belong to the upstream account that serves the request. Set `MODEL_REQUEST_MAX_BYTES` to adjust the JSON body limit (default 8 MiB, including Base64 encoding).
+Text generation supports only `POST /v1/responses` and `POST /v1/chat/completions`. Migration 0018 disables legacy Messages providers and routes without deleting history. Configure a supported upstream before switching clients.
+
+Model requests preserve native reasoning and attachment fields on same-protocol routes. Chat and Responses translate reasoning effort, image detail and file inputs. When a route cannot represent an input, the gateway tries a compatible route and returns HTTP 422 (`unsupported_input`) if none can carry it. Uploaded file IDs must belong to the upstream account that serves the request. Set `MODEL_REQUEST_MAX_BYTES` to adjust the JSON body limit (default 8 MiB, including Base64 encoding).
 
 Token-priced requests settle using usage reported by the upstream provider. If a request exceeds its hold, SoloAPI can use the wallet's unreserved balance for the difference. The request log shows the amount actually debited and records any cap. A task budget is a hard limit. Successful sub-calls accrue against that budget, and completing the task posts the wallet debit.
 
@@ -264,3 +266,7 @@ registration, and the wallet still equals the ledger sum with `reserved` matchin
 active holds. It needs `go`, `psql`, `python3`, `curl` and `openssl`, takes about 20
 seconds, prints `RESULT: all acceptance checks passed` on success, and runs as the CI
 `smoke` job.
+
+## License
+
+[MITNC-1.0](LICENSE) (`LicenseRef-MITNC-1.0`) applies to this version, subject to the exclusions in Section 2. Earlier Apache-licensed versions and contributions retain their [Apache 2.0 terms](LICENSES/Apache-2.0.txt). Third-party dependencies retain their own licenses.

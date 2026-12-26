@@ -532,7 +532,6 @@ async function simulate() {
               <option value="auto">auto ({{ isZh ? '自动探测/降级' : 'Auto' }})</option>
               <option value="openai_chat">openai_chat (/chat/completions)</option>
               <option value="openai_responses">openai_responses (/responses)</option>
-              <option value="anthropic_messages">anthropic_messages (/messages)</option>
             </select>
           </UFormField>
           <div class="grid grid-cols-2 gap-3">
@@ -586,7 +585,6 @@ async function simulate() {
               <option value="auto">auto</option>
               <option value="openai_chat">openai_chat</option>
               <option value="openai_responses">openai_responses</option>
-              <option value="anthropic_messages">anthropic_messages</option>
             </select>
           </UFormField>
           <div class="grid grid-cols-2 gap-3">

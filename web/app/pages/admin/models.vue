@@ -36,11 +36,11 @@ const editForm = reactive({
   is_enabled: true,
 })
 
-// Use / Debug Dialog (3 protocols)
+// Use / Debug Dialog
 const useOpen = ref(false)
 const useCap = ref<any>(null)
 const useTab = ref<'curl' | 'python' | 'js'>('curl')
-const useProtocol = ref<'openai_chat' | 'openai_responses' | 'anthropic_messages'>('openai_chat')
+const useProtocol = ref<'openai_chat' | 'openai_responses'>('openai_chat')
 const apiKeys = ref<any[]>([])
 const testKey = ref('')
 const testPrompt = ref('你好，请简单介绍你自己。')
@@ -162,6 +162,7 @@ async function removeCapability(id: string) {
 
 function openUseDialog(c: any) {
   useCap.value = c
+  if (c.kind !== 'model') useTab.value = 'curl'
   testReply.value = ''
   useOpen.value = true
 }
@@ -176,13 +177,6 @@ const curlSnippet = computed(() => {
   -H "Authorization: Bearer ${key}" \\
   -H "Content-Type: application/json" \\
   -d '{"model":"${useCap.value.slug}","input":"Hello"}'`
-    }
-    if (useProtocol.value === 'anthropic_messages') {
-      return `curl ${origin}/v1/messages \\
-  -H "x-api-key: ${key}" \\
-  -H "anthropic-version: 2023-06-01" \\
-  -H "Content-Type: application/json" \\
-  -d '{"model":"${useCap.value.slug}","max_tokens":256,"messages":[{"role":"user","content":"Hello"}]}'`
     }
     return `curl ${origin}/v1/chat/completions \\
   -H "Authorization: Bearer ${key}" \\
@@ -199,6 +193,12 @@ const pythonSnippet = computed(() => {
   if (!useCap.value) return ''
   const origin = import.meta.client ? window.location.origin : 'http://127.0.0.1:8080'
   const key = testKey.value || 'sk-solo-YOUR_API_KEY'
+  if (useProtocol.value === 'openai_responses') {
+    return `from openai import OpenAI
+client = OpenAI(base_url="${origin}/v1", api_key="${key}")
+resp = client.responses.create(model="${useCap.value.slug}", input="Hello")
+print(resp.output_text)`
+  }
   return `from openai import OpenAI
 client = OpenAI(base_url="${origin}/v1", api_key="${key}")
 resp = client.chat.completions.create(
@@ -212,10 +212,12 @@ const jsSnippet = computed(() => {
   if (!useCap.value) return ''
   const origin = import.meta.client ? window.location.origin : 'http://127.0.0.1:8080'
   const key = testKey.value || 'sk-solo-YOUR_API_KEY'
-  return `const res = await fetch("${origin}/v1/chat/completions", {
+  const responses = useProtocol.value === 'openai_responses'
+  const input = responses ? 'input: "Hello"' : 'messages: [{ role: "user", content: "Hello" }]'
+  return `const res = await fetch("${origin}/v1/${responses ? 'responses' : 'chat/completions'}", {
   method: "POST",
   headers: { "Authorization": "Bearer ${key}", "Content-Type": "application/json" },
-  body: JSON.stringify({ model: "${useCap.value.slug}", messages: [{ role: "user", content: "Hello" }] })
+  body: JSON.stringify({ model: "${useCap.value.slug}", ${input} })
 });
 console.log(await res.json());`
 })
@@ -237,20 +239,12 @@ async function runLiveTest() {
       if (useProtocol.value === 'openai_responses') {
         url = '/v1/responses'
         payload = { model: useCap.value.slug, input: testPrompt.value }
-        headers['Authorization'] = `Bearer ${testKey.value.trim()}`
-      } else if (useProtocol.value === 'anthropic_messages') {
-        url = '/v1/messages'
-        payload = { model: useCap.value.slug, max_tokens: 256, messages: [{ role: 'user', content: testPrompt.value }] }
-        headers['x-api-key'] = testKey.value.trim()
-        headers['anthropic-version'] = '2023-06-01'
       } else {
         url = '/v1/chat/completions'
         payload = { model: useCap.value.slug, messages: [{ role: 'user', content: testPrompt.value }] }
-        headers['Authorization'] = `Bearer ${testKey.value.trim()}`
       }
-    } else {
-      headers['Authorization'] = `Bearer ${testKey.value.trim()}`
     }
+    headers['Authorization'] = `Bearer ${testKey.value.trim()}`
     const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(payload) })
     const prov = res.headers.get('X-SoloAPI-Provider') || '-'
     const upProto = res.headers.get('X-SoloAPI-Upstream-Protocol') || '-'
@@ -466,13 +460,12 @@ async function runLiveTest() {
           <div v-if="useCap?.kind === 'model'" class="flex flex-wrap gap-1.5">
             <UButton size="xs" :variant="useProtocol === 'openai_chat' ? 'solid' : 'outline'" @click="useProtocol = 'openai_chat'">Chat Completions</UButton>
             <UButton size="xs" :variant="useProtocol === 'openai_responses' ? 'solid' : 'outline'" @click="useProtocol = 'openai_responses'">Responses API</UButton>
-            <UButton size="xs" :variant="useProtocol === 'anthropic_messages' ? 'solid' : 'outline'" @click="useProtocol = 'anthropic_messages'">Anthropic Messages</UButton>
           </div>
           <div>
             <div class="flex gap-1.5 mb-2">
               <UButton size="xs" :variant="useTab === 'curl' ? 'solid' : 'outline'" color="neutral" @click="useTab = 'curl'">cURL</UButton>
-              <UButton size="xs" :variant="useTab === 'python' ? 'solid' : 'outline'" color="neutral" @click="useTab = 'python'">Python SDK</UButton>
-              <UButton size="xs" :variant="useTab === 'js' ? 'solid' : 'outline'" color="neutral" @click="useTab = 'js'">Node.js</UButton>
+              <UButton v-if="useCap?.kind === 'model'" size="xs" :variant="useTab === 'python' ? 'solid' : 'outline'" color="neutral" @click="useTab = 'python'">Python SDK</UButton>
+              <UButton v-if="useCap?.kind === 'model'" size="xs" :variant="useTab === 'js' ? 'solid' : 'outline'" color="neutral" @click="useTab = 'js'">Node.js</UButton>
             </div>
             <pre class="bg-slate-900 text-slate-100 text-xs p-3 rounded-lg overflow-x-auto whitespace-pre-wrap">{{ activeSnippet }}</pre>
           </div>

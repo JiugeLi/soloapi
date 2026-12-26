@@ -12,7 +12,7 @@ export interface UseKeyOption {
   raw_key?: string
 }
 
-type TextProtocol = 'responses' | 'openai_compatible' | 'anthropic'
+type TextProtocol = 'responses' | 'openai_compatible'
 type CodeLang = 'python' | 'nodejs' | 'curl'
 
 const props = withDefaults(defineProps<{
@@ -70,7 +70,7 @@ const gatewayRoot = computed(() => {
 })
 
 const gatewayV1 = computed(() => `${gatewayRoot.value}/v1`)
-const displayBaseUrl = computed(() => (isModel.value && protocol.value === 'anthropic') ? gatewayRoot.value : gatewayV1.value)
+const displayBaseUrl = gatewayV1
 
 watch(() => [props.open, props.modelId, props.selectedKeyId, props.initialRawKey, props.models.length, props.keys.length], () => {
   if (!props.open) return
@@ -116,7 +116,6 @@ watch(activeKeyId, () => {
 
 const codeBlock = computed(() => {
   const key = effectiveRawKey.value || 'sk-solo-YOUR_API_KEY'
-  const root = gatewayRoot.value
   const v1 = gatewayV1.value
   const model = activeSlug.value
 
@@ -154,9 +153,8 @@ console.log(response.output_text);`
   -d '{"model":"${model}","input":"Hello!"}'`
   }
 
-  if (protocol.value === 'openai_compatible') {
-    if (codeLang.value === 'python') {
-      return `from openai import OpenAI
+  if (codeLang.value === 'python') {
+    return `from openai import OpenAI
 
 client = OpenAI(api_key="${key}", base_url="${v1}")
 response = client.chat.completions.create(
@@ -164,9 +162,9 @@ response = client.chat.completions.create(
     messages=[{"role": "user", "content": "Hello!"}],
 )
 print(response.choices[0].message.content)`
-    }
-    if (codeLang.value === 'nodejs') {
-      return `import OpenAI from "openai";
+  }
+  if (codeLang.value === 'nodejs') {
+    return `import OpenAI from "openai";
 
 const client = new OpenAI({ apiKey: "${key}", baseURL: "${v1}" });
 const response = await client.chat.completions.create({
@@ -174,41 +172,11 @@ const response = await client.chat.completions.create({
   messages: [{ role: "user", content: "Hello!" }],
 });
 console.log(response.choices[0].message.content);`
-    }
-    return `curl "${v1}/chat/completions" \\
+  }
+  return `curl "${v1}/chat/completions" \\
   -H "Authorization: Bearer ${key}" \\
   -H "Content-Type: application/json" \\
   -d '{"model":"${model}","messages":[{"role":"user","content":"Hello!"}]}'`
-  }
-
-  // anthropic
-  if (codeLang.value === 'python') {
-    return `import anthropic
-
-client = anthropic.Anthropic(api_key="${key}", base_url="${root}")
-message = client.messages.create(
-    model="${model}",
-    max_tokens=1024,
-    messages=[{"role": "user", "content": "Hello!"}],
-)
-print(message.content[0].text)`
-  }
-  if (codeLang.value === 'nodejs') {
-    return `import Anthropic from "@anthropic-ai/sdk";
-
-const client = new Anthropic({ apiKey: "${key}", baseURL: "${root}" });
-const message = await client.messages.create({
-  model: "${model}",
-  max_tokens: 1024,
-  messages: [{ role: "user", content: "Hello!" }],
-});
-console.log(message.content[0].text);`
-  }
-  return `curl "${root}/v1/messages" \\
-  -H "x-api-key: ${key}" \\
-  -H "anthropic-version: 2023-06-01" \\
-  -H "Content-Type: application/json" \\
-  -d '{"model":"${model}","max_tokens":1024,"messages":[{"role":"user","content":"Hello!"}]}'`
 })
 
 async function copyField(text: string, field: string) {
@@ -235,13 +203,11 @@ async function copyField(text: string, field: string) {
   >
     <template #body>
       <div class="space-y-4">
-        <!-- 3-Protocol Switcher (Matches legacy UseModelDialog) -->
-        <div v-if="isModel" class="grid grid-cols-3 gap-1 rounded-lg bg-slate-100 p-1">
+        <div v-if="isModel" class="grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-1">
           <button
             v-for="item in ([
               { id: 'responses', label: 'Responses API' },
-              { id: 'openai_compatible', label: 'OpenAI Compatible' },
-              { id: 'anthropic', label: 'Anthropic' },
+              { id: 'openai_compatible', label: 'Chat Completions' },
             ] as const)"
             :key="item.id"
             type="button"

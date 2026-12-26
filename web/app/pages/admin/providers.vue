@@ -9,7 +9,6 @@ const { isZh } = useI18nText()
 const presets = [
   { key: 'openai', name: 'OpenAI', protocol: 'openai', base_url: 'https://api.openai.com' },
   { key: 'deepseek', name: 'DeepSeek', protocol: 'openai', base_url: 'https://api.deepseek.com' },
-  { key: 'anthropic', name: 'Anthropic', protocol: 'anthropic', base_url: 'https://api.anthropic.com' },
   { key: 'openrouter', name: 'OpenRouter', protocol: 'openai', base_url: 'https://openrouter.ai/api/v1' },
   { key: 'siliconflow', englishName: 'SiliconFlow', name: 'SiliconFlow 硅基流动', protocol: 'openai', base_url: 'https://api.siliconflow.cn/v1' },
   { key: 'bailian', englishName: 'Alibaba Cloud', name: '阿里云百炼', protocol: 'openai', base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1' },
@@ -25,6 +24,11 @@ const notice = ref('')
 
 // Create Provider Modal
 const provModalOpen = ref(false)
+const selectedPreset = ref('custom')
+const presetOptions = computed(() => [
+  { value: 'custom', label: isZh.value ? '自定义' : 'Custom' },
+  ...presets.map(p => ({ value: p.key, label: isZh.value ? p.name : (p.englishName || p.name) })),
+])
 const provForm = reactive({ slug: '', name: '', protocol: 'openai', base_url: '' })
 const providerKeys = ref<ProviderKeyInput[]>([])
 const savingProv = ref(false)
@@ -111,23 +115,20 @@ async function load() {
 
 onMounted(load)
 
-function openPreset(preset: typeof presets[number]) {
-  provForm.slug = preset.key + '-' + Math.random().toString(36).slice(2, 5)
-  provForm.name = preset.name
-  provForm.protocol = preset.protocol
-  provForm.base_url = preset.base_url
+function applyPreset(key: string) {
+  const preset = presets.find(p => p.key === key)
+  selectedPreset.value = key
+  provForm.slug = preset ? preset.key + '-' + Math.random().toString(36).slice(2, 5) : ''
+  provForm.name = preset?.name ?? ''
+  provForm.protocol = preset?.protocol ?? 'openai'
+  provForm.base_url = preset?.base_url ?? ''
   errorMsg.value = ''
+  // Never carry credentials over to another provider endpoint.
   providerKeys.value = [{ name: '', api_key: '' }]
-  provModalOpen.value = true
 }
 
 function openBlankProvider() {
-  provForm.slug = ''
-  provForm.name = ''
-  provForm.protocol = 'openai'
-  provForm.base_url = ''
-  errorMsg.value = ''
-  providerKeys.value = [{ name: '', api_key: '' }]
+  applyPreset('custom')
   provModalOpen.value = true
 }
 
@@ -485,25 +486,6 @@ async function deleteRouteMapping(id: string) {
     <UAlert v-if="notice" color="success" :title="notice" />
     <UAlert v-if="errorMsg" color="error" :title="errorMsg" />
 
-    <details class="group rounded-xl border border-slate-200 bg-white" :open="providers.length === 0">
-      <summary class="flex cursor-pointer items-center justify-between px-4 py-3 text-sm font-medium">
-        {{ isZh ? '供应商预设' : 'Provider presets' }}
-        <UIcon name="i-lucide-chevron-down" class="size-4 text-stone-500 group-open:rotate-180" />
-      </summary>
-      <div class="flex flex-wrap gap-2 px-4 pb-4">
-        <UButton
-          v-for="p in presets"
-          :key="p.key"
-          variant="outline"
-          color="neutral"
-          size="sm"
-          @click="openPreset(p)"
-        >
-          {{ isZh ? p.name : (p.englishName || p.name) }}
-        </UButton>
-      </div>
-    </details>
-
     <!-- Probe Result -->
     <UCard v-if="testResult">
       <template #header>
@@ -672,22 +654,30 @@ async function deleteRouteMapping(id: string) {
     <UModal v-model:open="provModalOpen" :title="isZh ? '添加供应商' : 'Add Provider'">
       <template #body>
         <form class="space-y-4" @submit.prevent="saveProvider">
+          <UFormField :label="isZh ? '供应商预设' : 'Provider preset'">
+            <USelect
+              :model-value="selectedPreset"
+              :items="presetOptions"
+              :disabled="savingProv"
+              class="w-full"
+              @update:model-value="applyPreset"
+            />
+          </UFormField>
           <UFormField :label="isZh ? '供应商标识 (Slug)' : 'Slug'">
-            <UInput v-model="provForm.slug" placeholder="deepseek-main" required class="w-full" />
+            <UInput v-model="provForm.slug" placeholder="my-provider" required class="w-full" />
           </UFormField>
           <UFormField :label="isZh ? '显示名称' : 'Name'">
-            <UInput v-model="provForm.name" placeholder="DeepSeek" required class="w-full" />
+            <UInput v-model="provForm.name" required class="w-full" />
           </UFormField>
           <UFormField :label="isZh ? '协议类型' : 'Protocol'">
             <select v-model="provForm.protocol" class="console-select w-full">
               <option value="openai">openai (OpenAI Chat / Compatible)</option>
-              <option value="anthropic">anthropic (Claude Messages)</option>
               <option value="http">http (Tool / Agent)</option>
               <option value="mcp">mcp (Streamable HTTP)</option>
             </select>
           </UFormField>
           <UFormField label="Base URL">
-            <UInput v-model="provForm.base_url" placeholder="https://api.deepseek.com" required class="w-full" />
+            <UInput v-model="provForm.base_url" placeholder="https://api.example.com" required class="w-full" />
           </UFormField>
           <ProviderKeyFields v-model="providerKeys" />
           <UAlert v-if="errorMsg" color="error" :title="errorMsg" />
@@ -758,7 +748,6 @@ async function deleteRouteMapping(id: string) {
               <option value="auto">auto ({{ isZh ? '自动探测/降级' : 'Auto' }})</option>
               <option value="openai_chat">openai_chat</option>
               <option value="openai_responses">openai_responses</option>
-              <option value="anthropic_messages">anthropic_messages</option>
             </select>
           </UFormField>
           <div class="grid grid-cols-2 gap-2.5">
@@ -871,7 +860,6 @@ async function deleteRouteMapping(id: string) {
                 <option value="auto">auto</option>
                 <option value="openai_chat">openai_chat</option>
                 <option value="openai_responses">openai_responses</option>
-                <option value="anthropic_messages">anthropic_messages</option>
               </select>
             </UFormField>
             <UFormField :label="isZh ? '优先级' : 'Priority'">
@@ -908,7 +896,6 @@ async function deleteRouteMapping(id: string) {
                 <option value="auto">auto</option>
                 <option value="openai_chat">openai_chat</option>
                 <option value="openai_responses">openai_responses</option>
-                <option value="anthropic_messages">anthropic_messages</option>
               </select>
             </UFormField>
             <UFormField :label="isZh ? '优先级' : 'Priority'">

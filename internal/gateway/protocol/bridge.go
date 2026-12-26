@@ -15,8 +15,6 @@ func PathForProtocol(p Protocol) string {
 	switch p {
 	case ProtocolOpenAIResponses:
 		return "/v1/responses"
-	case ProtocolAnthropicMessages:
-		return "/v1/messages"
 	default:
 		return "/v1/chat/completions"
 	}
@@ -44,8 +42,6 @@ func pathMatchesProtocol(path string, p Protocol) bool {
 	switch p {
 	case ProtocolOpenAIResponses:
 		return strings.Contains(lower, "/responses")
-	case ProtocolAnthropicMessages:
-		return strings.Contains(lower, "/messages")
 	case ProtocolOpenAIChat:
 		return strings.Contains(lower, "/chat/completions")
 	default:
@@ -56,14 +52,11 @@ func pathMatchesProtocol(path string, p Protocol) bool {
 // NormalizeUpstreamProtocol chooses the concrete upstream wire protocol for a candidate route.
 func NormalizeUpstreamProtocol(routeProto, providerProto string, clientProto Protocol, responsesUnsupported bool) Protocol {
 	rp := ParseProtocol(routeProto)
-	if rp == ProtocolOpenAIChat || rp == ProtocolOpenAIResponses || rp == ProtocolAnthropicMessages {
+	if rp == ProtocolOpenAIChat || rp == ProtocolOpenAIResponses {
 		return rp
 	}
 
 	pp := ParseProtocol(providerProto)
-	if pp == ProtocolAnthropicMessages {
-		return ProtocolAnthropicMessages
-	}
 	if pp == ProtocolOpenAIResponses {
 		if !responsesUnsupported {
 			return ProtocolOpenAIResponses
@@ -109,8 +102,6 @@ func TranslateRequest(clientProto, upstreamProto Protocol, rawPayload map[string
 	switch clientProto {
 	case ProtocolOpenAIResponses:
 		req = DecodeOpenAIResponsesRequest(rawPayload)
-	case ProtocolAnthropicMessages:
-		req = DecodeAnthropicRequest(rawPayload)
 	default:
 		req = DecodeOpenAIChatRequest(rawPayload)
 	}
@@ -123,8 +114,6 @@ func TranslateRequest(clientProto, upstreamProto Protocol, rawPayload map[string
 	switch upstreamProto {
 	case ProtocolOpenAIResponses:
 		out = EncodeOpenAIResponsesRequest(req)
-	case ProtocolAnthropicMessages:
-		out = EncodeAnthropicRequest(req)
 	default:
 		out = EncodeOpenAIChatRequest(req)
 	}
@@ -140,8 +129,6 @@ func TranslateResponse(upstreamProto, clientProto Protocol, rawResp []byte, logi
 	switch upstreamProto {
 	case ProtocolOpenAIResponses:
 		canon, err = DecodeOpenAIResponsesResponse(rawResp)
-	case ProtocolAnthropicMessages:
-		canon, err = DecodeAnthropicResponse(rawResp)
 	default:
 		canon, err = DecodeOpenAIChatResponse(rawResp)
 	}
@@ -159,8 +146,6 @@ func TranslateResponse(upstreamProto, clientProto Protocol, rawResp []byte, logi
 	switch clientProto {
 	case ProtocolOpenAIResponses:
 		return EncodeOpenAIResponsesResponse(canon), canon.Usage, nil
-	case ProtocolAnthropicMessages:
-		return EncodeAnthropicResponse(canon), canon.Usage, nil
 	default:
 		return EncodeOpenAIChatResponse(canon), canon.Usage, nil
 	}
@@ -185,8 +170,6 @@ func BridgeSSE(w http.ResponseWriter, statusCode int, body io.Reader, upstreamPr
 	switch clientProto {
 	case ProtocolOpenAIResponses:
 		sink = NewOpenAIResponsesSSEWriter(w, logicalModel)
-	case ProtocolAnthropicMessages:
-		sink = NewAnthropicSSEWriter(w, logicalModel)
 	default:
 		sink = NewOpenAIChatSSEWriter(w, logicalModel)
 	}
@@ -201,8 +184,6 @@ func BridgeSSE(w http.ResponseWriter, statusCode int, body io.Reader, upstreamPr
 	switch upstreamProto {
 	case ProtocolOpenAIResponses:
 		err = DecodeOpenAIResponsesSSE(body, emit)
-	case ProtocolAnthropicMessages:
-		err = DecodeAnthropicSSE(body, emit)
 	default:
 		err = DecodeOpenAIChatSSE(body, emit)
 	}
@@ -252,10 +233,6 @@ func tapSSEUsage(data []byte, proto Protocol) (Usage, bool) {
 	// general JSON path whenever the event contains a backslash.
 	if !bytes.Contains(data, []byte(`"usage"`)) && bytes.IndexByte(data, '\\') < 0 {
 		switch proto {
-		case ProtocolAnthropicMessages:
-			if !bytes.Contains(data, []byte(`"message_stop"`)) {
-				return Usage{}, false
-			}
 		case ProtocolOpenAIResponses:
 			if !bytes.Contains(data, []byte(`"response.completed"`)) && !bytes.Contains(data, []byte(`"response.incomplete"`)) {
 				return Usage{}, false
@@ -273,11 +250,6 @@ func tapSSEUsage(data []byte, proto Protocol) (Usage, bool) {
 	case ProtocolOpenAIResponses:
 		resp, _ := parsed["response"].(map[string]any)
 		return usageFromEvent(resp, proto), eventType == "response.completed" || eventType == "response.incomplete"
-	case ProtocolAnthropicMessages:
-		if msg, ok := parsed["message"].(map[string]any); ok {
-			parsed = msg
-		}
-		return usageFromEvent(parsed, proto), eventType == "message_stop"
 	default:
 		return usageFromEvent(parsed, proto), false
 	}
@@ -296,11 +268,6 @@ func usageFromEvent(payload map[string]any, proto Protocol) Usage {
 		if det, ok := uMap["input_tokens_details"].(map[string]any); ok {
 			u.CacheReadTokens = asInt(det["cached_tokens"])
 		}
-	case ProtocolAnthropicMessages:
-		u.CacheReadTokens = asInt(uMap["cache_read_input_tokens"])
-		u.CacheCreationTokens = asInt(uMap["cache_creation_input_tokens"])
-		u.InputTokens = asInt(uMap["input_tokens"]) + u.CacheReadTokens + u.CacheCreationTokens
-		u.OutputTokens = asInt(uMap["output_tokens"])
 	default:
 		u.InputTokens = max(asInt(uMap["prompt_tokens"]), asInt(uMap["input_tokens"]))
 		u.OutputTokens = max(asInt(uMap["completion_tokens"]), asInt(uMap["output_tokens"]))
@@ -316,9 +283,6 @@ func ExtractUsageOnly(raw []byte, proto Protocol) Usage {
 	switch proto {
 	case ProtocolOpenAIResponses:
 		c, _ := DecodeOpenAIResponsesResponse(raw)
-		return c.Usage
-	case ProtocolAnthropicMessages:
-		c, _ := DecodeAnthropicResponse(raw)
 		return c.Usage
 	default:
 		c, _ := DecodeOpenAIChatResponse(raw)

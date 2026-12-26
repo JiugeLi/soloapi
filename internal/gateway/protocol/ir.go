@@ -6,10 +6,9 @@ import "strings"
 type Protocol string
 
 const (
-	ProtocolAuto              Protocol = "auto"
-	ProtocolOpenAIChat        Protocol = "openai_chat"
-	ProtocolOpenAIResponses   Protocol = "openai_responses"
-	ProtocolAnthropicMessages Protocol = "anthropic_messages"
+	ProtocolAuto            Protocol = "auto"
+	ProtocolOpenAIChat      Protocol = "openai_chat"
+	ProtocolOpenAIResponses Protocol = "openai_responses"
 )
 
 // ParseProtocol normalizes legacy and canonical protocol names.
@@ -21,14 +20,12 @@ func ParseProtocol(raw string) Protocol {
 		return ProtocolOpenAIChat
 	case "responses", "openai_responses", "openai-responses":
 		return ProtocolOpenAIResponses
-	case "anthropic", "anthropic_messages", "anthropic-messages", "messages":
-		return ProtocolAnthropicMessages
 	default:
 		return Protocol(strings.ToLower(strings.TrimSpace(raw)))
 	}
 }
 
-// CanonicalRequest is the normalized intermediate representation for all 3 LLM protocols.
+// CanonicalRequest is the normalized intermediate representation for both model protocols.
 type CanonicalRequest struct {
 	Model           string             `json:"model"`
 	System          string             `json:"system,omitempty"`

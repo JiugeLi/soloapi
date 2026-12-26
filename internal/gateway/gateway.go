@@ -118,8 +118,6 @@ func (h *Handler) RegisterRoutes(r chi.Router, authSvc *auth.Service) {
 		gr.Get("/v1/models", h.handleListModels)
 		gr.Post("/v1/chat/completions", h.handleChatCompletions)
 		gr.Post("/v1/responses", h.handleOpenAIResponses)
-		gr.Post("/v1/messages", h.handleAnthropicMessages)
-		gr.Post("/v1/messages/count_tokens", h.handleCountTokens)
 
 		gr.Post("/v1/images/generations", h.handleImageGenerations)
 		gr.Post("/v1/images/edits", h.handleImageEdits)
@@ -305,16 +303,12 @@ func (h *Handler) handleListModels(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func checkAPIKeyModelScope(w http.ResponseWriter, p auth.Principal, slug string, isAnthropic bool) bool {
+func checkAPIKeyModelScope(w http.ResponseWriter, p auth.Principal, slug string) bool {
 	if p.AllowsModel(slug) {
 		return true
 	}
 	msg := fmt.Sprintf("api key is not permitted to access model %q", slug)
-	if isAnthropic {
-		writeAnthropicError(w, http.StatusForbidden, "permission_error", msg)
-	} else {
-		httpx.WriteError(w, http.StatusForbidden, "model_not_allowed", msg)
-	}
+	httpx.WriteError(w, http.StatusForbidden, "model_not_allowed", msg)
 	return false
 }
 
@@ -335,11 +329,11 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		msgs, _ := payload["messages"].([]any)
 		tools, _ := payload["tools"].([]any)
 		var resolved bool
-		resolvedSlug, autoReason, strategyOverride, resolved = h.resolveSoloAutoProfile(w, r.Context(), p, msgs, len(tools) > 0, profileSlug, false)
+		resolvedSlug, autoReason, strategyOverride, resolved = h.resolveSoloAutoProfile(w, r.Context(), p, msgs, len(tools) > 0, profileSlug)
 		if !resolved {
 			return
 		}
-	} else if !checkAPIKeyModelScope(w, p, requestedModel, false) {
+	} else if !checkAPIKeyModelScope(w, p, requestedModel) {
 		return
 	}
 
@@ -370,45 +364,16 @@ func (h *Handler) handleOpenAIResponses(w http.ResponseWriter, r *http.Request) 
 		}
 		tools, _ := payload["tools"].([]any)
 		var resolved bool
-		resolvedSlug, autoReason, strategyOverride, resolved = h.resolveSoloAutoProfile(w, r.Context(), p, msgs, len(tools) > 0, profileSlug, false)
+		resolvedSlug, autoReason, strategyOverride, resolved = h.resolveSoloAutoProfile(w, r.Context(), p, msgs, len(tools) > 0, profileSlug)
 		if !resolved {
 			return
 		}
-	} else if !checkAPIKeyModelScope(w, p, requestedModel, false) {
+	} else if !checkAPIKeyModelScope(w, p, requestedModel) {
 		return
 	}
 
 	isStream, _ := payload["stream"].(bool)
 	h.dispatchModel(w, r, p, "model", resolvedSlug, payload, isStream, protocol.ProtocolOpenAIResponses, autoReason, strategyOverride)
-}
-
-func (h *Handler) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
-	p, _ := auth.PrincipalFromContext(r.Context())
-	payload, requestedModel, ok := h.readModelJSONPayload(w, r, p)
-	if !ok {
-		return
-	}
-
-	resolvedSlug := requestedModel
-	var autoReason, strategyOverride string
-	if isAuto, profileSlug, valid := ParseSoloAutoModel(requestedModel); isAuto {
-		if !valid {
-			writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", "invalid solo-auto routing profile")
-			return
-		}
-		msgs, _ := payload["messages"].([]any)
-		tools, _ := payload["tools"].([]any)
-		var resolved bool
-		resolvedSlug, autoReason, strategyOverride, resolved = h.resolveSoloAutoProfile(w, r.Context(), p, msgs, len(tools) > 0, profileSlug, true)
-		if !resolved {
-			return
-		}
-	} else if !checkAPIKeyModelScope(w, p, requestedModel, true) {
-		return
-	}
-
-	isStream, _ := payload["stream"].(bool)
-	h.dispatchModel(w, r, p, "model", resolvedSlug, payload, isStream, protocol.ProtocolAnthropicMessages, autoReason, strategyOverride)
 }
 
 func (h *Handler) readModelJSONPayload(w http.ResponseWriter, r *http.Request, p auth.Principal) (map[string]any, string, bool) {
@@ -449,14 +414,10 @@ func (h *Handler) readModelJSONPayload(w http.ResponseWriter, r *http.Request, p
 	return payload, trimmed, true
 }
 
-func (h *Handler) resolveSoloAutoProfile(w http.ResponseWriter, ctx context.Context, p auth.Principal, msgs []any, hasTools bool, profileSlug string, anthropicErr bool) (slug, reason, strategyOverride string, ok bool) {
+func (h *Handler) resolveSoloAutoProfile(w http.ResponseWriter, ctx context.Context, p auth.Principal, msgs []any, hasTools bool, profileSlug string) (slug, reason, strategyOverride string, ok bool) {
 	models, err := h.store.ListSoloAutoModels(ctx, p.WorkspaceID, p.AppID)
 	if err != nil {
-		if anthropicErr {
-			writeAnthropicError(w, http.StatusInternalServerError, "api_error", err.Error())
-		} else {
-			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
-		}
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
 		return "", "", "", false
 	}
 	autoName := "solo-auto"
@@ -471,7 +432,7 @@ func (h *Handler) resolveSoloAutoProfile(w http.ResponseWriter, ctx context.Cont
 			}
 		}
 		if len(models) > 0 && len(filtered) == 0 {
-			checkAPIKeyModelScope(w, p, autoName, anthropicErr)
+			checkAPIKeyModelScope(w, p, autoName)
 			return "", "", "", false
 		}
 		models = filtered
@@ -481,11 +442,7 @@ func (h *Handler) resolveSoloAutoProfile(w http.ResponseWriter, ctx context.Cont
 		wsSettings, _ := h.loadWorkspaceGatewaySettings(ctx, p.WorkspaceID)
 		prof, exists := wsSettings.RoutingProfiles[profileSlug]
 		if !exists {
-			if anthropicErr {
-				writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", "unknown solo-auto routing profile: "+profileSlug)
-			} else {
-				httpx.WriteError(w, http.StatusBadRequest, "invalid_routing_profile", "unknown solo-auto routing profile: "+profileSlug)
-			}
+			httpx.WriteError(w, http.StatusBadRequest, "invalid_routing_profile", "unknown solo-auto routing profile: "+profileSlug)
 			return "", "", "", false
 		}
 		profile = &prof
@@ -494,17 +451,9 @@ func (h *Handler) resolveSoloAutoProfile(w http.ResponseWriter, ctx context.Cont
 	decision, err := ResolveSoloAutoDecision(models, msgs, hasTools, profileSlug, profile)
 	if err != nil {
 		if errors.Is(err, ErrInvalidRoutingProfile) {
-			if anthropicErr {
-				writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
-			} else {
-				httpx.WriteError(w, http.StatusBadRequest, "invalid_routing_profile", err.Error())
-			}
+			httpx.WriteError(w, http.StatusBadRequest, "invalid_routing_profile", err.Error())
 		} else {
-			if anthropicErr {
-				writeAnthropicError(w, http.StatusServiceUnavailable, "overloaded_error", err.Error())
-			} else {
-				httpx.WriteError(w, http.StatusServiceUnavailable, "no_models", err.Error())
-			}
+			httpx.WriteError(w, http.StatusServiceUnavailable, "no_models", err.Error())
 		}
 		return "", "", "", false
 	}
@@ -517,7 +466,7 @@ func (h *Handler) handleInvokeKind(kind string) http.HandlerFunc {
 		reqID := requestIDFromRequest(r)
 		w.Header().Set("X-Request-Id", reqID)
 		slug := chi.URLParam(r, "slug")
-		if !checkAPIKeyModelScope(w, p, slug, false) {
+		if !checkAPIKeyModelScope(w, p, slug) {
 			return
 		}
 		rawBody, ok := h.readBoundedRequestBody(w, r, h.effectiveModelRequestMaxBytes())
@@ -624,8 +573,6 @@ func (h *Handler) handleCompleteTask(w http.ResponseWriter, r *http.Request) {
 
 func compactionShapeForProtocol(proto protocol.Protocol) CompactionShape {
 	switch proto {
-	case protocol.ProtocolAnthropicMessages:
-		return ShapeAnthropic
 	case protocol.ProtocolOpenAIResponses:
 		return ShapeResponses
 	default:
@@ -660,11 +607,7 @@ func (h *Handler) dispatchModel(
 	}
 	if estTokens > tokenLimit {
 		msg := fmt.Sprintf("estimated input tokens (%d) exceed configured limit (%d)", estTokens, tokenLimit)
-		if clientProto == protocol.ProtocolAnthropicMessages {
-			writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", msg)
-		} else {
-			httpx.WriteError(w, http.StatusBadRequest, "input_token_limit_exceeded", msg)
-		}
+		httpx.WriteError(w, http.StatusBadRequest, "input_token_limit_exceeded", msg)
 		return
 	}
 	coversInput := BodyCoversInput(payload)
@@ -786,17 +729,7 @@ func (h *Handler) dispatchModel(
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("X-Request-Id", reqID)
 			ApplySessionAffinityHeaders(req.Header, affinityID)
-			if upProto == protocol.ProtocolAnthropicMessages {
-				req.Header.Set("anthropic-version", "2023-06-01")
-				if clientProto == upProto {
-					for _, value := range r.Header.Values("Anthropic-Beta") {
-						req.Header.Add("Anthropic-Beta", value)
-					}
-				}
-				if apiKey != "" {
-					req.Header.Set("x-api-key", apiKey)
-				}
-			} else if apiKey != "" {
+			if apiKey != "" {
 				req.Header.Set("Authorization", "Bearer "+apiKey)
 			}
 			resp, err := h.client.Do(req)

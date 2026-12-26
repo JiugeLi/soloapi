@@ -23,12 +23,11 @@ const (
 	compactionMarker           = "[SoloAPI context compaction]"
 )
 
-// CompactionShape distinguishes OpenAI Chat, Anthropic Messages, and OpenAI Responses turn layouts.
+// CompactionShape distinguishes OpenAI Chat and OpenAI Responses turn layouts.
 type CompactionShape string
 
 const (
 	ShapeChat      CompactionShape = "chat"
-	ShapeAnthropic CompactionShape = "anthropic"
 	ShapeResponses CompactionShape = "responses"
 )
 
@@ -87,9 +86,6 @@ func compactionRole(msg any, shape CompactionShape) string {
 }
 
 func isSystemTurn(msg any, shape CompactionShape) bool {
-	if shape == ShapeAnthropic {
-		return false
-	}
 	r := compactionRole(msg, shape)
 	return r == "system" || r == "developer"
 }
