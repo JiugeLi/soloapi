@@ -751,6 +751,7 @@ func (h *Handler) dispatchModel(
 				AmountNanoUSD:  reserveAmt,
 				IdempotencyKey: requestReserveIdempotencyKey(r, p),
 				PinnedPricing:  &pinned,
+				RejectExisting: true,
 			})
 			if err != nil {
 				if !writeReserveBudgetError(w, err) {
@@ -1070,6 +1071,7 @@ func (h *Handler) dispatchNonModel(w http.ResponseWriter, r *http.Request, p aut
 			AmountNanoUSD:  target.Capability.UnitPriceNanoUSD,
 			IdempotencyKey: requestReserveIdempotencyKey(r, p),
 			PinnedPricing:  &pinned,
+			RejectExisting: true,
 		})
 		if err != nil {
 			if !writeReserveBudgetError(w, err) {
@@ -1434,6 +1436,10 @@ func writeReserveBudgetError(w http.ResponseWriter, err error) bool {
 		httpx.WriteError(w, http.StatusPaymentRequired, "daily_limit_exceeded", err.Error())
 	case errors.Is(err, billing.ErrInsufficientBalance):
 		httpx.WriteError(w, http.StatusPaymentRequired, "insufficient_balance", err.Error())
+	case errors.Is(err, billing.ErrHoldKeyReused):
+		httpx.WriteError(w, http.StatusConflict, "idempotency_key_reused", err.Error())
+	case errors.Is(err, billing.ErrHoldKeyConflict):
+		httpx.WriteError(w, http.StatusConflict, "idempotency_key_conflict", err.Error())
 	default:
 		return false
 	}

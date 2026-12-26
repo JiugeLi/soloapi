@@ -379,6 +379,7 @@ func (h *Handler) dispatchImageRequest(
 		AmountNanoUSD:  reserveAmt,
 		IdempotencyKey: requestReserveIdempotencyKey(r, p),
 		PinnedPricing:  &pinned,
+		RejectExisting: true,
 	})
 	if err != nil {
 		if !writeReserveBudgetError(w, err) {
@@ -498,6 +499,7 @@ func (h *Handler) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		AmountNanoUSD:  reserveAmt,
 		IdempotencyKey: requestReserveIdempotencyKey(r, p),
 		PinnedPricing:  &pinned,
+		RejectExisting: true,
 	})
 	if err != nil {
 		if !writeReserveBudgetError(w, err) {
@@ -639,6 +641,7 @@ func (h *Handler) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 		AmountNanoUSD:  reserveAmt,
 		IdempotencyKey: requestReserveIdempotencyKey(r, p),
 		PinnedPricing:  &pinned,
+		RejectExisting: true,
 	})
 	if err != nil {
 		if !writeReserveBudgetError(w, err) {

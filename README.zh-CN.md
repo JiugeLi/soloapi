@@ -179,6 +179,8 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.redis.yml -
 
 任务预算的过期时间随活动顺延。每次携带 `X-SoloAPI-Task-Id` 的子调用会把预留过期时间向后推 30 分钟，不改变预留金额，因此长时间运行的智能体在持续调用期间不会丢失预算。停止调用的任务通过预留回收释放未使用预算。
 
+模型、媒体或视频请求可携带 `Idempotency-Key` 请求头，把准入计价固定到本次创建的预留上。一个键只对应一次请求预留：该预留仍在进行中，或已结算、已释放时，重复使用同一键会在调用上游和扣款之前返回 HTTP 409（`idempotency_key_reused`）；键与已有预留在钱包、类型或金额上不一致时返回 HTTP 409（`idempotency_key_conflict`）。每次需要单独计费的调用都应使用新的键。`POST /v1/tasks` 保留幂等重试：重复提交同一 `idempotency_key` 返回同一个任务。
+
 已支付的会员订阅发票在同一个 PostgreSQL 事务中激活订阅、计入包含的钱包额度并创建请求配额。任一步骤失败时这些变更都不会保留，支付渠道重试同一发票的 webhook 会且只会补发一次额度与配额。已结算发票的重复投递不会再次计入额度或创建配额。
 
 工作区通过 `billing:manage` 权限配置支付账户。能配置支付账户的工作区也会自行提供支付凭据与 webhook 密钥，因此可以为自己工作区的订单签署 webhook 事件并给钱包充值。请把 `billing:manage` 视为该工作区余额的控制权，只授予可信人员；若由平台方统一承担上游模型成本，请先将钱包充值记录与支付渠道核对，再计入收入。漏洞报告方式见 [SECURITY.md](SECURITY.md)。
