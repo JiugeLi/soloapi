@@ -11,7 +11,9 @@ const selectedApp = ref('')
 const overview = ref<any>(null)
 const rollups = ref<any[]>([])
 const showRevenue = ref(false)
-const peakRequests = computed(() => Math.max(1, ...rollups.value.slice(0, 24).map(row => row.request_count)))
+const focusedRow = ref<number | null>(null)
+const visibleRows = computed(() => rollups.value.slice(0, 24))
+const peakRequests = computed(() => Math.max(1, ...visibleRows.value.map(row => row.request_count)))
 const loading = ref(false)
 const rebuilding = ref(false)
 const loadError = ref('')
@@ -60,6 +62,7 @@ async function loadOverview() {
       api<{ rollups: any[] }>(`/api/v1/analytics/rollups?${params.toString()}`),
     ])
     overview.value = ov
+    focusedRow.value = null
     rollups.value = rp.rollups || []
   } catch (e: any) {
     loadError.value = e?.message || String(e)
@@ -122,17 +125,39 @@ onMounted(async () => {
 
     <template v-if="overview">
       <section class="panel tabular-nums">
-        <dl class="grid grid-cols-2 xl:grid-cols-4 gap-y-5 py-5">
-          <div v-for="metric in [
-            [isZh ? '用户数' : 'Users', overview.total_users],
-            [isZh ? '钱包余额' : 'Wallet balance', formatNanoUSD(overview.total_balance_nano_usd)],
-            [isZh ? '请求数' : 'Requests', overview.total_requests],
-            [isZh ? '毛利' : 'Gross profit', formatNanoUSD(overview.total_profit_nano_usd, 6)],
-          ]" :key="metric[0]" class="px-4 sm:px-6 even:border-l xl:not-first:border-l border-slate-200">
-            <dt class="text-sm text-slate-500">{{ metric[0] }}</dt>
-            <dd class="mt-1 text-xl sm:text-2xl tracking-tight font-semibold text-slate-950 wrap-anywhere">{{ metric[1] }}</dd>
+        <div class="grid lg:grid-cols-[1.65fr_1fr]">
+          <div class="signal">
+            <div>
+              <div class="text-sm text-stone-300">{{ isZh ? '总请求数' : 'Total requests' }}</div>
+              <strong class="text-4xl sm:text-5xl tracking-tight">{{ overview.total_requests.toLocaleString() }}</strong>
+            </div>
+            <div v-if="visibleRows.length" class="min-w-0">
+              <div class="text-xs mb-3 text-stone-300 truncate">
+                <template v-if="focusedRow !== null && visibleRows[focusedRow]">
+                  {{ new Date(visibleRows[focusedRow].bucket_hour).toLocaleString() }} · {{ visibleRows[focusedRow].capability_kind }} · {{ visibleRows[focusedRow].request_count }}
+                </template>
+                <template v-else>{{ isZh ? '请求量 · 最近 ' + visibleRows.length + ' 条汇总' : 'Requests · Latest ' + visibleRows.length + ' entries' }}</template>
+              </div>
+              <div class="meter" @mouseleave="focusedRow = null">
+                <button v-for="(row, i) in visibleRows" :key="i" type="button"
+                  :aria-label="new Date(row.bucket_hour).toLocaleString() + ' ' + row.capability_kind + ' ' + row.request_count"
+                  @mouseenter="focusedRow = i" @focus="focusedRow = i" @blur="focusedRow = null" @click="focusedRow = i">
+                  <span :class="{ lit: focusedRow === i }" :style="{ height: (100 * row.request_count / peakRequests) + '%' }" />
+                </button>
+              </div>
+            </div>
           </div>
-        </dl>
+          <dl class="px-5 py-2 divide-y divide-slate-100 self-center">
+            <div v-for="metric in [
+              [isZh ? '用户数' : 'Users', overview.total_users],
+              [isZh ? '钱包余额' : 'Wallet balance', formatNanoUSD(overview.total_balance_nano_usd)],
+              [isZh ? '毛利' : 'Gross profit', formatNanoUSD(overview.total_profit_nano_usd, 6)],
+            ]" :key="metric[0]" class="flex flex-wrap items-center justify-between gap-1 py-2">
+              <dt class="text-sm text-slate-500">{{ metric[0] }}</dt>
+              <dd class="text-lg font-semibold tracking-tight wrap-anywhere">{{ metric[1] }}</dd>
+            </div>
+          </dl>
+        </div>
         <div class="flex flex-wrap gap-x-6 gap-y-2 border-t border-slate-100 px-4 sm:px-6 py-3 text-sm text-slate-600">
           <span>{{ isZh ? '调用费用' : 'Usage charges' }} {{ formatNanoUSD(overview.total_charge_nano_usd, 6) }}</span>
           <span>{{ isZh ? '成本' : 'Cost' }} {{ formatNanoUSD(overview.total_cost_nano_usd, 6) }}</span>
@@ -196,10 +221,10 @@ onMounted(async () => {
               </tr>
             </thead>
             <tbody class="divide-y divide-slate-100">
-              <tr v-for="r in rollups.slice(0, 24)" :key="`${r.bucket_hour}-${r.app_id}-${r.capability_kind}`">
+              <tr v-for="(r, i) in visibleRows" :class="{ selected: focusedRow === i }" @mouseenter="focusedRow = i" @mouseleave="focusedRow = null" :key="`${r.bucket_hour}-${r.workspace_id}-${r.app_id}-${r.capability_kind}`">
                 <td class="px-4 py-2.5 text-xs text-slate-600 whitespace-nowrap">{{ new Date(r.bucket_hour).toLocaleString(isZh ? 'zh-CN' : 'en-GB', { dateStyle: 'short', timeStyle: 'short' }) }}</td>
                 <td class="px-4 py-2.5 font-mono text-xs">{{ r.capability_kind }}</td>
-                <td class="px-4 py-2.5 text-xs"><span class="inline-block w-16 h-1.5 bg-slate-100 rounded-full mr-3 align-middle" aria-hidden="true"><span class="block h-full bg-blue-500 rounded-full" :style="{ width: (100 * r.request_count / peakRequests) + '%' }" /></span>{{ r.request_count }} <span v-if="r.error_count > 0" class="text-rose-600">({{ r.error_count }})</span></td>
+                <td class="px-4 py-2.5 text-xs"><span class="inline-block w-16 h-1.5 bg-slate-100 rounded-full mr-3 align-middle" aria-hidden="true"><span class="block h-full bg-[#ed542b] rounded-full" :style="{ width: (100 * r.request_count / peakRequests) + '%' }" /></span>{{ r.request_count }} <span v-if="r.error_count > 0" class="text-rose-600">({{ r.error_count }})</span></td>
                 <td class="px-4 py-2.5 text-xs text-slate-600">{{ r.input_tokens }} / {{ r.output_tokens }}</td>
                 <td class="px-4 py-2.5 text-xs font-medium">{{ formatNanoUSD(r.charge_nano_usd, 6) }}</td>
                 <td class="px-4 py-2.5 text-xs text-slate-600">
@@ -226,18 +251,18 @@ onMounted(async () => {
 <style scoped>
 .panel {
   background: white;
-  border: 1px solid #e2e8f0;
-  border-radius: 12px;
+  border: 1px solid #deddd4;
+  border-radius: 9px;
   overflow: hidden;
 }
 button[aria-pressed] {
   padding: 1rem 0;
   border-bottom: 2px solid transparent;
-  color: #475569;
+  color: #57564f;
   cursor: pointer;
 }
 button[aria-pressed="true"] {
-  color: #1d4ed8;
+  color: #b93715;
   border-color: currentColor;
 }
 table {
@@ -246,5 +271,45 @@ table {
 }
 th:not(:first-child), td:not(:first-child) {
   text-align: right;
+}
+.signal {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: clamp(1rem, 3vw, 3rem);
+  padding: 1.5rem;
+  color: white;
+  background: #24241f;
+}
+.meter {
+  display: flex;
+  flex-direction: row-reverse;
+  height: 72px;
+  background: repeating-linear-gradient(to top, #ffffff18 0 1px, transparent 1px 18px);
+}
+.meter button {
+  flex: 1;
+  display: flex;
+  align-items: end;
+  justify-content: center;
+  cursor: pointer;
+}
+.meter span {
+  width: 82%;
+  max-width: 40px;
+  background: repeating-linear-gradient(to top, #ff6338 0 4px, transparent 4px 6px);
+}
+.meter .lit {
+  background-color: #ffd5a5;
+  background-image: none;
+}
+tr.selected {
+  background: #fff0e4;
+}
+@media (max-width: 600px) {
+  .signal {
+    grid-template-columns: 1fr;
+    padding: 1rem;
+  }
 }
 </style>

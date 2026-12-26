@@ -110,22 +110,24 @@ async function handleLogout() {
 
 <template>
   <div class="sa-console min-h-screen bg-[#f5f7fb] text-slate-900">
-    <aside v-if="desktopNav" id="admin-sidebar" class="hidden lg:flex fixed inset-y-0 left-0 z-20 w-[196px] flex-col bg-[#151e30] text-white">
-      <NuxtLink to="/admin" class="flex h-14 shrink-0 items-center gap-2.5 px-5 font-semibold text-lg tracking-tight">
+    <aside v-if="desktopNav" id="admin-sidebar" class="hidden lg:flex fixed inset-y-0 left-0 z-20 w-[196px] flex-col bg-[#efede6] border-r border-[#dbd8ce] text-[#22221e]">
+      <NuxtLink to="/admin" class="flex h-14 shrink-0 items-center gap-2.5 px-5 font-bold text-xl tracking-[-0.05em]">
         <svg width="26" height="26" viewBox="0 0 28 28" fill="none" aria-hidden="true">
-          <rect width="28" height="28" rx="8" fill="#446cff" />
-          <path d="M20 8H11a3 3 0 0 0 0 6h6a3 3 0 0 1 0 6H8" stroke="white" stroke-width="3" stroke-linecap="round" />
+          <path fill="#eb4824" d="M8 1H28L23 7H3Z M3 9H23L18 15H-2Z M10 13H30L25 19H5Z M5 21H25L20 27H0Z" />
         </svg>
         {{ t('brand') }}
       </NuxtLink>
       <AdminNavigation :groups="navGroups" />
-      <NuxtLink to="/" class="flex items-center gap-2 px-5 py-4 border-t border-white/10 text-[13px] text-slate-300 hover:text-white">
+      <svg class="hidden [@media(min-height:760px)]:block shrink-0 w-full" viewBox="0 0 196 148" aria-hidden="true" fill="none">
+        <path v-for="i in 24" :key="i" :d="`M-5 ${48+i*3} C58 ${92+i*3}, 71 ${-56+i*6}, 126 ${40+i*3} S194 ${53+i*2}, 208 ${14+i*3}`" stroke="#e84a24" stroke-width="0.85" />
+      </svg>
+      <NuxtLink to="/" class="flex items-center gap-2 px-5 py-4 border-t border-black/10 text-[13px] text-stone-700 hover:text-black">
         <UIcon name="i-lucide-arrow-up-right" class="size-4" />
         {{ t('openPortal') }}
       </NuxtLink>
     </aside>
 
-    <USlideover v-model:open="sidebarOpen" side="left" :title="t('brand')" :ui="{ content: 'max-w-64', body: 'p-0 sm:p-0 bg-[#151e30]' }">
+    <USlideover v-model:open="sidebarOpen" side="left" :title="t('brand')" :ui="{ content: 'max-w-64', body: 'p-0 sm:p-0 bg-[#efede6]' }">
       <template #body>
         <AdminNavigation :groups="navGroups" @navigate="sidebarOpen = false" />
       </template>
@@ -133,7 +135,7 @@ async function handleLogout() {
 
     <!-- Main Workspace -->
     <div class="flex flex-col min-h-screen" :class="{ 'lg:pl-[196px]': desktopNav }">
-      <header class="sticky top-0 z-10 h-14 bg-white/90 backdrop-blur border-b border-slate-200/80 px-3 sm:px-8 flex items-center justify-between gap-2">
+      <header class="sticky top-0 z-10 h-14 bg-[#faf9f5]/95 backdrop-blur border-b border-slate-200/80 px-3 sm:px-8 flex items-center justify-between gap-2">
         <div class="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
           <UButton
             class="hidden lg:inline-flex" variant="ghost" color="neutral" size="sm" icon="i-lucide-panel-left"
@@ -165,7 +167,7 @@ async function handleLogout() {
             {{ t('language') }}
           </UButton>
           <div class="flex items-center gap-2 pl-1 sm:pl-2 border-l border-slate-200">
-            <div class="w-7 h-7 rounded-full bg-blue-600 text-white text-xs font-semibold flex items-center justify-center">
+            <div class="w-7 h-7 rounded-full bg-[#272721] text-white text-xs font-semibold flex items-center justify-center">
               {{ avatarChar }}
             </div>
             <div class="hidden md:block text-left leading-tight">
