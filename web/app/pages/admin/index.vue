@@ -133,9 +133,7 @@ onMounted(async () => {
         <div class="grid lg:grid-cols-[1.65fr_1fr]">
           <div class="signal">
             <div class="counter">
-              <svg class="wave" viewBox="0 0 300 190" preserveAspectRatio="none" aria-hidden="true">
-                <path v-for="i in 36" :key="i" :d="`M-10 ${60+i*4} C70 ${245-i*2}, 154 ${216-i*4}, 209 ${96+i*3} S300 ${65-i*2}, 338 ${110-i*4}`" />
-              </svg>
+              <SignalWave />
               <div class="flex items-center gap-2 text-sm text-stone-200">
                 <UIcon name="i-lucide-activity" class="size-4 text-orange-400" />
                 {{ isZh ? '总请求数' : 'Total requests' }}
@@ -305,6 +303,7 @@ th:not(:first-child), td:not(:first-child) {
   background: radial-gradient(ellipse at 10% 105%, #853111, transparent 42%), #191917;
 }
 .counter {
+  --wave-width: 125%;
   position: relative;
   isolation: isolate;
   padding: 2rem 0 2.75rem 1.6rem;
@@ -312,18 +311,6 @@ th:not(:first-child), td:not(:first-child) {
   display: flex;
   flex-direction: column;
   justify-content: center;
-}
-.counter .wave {
-  position: absolute;
-  inset: 0;
-  width: 125%;
-  height: 100%;
-  fill: none;
-  stroke: #ff672d;
-  stroke-width: 0.8;
-  z-index: -1;
-  mask-image: linear-gradient(to right, black 58%, transparent), linear-gradient(to top, black, transparent 68%);
-  mask-composite: intersect;
 }
 .counter strong {
   font-size: clamp(3rem, 4.8vw, 5.5rem);

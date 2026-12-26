@@ -252,7 +252,7 @@ async function loadCapture() {
       </UCard>
       <UCard>
         <div class="text-xs text-slate-500">{{ isZh ? '平均总耗时' : 'Avg Latency' }}</div>
-        <div class="text-xl font-bold text-blue-600 mt-1">{{ stats.avgLatency }} ms</div>
+        <div class="text-xl font-bold text-orange-700 mt-1">{{ stats.avgLatency }} ms</div>
       </UCard>
     </div>
 
@@ -316,7 +316,7 @@ async function loadCapture() {
             <tr
               v-for="l in logs"
               :key="l.id"
-              class="hover:bg-blue-50/40 cursor-pointer"
+              class="hover:bg-orange-50/40 cursor-pointer"
               @click="openDetails(l)"
             >
               <td class="px-4 py-3 text-xs text-slate-500 whitespace-nowrap">{{ new Date(l.created_at).toLocaleString() }}</td>

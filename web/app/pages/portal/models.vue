@@ -78,10 +78,7 @@ async function copySlug(slug: string) {
     <!-- Header -->
     <div class="flex flex-wrap items-center justify-between gap-4">
       <div>
-        <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '可用模型与能力目录' : 'Models & Capabilities' }}</h1>
-        <p class="text-sm text-slate-500 mt-0.5">
-          {{ isZh ? '浏览当前开放的模型、Tool、MCP、Agent 与资费，点击「使用」获取多协议接入代码' : 'Browse available models, capabilities, tariffs, and multi-protocol setup.' }}
-        </p>
+        <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '模型与能力' : 'Models & Capabilities' }}</h1>
       </div>
       <UInput v-model="searchQuery" icon="i-lucide-search" :placeholder="isZh ? '搜索模型名称...' : 'Search models...'" class="w-64" />
     </div>
@@ -89,21 +86,19 @@ async function copySlug(slug: string) {
     <!-- solo-auto Featured Banner (user-friendly, no internal T0-T3 jargon) -->
     <div
       v-if="hasSoloAuto"
-      class="rounded-2xl border border-blue-200/80 bg-gradient-to-r from-blue-50/90 via-indigo-50/50 to-white p-5 shadow-xs"
+      class="rounded-2xl signal-surface p-5 shadow-xs"
     >
+      <SignalWave />
       <div class="flex flex-wrap items-center justify-between gap-4">
         <div class="flex items-start gap-3.5">
-          <div class="w-10 h-10 rounded-xl bg-blue-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+          <div class="w-10 h-10 rounded-xl bg-orange-600 text-white flex items-center justify-center shrink-0 shadow-xs">
             <UIcon name="i-lucide-sparkles" class="w-5 h-5" />
           </div>
           <div>
             <div class="flex items-center gap-2">
-              <span class="font-mono font-bold text-base text-slate-900">solo-auto</span>
-              <UBadge color="primary" variant="subtle" size="xs">{{ isZh ? '智能路由推荐' : 'Smart Router' }}</UBadge>
+              <span class="font-mono font-bold text-base text-white">solo-auto</span>
+              <UBadge color="primary" variant="solid" size="xs">{{ isZh ? '智能路由' : 'Smart routing' }}</UBadge>
             </div>
-            <p class="text-xs text-slate-600 mt-1">
-              {{ isZh ? '根据每次请求的任务复杂度自动匹配最优模型，兼顾响应速度与性价比。' : 'Automatically selects the optimal model per request to balance speed and cost.' }}
-            </p>
           </div>
         </div>
         <UButton size="sm" icon="i-lucide-code-2" @click="openUse('solo-auto', 'model')">
@@ -117,7 +112,7 @@ async function copySlug(slug: string) {
       <div
         v-for="c in filtered"
         :key="c.id"
-        class="flex flex-col justify-between rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs hover:border-blue-300/80 hover:shadow-sm transition-all"
+        class="flex flex-col justify-between rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs hover:border-orange-300/80 hover:shadow-sm transition-all"
       >
         <div>
           <!-- Card Title & Kind -->

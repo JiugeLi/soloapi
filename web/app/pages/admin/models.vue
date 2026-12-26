@@ -296,7 +296,7 @@ async function runLiveTest() {
       </UCard>
       <UCard>
         <div class="text-xs text-slate-500">{{ isZh ? '多供应商聚合模型' : 'Multi-Provider Pooled' }}</div>
-        <div class="text-2xl font-bold text-blue-600 mt-1">{{ stats.multiProviderCount }}</div>
+        <div class="text-2xl font-bold text-orange-700 mt-1">{{ stats.multiProviderCount }}</div>
       </UCard>
     </div>
 
@@ -342,7 +342,7 @@ async function runLiveTest() {
                 <div class="text-xs text-slate-400 mt-0.5">{{ c.name }}</div>
               </td>
               <td class="px-4 py-3">
-                <NuxtLink to="/admin/router" class="inline-flex items-center gap-1.5 text-xs text-blue-600 hover:underline">
+                <NuxtLink to="/admin/router" class="inline-flex items-center gap-1.5 text-xs text-orange-700 hover:underline">
                   <UBadge :color="(routesByCapId[c.id] || []).length ? 'info' : 'warning'" size="xs" variant="subtle">
                     {{ (routesByCapId[c.id] || []).length }} {{ isZh ? '个上游节点' : 'routes' }}
                   </UBadge>

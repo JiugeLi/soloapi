@@ -498,7 +498,7 @@ async function deleteRouteMapping(id: string) {
           v-for="p in presets"
           :key="p.key"
           type="button"
-          class="text-left border border-slate-200 rounded-xl p-3.5 hover:border-blue-500 hover:bg-blue-50/40 transition-colors cursor-pointer"
+          class="text-left border border-slate-200 rounded-xl p-3.5 hover:border-orange-500 hover:bg-orange-50/40 transition-colors cursor-pointer"
           @click="openPreset(p)"
         >
           <div class="flex items-center justify-between">

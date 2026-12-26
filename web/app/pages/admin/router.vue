@@ -420,7 +420,7 @@ async function simulate() {
                 <td class="px-3 py-2.5 font-mono">
                   <div class="flex items-center gap-1.5">
                     <UBadge :color="r.is_enabled ? 'success' : 'neutral'" size="xs">{{ r.is_enabled ? 'ON' : 'OFF' }}</UBadge>
-                    <span v-if="metricsByRouteId[r.id]" class="text-blue-600">
+                    <span v-if="metricsByRouteId[r.id]" class="text-orange-700">
                       {{ metricsByRouteId[r.id].ewma_ttfb_ms }}ms ({{ metricsByRouteId[r.id].samples }}次/{{ metricsByRouteId[r.id].errors }}错)
                     </span>
                     <span v-else class="text-slate-400">-</span>
@@ -513,7 +513,7 @@ async function simulate() {
             </div>
             <div class="text-slate-900">
               {{ isZh ? '最终选中模型：' : 'Selected Model:' }}
-              <span v-if="simResult.selected_model" class="font-mono font-bold text-blue-600">{{ simResult.selected_model.slug }}</span>
+              <span v-if="simResult.selected_model" class="font-mono font-bold text-orange-700">{{ simResult.selected_model.slug }}</span>
               <span v-else class="text-red-600">{{ isZh ? '当前无可用分层模型（请先在上方将模型加入对应 T0–T3 档位）' : 'No available tiered model' }}</span>
             </div>
           </div>

@@ -158,10 +158,7 @@ async function revokeKey(id: string) {
   <div class="space-y-6">
     <div class="flex flex-wrap items-center justify-between gap-4">
       <div>
-        <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? 'API 密钥管理' : 'API Keys' }}</h1>
-        <p class="text-sm text-slate-500 mt-0.5">
-          {{ isZh ? '创建并管理用于调用 /v1/* 统一网关的 API Key；生成后可点击「使用」查看三协议接入配置' : 'Create and use Gateway API keys across Responses, Chat Completions, and Anthropic protocols.' }}
-        </p>
+        <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? 'API 密钥' : 'API Keys' }}</h1>
       </div>
       <UButton
         v-if="keyOptions.length"

@@ -1,12 +1,12 @@
 export default defineAppConfig({
   ui: {
-    colors: { primary: 'blue', neutral: 'slate' },
+    colors: { primary: 'orange', neutral: 'stone' },
     card: {
       slots: {
-        root: 'rounded-xl shadow-[0_1px_3px_0_rgba(15,23,42,0.03),0_8px_24px_-18px_rgba(15,23,42,0.2)] ring-1 ring-slate-200/80 bg-white dark:bg-slate-900',
-        header: 'px-5 py-4 sm:px-6 sm:py-5 border-b border-slate-100 dark:border-slate-800',
+        root: 'rounded-xl shadow-[0_1px_3px_0_rgba(15,23,42,0.03),0_8px_24px_-18px_rgba(15,23,42,0.2)] ring-1 ring-slate-200/80 bg-white',
+        header: 'px-5 py-4 sm:px-6 sm:py-5 border-b border-slate-100',
         body: 'p-5 sm:p-6',
-        footer: 'px-5 py-4 sm:px-6 border-t border-slate-100 dark:border-slate-800',
+        footer: 'px-5 py-4 sm:px-6 border-t border-slate-100',
       },
     },
     button: {

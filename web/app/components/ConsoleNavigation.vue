@@ -2,7 +2,7 @@
 defineProps<{ groups: { label: string, to: string, icon: string }[][] }>()
 defineEmits<{ navigate: [] }>()
 const route = useRoute()
-const path = computed(() => route.path.replace(/\/$/, ''))
+const path = computed(() => route.path.replace(/\/$/, '') || '/')
 </script>
 
 <template>

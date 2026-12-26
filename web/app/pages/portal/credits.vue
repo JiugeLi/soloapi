@@ -236,10 +236,7 @@ async function cancelOrder(orderId: string) {
 <template>
   <div class="space-y-6">
     <div>
-      <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '余额、套餐与账务流水' : 'Balance, Packages & Ledger' }}</h1>
-      <p class="text-sm text-slate-500 mt-0.5">
-        {{ isZh ? '查看账户实时余额、选购充值套餐、追踪订单与每笔账务变动' : 'Manage wallet balance, credit packages, orders, and ledger entries.' }}
-      </p>
+      <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '余额与套餐' : 'Balance & packages' }}</h1>
     </div>
 
     <UAlert v-if="notice" color="success" :title="notice" />
@@ -247,10 +244,11 @@ async function cancelOrder(orderId: string) {
     <UAlert v-if="errorMsg" color="error" :title="errorMsg" />
 
     <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
-      <UCard>
-        <div class="text-xs text-slate-500">{{ isZh ? '可用余额' : 'Available' }}</div>
-        <div class="text-2xl font-bold text-slate-900 mt-1">{{ formatNanoUSD(wallet?.available_nano_usd) }}</div>
-      </UCard>
+      <div class="signal-surface rounded-2xl p-5">
+        <SignalWave />
+        <div class="text-sm text-stone-200">{{ isZh ? '可用余额' : 'Available' }}</div>
+        <div class="text-2xl tracking-tight font-semibold mt-1 wrap-anywhere">{{ formatNanoUSD(wallet?.available_nano_usd) }}</div>
+      </div>
       <UCard>
         <div class="text-xs text-slate-500">{{ isZh ? '账户总额' : 'Total Balance' }}</div>
         <div class="text-2xl font-bold text-slate-900 mt-1">{{ formatNanoUSD(wallet?.balance_nano_usd) }}</div>
@@ -306,7 +304,7 @@ async function cancelOrder(orderId: string) {
           <div>
             <div class="font-semibold">{{ pkg.name }}</div>
             <div class="text-xs text-slate-500 mt-1">{{ isZh ? '到账额度' : 'Credits' }}: {{ formatNanoUSD(pkg.credit_nano_usd) }}</div>
-            <div class="text-xl font-bold text-blue-600 mt-2">{{ (pkg.price_minor / 100).toFixed(2) }} {{ pkg.currency }}</div>
+            <div class="text-xl font-bold text-orange-700 mt-2">{{ (pkg.price_minor / 100).toFixed(2) }} {{ pkg.currency }}</div>
           </div>
           <UButton
             class="mt-4"

@@ -1,6 +1,7 @@
 export default defineNuxtConfig({
   ssr: false,
   icon: { mode: 'svg', clientBundle: { scan: true } },
+  colorMode: { preference: 'light', fallback: 'light' },
   telemetry: false,
   modules: ['@nuxt/ui'],
   css: ['~/assets/css/main.css'],

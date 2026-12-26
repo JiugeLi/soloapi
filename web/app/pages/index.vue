@@ -37,61 +37,41 @@ onMounted(async () => {
   <div class="space-y-6">
     <div>
       <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '账户总览' : 'Dashboard' }}</h1>
-      <p class="text-sm text-slate-500 mt-0.5">
-        {{ isZh ? '欢迎使用 SoloAPI 统一 AI 网关，支持 OpenAI / Responses / Anthropic / MCP / Tool 及 model: "solo-auto"' : 'Welcome to SoloAPI unified AI capability gateway.' }}
-      </p>
     </div>
 
     <UAlert v-if="loadError" color="error" :title="isZh ? '加载总览失败' : 'Failed to load dashboard'" :description="loadError" />
     <div v-if="loading" class="text-xs text-slate-400">{{ isZh ? '正在加载账户总览…' : 'Loading dashboard…' }}</div>
 
-    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-      <UCard>
-        <div class="text-xs text-slate-500">{{ isZh ? '可用余额' : 'Available Balance' }}</div>
-        <div class="text-2xl font-bold text-slate-900 mt-1">{{ formatNanoUSD(wallet?.available_nano_usd) }}</div>
-        <div class="text-xs text-slate-400 mt-1">{{ isZh ? '冻结' : 'Reserved' }} {{ formatNanoUSD(wallet?.reserved_nano_usd) }}</div>
-      </UCard>
-      <UCard>
-        <div class="text-xs text-slate-500">{{ isZh ? 'API 密钥' : 'API Keys' }}</div>
-        <div class="text-2xl font-bold text-slate-900 mt-1">{{ apiKeys.length }}</div>
-        <NuxtLink to="/portal/keys" class="text-xs text-blue-600 hover:underline mt-1 inline-block">
-          {{ isZh ? '管理密钥 →' : 'Manage Keys →' }}
+    <section v-if="wallet" class="grid gap-4 xl:grid-cols-[1fr_1.4fr]">
+      <div class="signal-surface rounded-2xl p-6">
+        <SignalWave />
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-sm text-stone-200">{{ isZh ? '可用余额' : 'Available balance' }}</span>
+          <NuxtLink to="/portal/credits" class="rounded-lg bg-white/10 px-3 py-1.5 text-sm hover:bg-white/20">
+            {{ isZh ? '充值' : 'Top up' }} ↗
+          </NuxtLink>
+        </div>
+        <div class="my-3 text-4xl sm:text-5xl tracking-tight font-semibold tabular-nums wrap-anywhere">{{ formatNanoUSD(wallet.available_nano_usd) }}</div>
+        <div class="text-sm text-stone-200">{{ isZh ? '冻结' : 'Reserved' }} {{ formatNanoUSD(wallet.reserved_nano_usd) }}</div>
+      </div>
+      <div class="grid sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 border border-slate-200 bg-white rounded-2xl overflow-hidden">
+        <NuxtLink
+          v-for="item in [
+            { to: '/portal/keys', icon: 'i-lucide-key-round', title: isZh ? 'API 密钥' : 'API keys', count: apiKeys.length },
+            { to: '/portal/models', icon: 'i-lucide-layers', title: isZh ? '可用能力' : 'Capabilities', count: caps.length },
+            { to: '/portal/logs', icon: 'i-lucide-activity', title: isZh ? '最近调用' : 'Recent calls', count: logs.length },
+          ]"
+          :key="item.to" :to="item.to"
+          class="group flex items-center sm:items-start sm:flex-col gap-3 p-4 sm:p-5 hover:bg-orange-50/60 transition-colors"
+        >
+          <UIcon :name="item.icon" class="size-5 text-orange-700" />
+          <span class="text-sm text-slate-600 sm:mt-auto">{{ item.title }}</span>
+          <span class="ml-auto sm:ml-0 sm:w-full flex items-center justify-between gap-3 font-semibold text-lg sm:text-3xl">
+            {{ item.count }} <UIcon name="i-lucide-arrow-up-right" class="size-4 text-stone-400 group-hover:text-orange-700" />
+          </span>
         </NuxtLink>
-      </UCard>
-      <UCard>
-        <div class="text-xs text-slate-500">{{ isZh ? '可用模型与能力' : 'Available Capabilities' }}</div>
-        <div class="text-2xl font-bold text-slate-900 mt-1">{{ caps.length }}</div>
-        <NuxtLink to="/portal/models" class="text-xs text-blue-600 hover:underline mt-1 inline-block">
-          {{ isZh ? '查看模型与定价 →' : 'Browse Models →' }}
-        </NuxtLink>
-      </UCard>
-      <UCard>
-        <div class="text-xs text-slate-500">{{ isZh ? '近期调用数' : 'Recent Requests' }}</div>
-        <div class="text-2xl font-bold text-slate-900 mt-1">{{ logs.length }}</div>
-        <NuxtLink to="/portal/logs" class="text-xs text-blue-600 hover:underline mt-1 inline-block">
-          {{ isZh ? '查看消费明细 →' : 'View Logs →' }}
-        </NuxtLink>
-      </UCard>
-    </div>
-
-    <!-- Quick Links -->
-    <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
-      <UCard>
-        <div class="font-semibold text-sm text-slate-900">{{ isZh ? '1. 创建 API Key' : '1. Create API Key' }}</div>
-        <p class="text-xs text-slate-500 mt-1">{{ isZh ? '生成 sk-solo-... 密钥，支持设置 RPM 与每日限额' : 'Create sk-solo-... keys with optional RPM/daily limits.' }}</p>
-        <UButton to="/portal/keys" size="xs" variant="soft" class="mt-3">{{ isZh ? '前往创建' : 'Open Keys' }}</UButton>
-      </UCard>
-      <UCard>
-        <div class="font-semibold text-sm text-slate-900">{{ isZh ? '2. 选择模型或 solo-auto' : '2. Pick Model or solo-auto' }}</div>
-        <p class="text-xs text-slate-500 mt-1">{{ isZh ? '查看公开价格与 cURL / Python / Node.js 接入示例' : 'View tariffs and SDK snippets.' }}</p>
-        <UButton to="/portal/models" size="xs" variant="soft" class="mt-3">{{ isZh ? '浏览模型' : 'View Models' }}</UButton>
-      </UCard>
-      <UCard>
-        <div class="font-semibold text-sm text-slate-900">{{ isZh ? '3. 充值与兑换码' : '3. Top-up & Redeem' }}</div>
-        <p class="text-xs text-slate-500 mt-1">{{ isZh ? '购买额度套餐、兑换卡密或查看账务流水' : 'Purchase packages or redeem credit codes.' }}</p>
-        <UButton to="/portal/credits" size="xs" variant="soft" class="mt-3">{{ isZh ? '充值中心' : 'Billing' }}</UButton>
-      </UCard>
-    </div>
+      </div>
+    </section>
 
     <!-- Recent Requests -->
     <UCard>

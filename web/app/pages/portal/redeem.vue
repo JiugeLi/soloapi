@@ -41,9 +41,6 @@ async function redeem() {
   <div class="space-y-6 max-w-3xl">
     <div>
       <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '兑换码充值' : 'Redeem Code' }}</h1>
-      <p class="text-sm text-slate-500 mt-0.5">
-        {{ isZh ? '输入 SOLO-... 兑换码即可原子入账到当前账号钱包' : 'Enter a SOLO-... code to credit your wallet immediately.' }}
-      </p>
     </div>
 
     <UAlert v-if="notice" color="success" :title="notice" />

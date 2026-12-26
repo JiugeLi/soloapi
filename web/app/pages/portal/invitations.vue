@@ -54,10 +54,7 @@ async function acceptInvitation() {
 <template>
   <div class="space-y-6 max-w-3xl">
     <div>
-      <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '加入 Workspace' : 'Join Workspace' }}</h1>
-      <p class="text-sm text-slate-500 mt-0.5">
-        {{ isZh ? '输入管理员发给你的空间邀请令牌（wsinv_...）即可加入对应工作区' : 'Enter the workspace invitation token (wsinv_...) you received to join that workspace.' }}
-      </p>
+      <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '加入空间' : 'Join Workspace' }}</h1>
     </div>
 
     <UAlert v-if="notice" color="success" :title="notice" />

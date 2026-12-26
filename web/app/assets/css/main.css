@@ -7,18 +7,17 @@
 
 :root {
   --radius: 0.75rem;
-  --background: #f5f7fb;
-  --foreground: #0f172a;
-  --primary: #2563eb;
-  --ui-primary: #2563eb;
+  --background: #faf9f5;
+  --foreground: #22221e;
+  --primary: #bc3816;
   --ui-bg: #ffffff;
-  --ui-bg-muted: #f7f9fc;
-  --ui-border: #e2e8f0;
+  --ui-bg-muted: #f7f6f1;
+  --ui-border: #deddd4;
 }
 
 body {
-  background-color: #f5f7fb;
-  color: #0f172a;
+  background-color: #faf9f5;
+  color: #22221e;
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
 }
@@ -29,23 +28,23 @@ body {
 }
 
 .sa-console .console-select {
-  border: 1px solid #e2e8f0;
+  border: 1px solid #deddd4;
   background-color: #ffffff;
   border-radius: 0.5rem;
   padding: 0.45rem 0.75rem;
   font-size: 0.875rem;
-  color: #0f172a;
+  color: #22221e;
   outline: none;
   transition: border-color 150ms ease, box-shadow 150ms ease;
 }
 
 .sa-console .console-select:focus {
-  border-color: #2563eb;
-  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.14);
+  border-color: #bc3816;
+  box-shadow: 0 0 0 2px rgba(188, 56, 22, 0.14);
 }
 
-.sa-console {
-  background: #faf9f5;
+html:root {
+  color-scheme: light;
   --ui-primary: #bc3816;
   --color-slate-50: #f7f6f1;
   --color-slate-100: #eeede6;
@@ -65,9 +64,9 @@ body {
 }
 
 .console-content [data-slot="root"]:has(> [data-slot="body"]) {
-  border-radius: 10px;
+  border-radius: 14px;
   border: 1px solid #deddd4;
-  box-shadow: none;
+  box-shadow: 0 4px 12px #35200c06, 0 1px 2px #35200c08;
 }
 
 .console-content [data-slot="root"] > [data-slot="header"] {
@@ -84,4 +83,25 @@ body {
 
 .console-content tbody tr:hover {
   background-color: #fff5ec;
+}
+
+.signal-surface {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  background: radial-gradient(ellipse at 12% 115%, #853111, transparent 52%), #191917;
+  color: #fffaf1;
+}
+
+.console-content h2 {
+  letter-spacing: -0.015em;
+}
+
+.console-content table th {
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.console-content :is(input, textarea, select):focus-visible {
+  outline-color: #bc3816;
 }

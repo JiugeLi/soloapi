@@ -101,8 +101,7 @@ onBeforeUnmount(() => {
   <div class="space-y-6">
     <div class="flex flex-wrap items-center justify-between gap-4">
       <div>
-        <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '个人消费记录' : 'My Consumption Logs' }}</h1>
-        <p class="text-sm text-slate-500 mt-0.5">{{ isZh ? '支持服务端搜索分页与安全导出您的 API 调用明细' : 'Server-side filtered history and CSV export of your API calls.' }}</p>
+        <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '消费记录' : 'Usage history' }}</h1>
       </div>
       <div class="flex flex-wrap gap-2">
         <UInput
@@ -149,7 +148,7 @@ onBeforeUnmount(() => {
             <tr
               v-for="l in logs"
               :key="l.id"
-              class="hover:bg-blue-50/40 cursor-pointer"
+              class="hover:bg-orange-50/40 cursor-pointer"
               @click="selectedLog = l; detailsOpen = true"
             >
               <td class="px-4 py-3 text-xs text-slate-500 whitespace-nowrap">{{ new Date(l.created_at).toLocaleString() }}</td>
