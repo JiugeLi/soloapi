@@ -14,6 +14,11 @@ const showRevenue = ref(false)
 const focusedRow = ref<number | null>(null)
 const visibleRows = computed(() => rollups.value.slice(0, 24))
 const peakRequests = computed(() => Math.max(1, ...visibleRows.value.map(row => row.request_count)))
+const channel = ref<'request_count' | 'input_tokens' | 'output_tokens'>('request_count')
+const peakValue = computed(() => Math.max(1, ...visibleRows.value.map(row => row[channel.value])))
+function timeLabel(hour: string) {
+  return new Date(hour).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })
+}
 const loading = ref(false)
 const rebuilding = ref(false)
 const loadError = ref('')
@@ -110,8 +115,8 @@ onMounted(async () => {
           <option value="">{{ t('allApps') }}</option>
           <option v-for="a in apps" :key="a.id" :value="a.id">{{ a.name }} ({{ a.kind }})</option>
         </select>
-        <UButton variant="outline" color="neutral" icon="i-lucide-refresh-cw" :loading="loading" @click="loadOverview">
-          {{ isZh ? '刷新' : 'Refresh' }}
+        <UButton variant="solid" color="neutral" :aria-label="isZh ? '刷新' : 'Refresh'" icon="i-lucide-refresh-cw" :loading="loading" @click="loadOverview">
+          <span class="hidden sm:inline">{{ isZh ? '刷新' : 'Refresh' }}</span>
         </UButton>
       </div>
     </div>
@@ -127,34 +132,54 @@ onMounted(async () => {
       <section class="panel tabular-nums">
         <div class="grid lg:grid-cols-[1.65fr_1fr]">
           <div class="signal">
-            <div>
-              <div class="text-sm text-stone-300">{{ isZh ? '总请求数' : 'Total requests' }}</div>
-              <strong class="text-4xl sm:text-5xl tracking-tight">{{ overview.total_requests.toLocaleString() }}</strong>
+            <div class="counter">
+              <svg class="wave" viewBox="0 0 300 190" preserveAspectRatio="none" aria-hidden="true">
+                <path v-for="i in 36" :key="i" :d="`M-10 ${60+i*4} C70 ${245-i*2}, 154 ${216-i*4}, 209 ${96+i*3} S300 ${65-i*2}, 338 ${110-i*4}`" />
+              </svg>
+              <div class="flex items-center gap-2 text-sm text-stone-200">
+                <UIcon name="i-lucide-activity" class="size-4 text-orange-400" />
+                {{ isZh ? '总请求数' : 'Total requests' }}
+              </div>
+              <strong :class="{ compact: overview.total_requests >= 10000 }">{{ overview.total_requests.toLocaleString() }}</strong>
             </div>
-            <div v-if="visibleRows.length" class="min-w-0">
-              <div class="text-xs mb-3 text-stone-300 truncate">
-                <template v-if="focusedRow !== null && visibleRows[focusedRow]">
-                  {{ new Date(visibleRows[focusedRow].bucket_hour).toLocaleString() }} · {{ visibleRows[focusedRow].capability_kind }} · {{ visibleRows[focusedRow].request_count }}
-                </template>
-                <template v-else>{{ isZh ? '请求量 · 最近 ' + visibleRows.length + ' 条汇总' : 'Requests · Latest ' + visibleRows.length + ' entries' }}</template>
+            <div v-if="visibleRows.length" class="readout">
+              <div class="flex items-center justify-between gap-2 mb-3">
+                <select v-model="channel" class="bg-stone-800 rounded-md py-1 px-2 text-xs" :aria-label="isZh ? '图表指标' : 'Chart metric'">
+                  <option value="request_count">{{ isZh ? '请求量' : 'Requests' }}</option>
+                  <option value="input_tokens">{{ isZh ? '输入 Token' : 'Input tokens' }}</option>
+                  <option value="output_tokens">{{ isZh ? '输出 Token' : 'Output tokens' }}</option>
+                </select>
+                <span class="text-xs text-stone-300 truncate">
+                  <template v-if="focusedRow !== null && visibleRows[focusedRow]">
+                    {{ timeLabel(visibleRows[focusedRow].bucket_hour) }} · {{ visibleRows[focusedRow].capability_kind }} · {{ visibleRows[focusedRow][channel].toLocaleString() }}
+                  </template>
+                  <template v-else>{{ isZh ? '最近 ' + visibleRows.length + ' 条汇总' : 'Latest ' + visibleRows.length + ' entries' }}</template>
+                </span>
               </div>
               <div class="meter" @mouseleave="focusedRow = null">
                 <button v-for="(row, i) in visibleRows" :key="i" type="button"
-                  :aria-label="new Date(row.bucket_hour).toLocaleString() + ' ' + row.capability_kind + ' ' + row.request_count"
+                  :aria-label="new Date(row.bucket_hour).toLocaleString() + ' ' + row.capability_kind + ' ' + row[channel]"
                   @mouseenter="focusedRow = i" @focus="focusedRow = i" @blur="focusedRow = null" @click="focusedRow = i">
-                  <span :class="{ lit: focusedRow === i }" :style="{ height: (100 * row.request_count / peakRequests) + '%' }" />
+                  <span :class="{ lit: focusedRow === i }" :style="{ height: (100 * row[channel] / peakValue) + '%' }" />
                 </button>
+              </div>
+              <div class="flex justify-between mt-2 text-[11px] text-stone-400 font-mono">
+                <span>{{ timeLabel(visibleRows[visibleRows.length - 1].bucket_hour) }}</span>
+                <span v-if="visibleRows.length > 1">{{ timeLabel(visibleRows[0].bucket_hour) }}</span>
               </div>
             </div>
           </div>
-          <dl class="px-5 py-2 divide-y divide-slate-100 self-center">
-            <div v-for="metric in [
+          <dl class="px-6 py-2 divide-y divide-slate-100 self-center">
+            <div v-for="(metric, i) in [
               [isZh ? '用户数' : 'Users', overview.total_users],
               [isZh ? '钱包余额' : 'Wallet balance', formatNanoUSD(overview.total_balance_nano_usd)],
               [isZh ? '毛利' : 'Gross profit', formatNanoUSD(overview.total_profit_nano_usd, 6)],
-            ]" :key="metric[0]" class="flex flex-wrap items-center justify-between gap-1 py-2">
-              <dt class="text-sm text-slate-500">{{ metric[0] }}</dt>
-              <dd class="text-lg font-semibold tracking-tight wrap-anywhere">{{ metric[1] }}</dd>
+            ]" :key="metric[0]" class="flex flex-wrap items-center justify-between gap-1 py-3">
+              <dt class="flex items-center gap-2 text-sm text-slate-600">
+                <UIcon :name="['i-lucide-users', 'i-lucide-wallet', 'i-lucide-trending-up'][i]!" class="size-4" />
+                {{ metric[0] }}
+              </dt>
+              <dd class="text-xl font-semibold tracking-tight wrap-anywhere">{{ metric[1] }}</dd>
             </div>
           </dl>
         </div>
@@ -252,7 +277,8 @@ onMounted(async () => {
 .panel {
   background: white;
   border: 1px solid #deddd4;
-  border-radius: 9px;
+  border-radius: 14px;
+  box-shadow: 0 4px 12px #35200c06, 0 1px 2px #35200c08;
   overflow: hidden;
 }
 button[aria-pressed] {
@@ -274,18 +300,52 @@ th:not(:first-child), td:not(:first-child) {
 }
 .signal {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  align-items: center;
-  gap: clamp(1rem, 3vw, 3rem);
-  padding: 1.5rem;
-  color: white;
-  background: #24241f;
+  grid-template-columns: 34% minmax(0, 1fr);
+  color: #fffaf1;
+  background: radial-gradient(ellipse at 10% 105%, #853111, transparent 42%), #191917;
+}
+.counter {
+  position: relative;
+  isolation: isolate;
+  padding: 2rem 0 2.75rem 1.6rem;
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+.counter .wave {
+  position: absolute;
+  inset: 0;
+  width: 125%;
+  height: 100%;
+  fill: none;
+  stroke: #ff672d;
+  stroke-width: 0.8;
+  z-index: -1;
+  mask-image: linear-gradient(to right, black 58%, transparent), linear-gradient(to top, black, transparent 68%);
+  mask-composite: intersect;
+}
+.counter strong {
+  font-size: clamp(3rem, 4.8vw, 5.5rem);
+  font-weight: 600;
+  letter-spacing: -0.075em;
+  line-height: 1.1;
+  overflow-wrap: anywhere;
+}
+.counter strong.compact {
+  font-size: clamp(1.5rem, 2.3vw, 3rem);
+}
+.readout {
+  position: relative;
+  min-width: 0;
+  padding: 1.35rem 1.5rem 1.15rem 1rem;
 }
 .meter {
   display: flex;
   flex-direction: row-reverse;
-  height: 72px;
-  background: repeating-linear-gradient(to top, #ffffff18 0 1px, transparent 1px 18px);
+  height: 88px;
+  background: radial-gradient(#ffffff24 0.7px, transparent 1px) 0 0 / 6px 6px;
+  border-bottom: 1px solid #ffffff29;
 }
 .meter button {
   flex: 1;
@@ -295,21 +355,32 @@ th:not(:first-child), td:not(:first-child) {
   cursor: pointer;
 }
 .meter span {
-  width: 82%;
-  max-width: 40px;
-  background: repeating-linear-gradient(to top, #ff6338 0 4px, transparent 4px 6px);
+  width: 76%;
+  max-width: 36px;
+  background: linear-gradient(#ffb05c, #ff5e24 55%, #fc4112);
+  mask-image: repeating-linear-gradient(to top, black 0 4px, transparent 4px 6px);
+}
+.meter button:has(.lit) {
+  background: #ff8f491c;
+  filter: drop-shadow(0 0 6px #ff672dbb);
 }
 .meter .lit {
-  background-color: #ffd5a5;
-  background-image: none;
+  background: #ffdf98;
 }
 tr.selected {
   background: #fff0e4;
 }
-@media (max-width: 600px) {
+@media (max-width: 700px), (min-width: 1024px) and (max-width: 1199px) {
   .signal {
     grid-template-columns: 1fr;
-    padding: 1rem;
+  }
+  .counter {
+    padding: 1.25rem;
+    overflow: hidden;
+  }
+  .readout {
+    padding: 0.5rem 1.25rem 1rem;
+    background: #191917;
   }
 }
 </style>
