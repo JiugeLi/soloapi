@@ -1,0 +1,1 @@
+Keep admin pages concise in both Chinese and English. Prefer short labels and visible actions. Omit redundant subtitles, database identifiers and raw formulas. Keep financial caveats visible when they affect the figures.

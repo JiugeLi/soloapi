@@ -223,7 +223,6 @@ async function handleLogout() {
             <UBadge class="hidden sm:inline-flex shrink-0" color="primary" variant="subtle" size="sm">
               {{ workspace?.is_default ? (isZh ? '主域名默认空间' : 'Default Workspace') : workspace?.slug }}
             </UBadge>
-            <span class="hidden xl:inline text-xs text-slate-400 truncate">One Core · PostgreSQL · solo-auto</span>
           </div>
         </div>
 
