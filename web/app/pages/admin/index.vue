@@ -10,6 +10,8 @@ const selectedWs = ref('')
 const selectedApp = ref('')
 const overview = ref<any>(null)
 const rollups = ref<any[]>([])
+const showRevenue = ref(false)
+const peakRequests = computed(() => Math.max(1, ...rollups.value.slice(0, 24).map(row => row.request_count)))
 const loading = ref(false)
 const rebuilding = ref(false)
 const loadError = ref('')
@@ -93,23 +95,20 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="space-y-6">
+  <div class="space-y-5">
     <div class="flex flex-wrap items-center justify-between gap-4">
       <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '数据总览' : 'Overview' }}</h1>
       <div class="flex flex-wrap gap-2">
-        <select v-model="selectedWs" class="console-select" @change="onWorkspaceChange">
+        <select v-model="selectedWs" class="console-select max-w-full" @change="onWorkspaceChange">
           <option value="">{{ t('allWorkspaces') }}</option>
           <option v-for="w in workspaces" :key="w.id" :value="w.id">{{ w.name }}</option>
         </select>
-        <select v-model="selectedApp" class="console-select" @change="loadOverview">
+        <select v-model="selectedApp" class="console-select max-w-full" @change="loadOverview">
           <option value="">{{ t('allApps') }}</option>
           <option v-for="a in apps" :key="a.id" :value="a.id">{{ a.name }} ({{ a.kind }})</option>
         </select>
         <UButton variant="outline" color="neutral" icon="i-lucide-refresh-cw" :loading="loading" @click="loadOverview">
           {{ isZh ? '刷新' : 'Refresh' }}
-        </UButton>
-        <UButton variant="soft" color="primary" icon="i-lucide-calculator" :loading="rebuilding" @click="rebuildRollups">
-          {{ isZh ? '重算小时汇总' : 'Recalculate hourly usage' }}
         </UButton>
       </div>
     </div>
@@ -122,80 +121,41 @@ onMounted(async () => {
     </div>
 
     <template v-if="overview">
-      <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-        <UCard>
-          <div class="flex items-center justify-between">
-            <div>
-              <div class="text-xs text-slate-500">{{ isZh ? '用户数' : 'Total Users' }}</div>
-              <div class="text-2xl font-bold tabular-nums break-all text-slate-900 mt-1">{{ overview.total_users }}</div>
-            </div>
-            <div class="w-10 h-10 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center">
-              <UIcon name="i-lucide-users" class="w-5 h-5" />
-            </div>
+      <section class="panel tabular-nums">
+        <dl class="grid grid-cols-2 xl:grid-cols-4 gap-y-5 py-5">
+          <div v-for="metric in [
+            [isZh ? '用户数' : 'Users', overview.total_users],
+            [isZh ? '钱包余额' : 'Wallet balance', formatNanoUSD(overview.total_balance_nano_usd)],
+            [isZh ? '请求数' : 'Requests', overview.total_requests],
+            [isZh ? '毛利' : 'Gross profit', formatNanoUSD(overview.total_profit_nano_usd, 6)],
+          ]" :key="metric[0]" class="px-4 sm:px-6 even:border-l xl:not-first:border-l border-slate-200">
+            <dt class="text-sm text-slate-500">{{ metric[0] }}</dt>
+            <dd class="mt-1 text-xl sm:text-2xl tracking-tight font-semibold text-slate-950 wrap-anywhere">{{ metric[1] }}</dd>
           </div>
-        </UCard>
-        <UCard>
-          <div class="flex items-center justify-between">
-            <div>
-              <div class="text-xs text-slate-500">{{ isZh ? '钱包余额' : 'Wallet Balances' }}</div>
-              <div class="text-2xl font-bold tabular-nums break-all text-slate-900 mt-1">{{ formatNanoUSD(overview.total_balance_nano_usd) }}</div>
-            </div>
-            <div class="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center">
-              <UIcon name="i-lucide-wallet" class="w-5 h-5" />
-            </div>
-          </div>
-        </UCard>
-        <UCard>
-          <div class="flex items-center justify-between">
-            <div>
-              <div class="text-xs text-slate-500">{{ isZh ? '调用费用' : 'Usage charges' }}</div>
-              <div class="text-2xl font-bold tabular-nums break-all text-slate-900 mt-1">
-                {{ formatNanoUSD(overview.total_charge_nano_usd, 6) }}
-              </div>
-              <div class="text-xs text-slate-500 mt-0.5">
-                {{ isZh ? '成本' : 'Cost' }} {{ formatNanoUSD(overview.total_cost_nano_usd, 6) }} ·
-                {{ isZh ? '已结算' : 'Settled' }} {{ formatNanoUSD(overview.ledger_settled_nano_usd, 6) }}
-              </div>
-            </div>
-            <div class="w-10 h-10 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center">
-              <UIcon name="i-lucide-credit-card" class="w-5 h-5" />
-            </div>
-          </div>
-        </UCard>
-        <UCard>
-          <div class="flex items-center justify-between">
-            <div>
-              <div class="text-xs text-slate-500">{{ isZh ? '毛利' : 'Gross profit' }}</div>
-              <div class="text-2xl font-bold tabular-nums break-all text-slate-900 mt-1">{{ formatNanoUSD(overview.total_profit_nano_usd, 6) }}</div>
-              <div class="text-xs text-slate-500 mt-1">{{ isZh ? '请求数' : 'Requests' }} {{ overview.total_requests }}</div>
-              <div v-if="overview.total_undercollected_nano_usd > 0" class="text-xs text-amber-600 mt-0.5">
-                {{ isZh ? '未足额收回' : 'Undercollected' }}: {{ formatNanoUSD(overview.total_undercollected_nano_usd, 6) }}
-              </div>
-            </div>
-            <div class="w-10 h-10 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
-              <UIcon name="i-lucide-trending-up" class="w-5 h-5" />
-            </div>
-          </div>
-        </UCard>
-      </div>
+        </dl>
+        <div class="flex flex-wrap gap-x-6 gap-y-2 border-t border-slate-100 px-4 sm:px-6 py-3 text-sm text-slate-600">
+          <span>{{ isZh ? '调用费用' : 'Usage charges' }} {{ formatNanoUSD(overview.total_charge_nano_usd, 6) }}</span>
+          <span>{{ isZh ? '成本' : 'Cost' }} {{ formatNanoUSD(overview.total_cost_nano_usd, 6) }}</span>
+          <span>{{ isZh ? '已结算' : 'Settled' }} {{ formatNanoUSD(overview.ledger_settled_nano_usd, 6) }}</span>
+          <span v-if="overview.total_undercollected_nano_usd > 0" class="text-amber-700">{{ isZh ? '未足额收回' : 'Undercollected' }} {{ formatNanoUSD(overview.total_undercollected_nano_usd, 6) }}</span>
+          <span v-if="overview.unknown_cost_requests > 0" role="status" class="text-amber-700 text-xs self-center">
+            {{ isZh ? `${overview.unknown_cost_requests} 条请求成本未知，成本为下限，毛利为上限。` : `Missing costs for ${overview.unknown_cost_requests} requests. Cost is a lower bound and gross profit is an upper bound.` }}
+          </span>
+        </div>
+      </section>
 
-      <p v-if="overview.unknown_cost_requests > 0" class="text-sm text-amber-700" role="status">
-        {{ isZh
-          ? `${overview.unknown_cost_requests} 条请求成本未知，成本为下限，毛利为上限。`
-          : `Missing costs for ${overview.unknown_cost_requests} requests. Cost is a lower bound and gross profit is an upper bound.` }}
-      </p>
-
-      <UCard>
-        <template #header>
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <h2 class="font-semibold text-slate-900">{{ isZh ? '营收与退款' : 'Revenue & refunds' }}</h2>
-            <UBadge color="neutral" variant="subtle" size="sm">
-              {{ isZh ? '已支付订单' : 'Paid orders' }}: {{ overview.paid_orders }}
-            </UBadge>
+      <section class="panel">
+        <div class="flex flex-wrap items-center justify-between px-4 gap-x-3 border-b border-slate-200">
+          <div class="flex gap-5 text-sm font-medium">
+            <button :aria-pressed="!showRevenue" @click="showRevenue = false">{{ isZh ? '每小时用量' : 'Hourly usage' }}</button>
+            <button :aria-pressed="showRevenue" @click="showRevenue = true">{{ isZh ? '营收与退款' : 'Revenue & refunds' }}</button>
           </div>
-        </template>
-
-        <div class="overflow-x-auto">
+          <UButton v-if="!showRevenue" size="sm" variant="ghost" color="neutral" icon="i-lucide-calculator" :loading="rebuilding" @click="rebuildRollups">
+            {{ isZh ? '重算小时汇总' : 'Recalculate hourly usage' }}
+          </UButton>
+          <span v-else class="text-sm text-slate-500">{{ isZh ? '已支付订单' : 'Paid orders' }} · {{ overview.paid_orders }}</span>
+        </div>
+        <div v-if="showRevenue" class="overflow-x-auto">
           <table class="text-sm text-left">
             <thead class="bg-slate-50/80 text-xs text-slate-500 border-b border-slate-200">
               <tr>
@@ -222,16 +182,7 @@ onMounted(async () => {
             </tbody>
           </table>
         </div>
-      </UCard>
-
-      <!-- Hourly Rollups -->
-      <UCard>
-        <template #header>
-          <div class="flex items-center justify-between">
-            <h2 class="font-semibold text-slate-900">{{ isZh ? '每小时用量' : 'Hourly usage' }}</h2>
-          </div>
-        </template>
-        <div class="overflow-x-auto">
+        <div v-else class="overflow-x-auto">
           <table class="text-sm text-left">
             <thead class="bg-slate-50/80 text-xs text-slate-500 border-b border-slate-200">
               <tr>
@@ -246,9 +197,9 @@ onMounted(async () => {
             </thead>
             <tbody class="divide-y divide-slate-100">
               <tr v-for="r in rollups.slice(0, 24)" :key="`${r.bucket_hour}-${r.app_id}-${r.capability_kind}`">
-                <td class="px-4 py-2.5 text-xs text-slate-600 whitespace-nowrap">{{ new Date(r.bucket_hour).toLocaleString() }}</td>
+                <td class="px-4 py-2.5 text-xs text-slate-600 whitespace-nowrap">{{ new Date(r.bucket_hour).toLocaleString(isZh ? 'zh-CN' : 'en-GB', { dateStyle: 'short', timeStyle: 'short' }) }}</td>
                 <td class="px-4 py-2.5 font-mono text-xs">{{ r.capability_kind }}</td>
-                <td class="px-4 py-2.5 text-xs">{{ r.request_count }} <span v-if="r.error_count > 0" class="text-rose-600">({{ r.error_count }})</span></td>
+                <td class="px-4 py-2.5 text-xs"><span class="inline-block w-16 h-1.5 bg-slate-100 rounded-full mr-3 align-middle" aria-hidden="true"><span class="block h-full bg-blue-500 rounded-full" :style="{ width: (100 * r.request_count / peakRequests) + '%' }" /></span>{{ r.request_count }} <span v-if="r.error_count > 0" class="text-rose-600">({{ r.error_count }})</span></td>
                 <td class="px-4 py-2.5 text-xs text-slate-600">{{ r.input_tokens }} / {{ r.output_tokens }}</td>
                 <td class="px-4 py-2.5 text-xs font-medium">{{ formatNanoUSD(r.charge_nano_usd, 6) }}</td>
                 <td class="px-4 py-2.5 text-xs text-slate-600">
@@ -267,7 +218,33 @@ onMounted(async () => {
             </tbody>
           </table>
         </div>
-      </UCard>
+      </section>
     </template>
   </div>
 </template>
+
+<style scoped>
+.panel {
+  background: white;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  overflow: hidden;
+}
+button[aria-pressed] {
+  padding: 1rem 0;
+  border-bottom: 2px solid transparent;
+  color: #475569;
+  cursor: pointer;
+}
+button[aria-pressed="true"] {
+  color: #1d4ed8;
+  border-color: currentColor;
+}
+table {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+th:not(:first-child), td:not(:first-child) {
+  text-align: right;
+}
+</style>
