@@ -2,13 +2,24 @@
 import type { Principal, PortalContext } from '~/composables/useSoloApi'
 
 const { api, hasPermission, canAccessAdmin, refreshAuth, workspaceSlug, setWorkspaceSlug, memberships, activeWorkspaceRole, logout, token } = useSoloApi()
-const { t } = useI18nText()
+const { t, isZh } = useI18nText()
 const route = useRoute()
 const router = useRouter()
 
 const user = ref<Principal | null>(null)
 const workspace = ref<PortalContext | null>(null)
 const accessibleWorkspaces = ref<Array<{ id: string; slug: string; name: string }>>([])
+const workspaceOptions = computed(() => {
+  const counts = new Map<string, number>()
+  for (const { name } of accessibleWorkspaces.value) {
+    counts.set(name, (counts.get(name) || 0) + 1)
+  }
+  return accessibleWorkspaces.value.map(({ name, slug }) => ({
+    label: name || slug,
+    value: slug,
+    description: (counts.get(name) || 0) > 1 ? slug : undefined,
+  }))
+})
 const navGroups = computed(() => {
   return [
     [
@@ -112,17 +123,30 @@ async function handleLogout() {
   >
     <template #workspace>
       <div class="flex items-center gap-1.5 sm:gap-2 min-w-0">
-        <select
-          v-if="accessibleWorkspaces.length > 1"
-          :value="workspace?.slug || workspaceSlug"
-          class="console-select text-xs py-1 px-2 w-[104px] sm:w-auto sm:max-w-[200px]"
+        <USelect
+          v-if="workspaceOptions.length > 1"
           data-testid="workspace-switcher"
-          @change="handleSwitchWorkspace(($event.target as HTMLSelectElement).value)"
-        >
-          <option v-for="ws in accessibleWorkspaces" :key="ws.id" :value="ws.slug">
-            {{ ws.name }} ({{ ws.slug }})
-          </option>
-        </select>
+          :aria-label="isZh ? '切换工作区' : 'Switch workspace'"
+          :model-value="workspace?.slug || workspaceSlug"
+          :items="workspaceOptions"
+          icon="i-lucide-building-2"
+          trailing-icon="i-lucide-chevrons-up-down"
+          variant="ghost"
+          color="neutral"
+          class="min-w-0 max-w-full sm:max-w-sm h-9 font-medium cursor-pointer rounded-lg hover:bg-stone-200/60"
+          :content="{ position: 'popper', align: 'start', sideOffset: 6, collisionPadding: 12 }"
+          :ui="{
+            leadingIcon: 'text-orange-700 size-4',
+            trailingIcon: 'size-4 text-stone-500',
+            content: 'w-[min(21rem,calc(100vw-24px))] rounded-xl ring-stone-200 shadow-xl',
+            group: 'p-1.5',
+            item: 'py-2.5 px-3 items-center cursor-pointer data-[state=checked]:before:bg-orange-50 data-[state=checked]:text-orange-800',
+            itemLabel: 'whitespace-normal wrap-anywhere font-medium',
+            itemDescription: 'text-xs wrap-anywhere',
+            itemTrailingIcon: 'text-orange-700 size-4',
+          }"
+          @update:model-value="handleSwitchWorkspace"
+        />
         <div v-else class="flex items-center gap-2 min-w-0 text-sm font-medium text-slate-700">
           <UIcon name="i-lucide-building-2" class="size-4 shrink-0 text-slate-500" />
           <span class="truncate">{{ workspace?.name || workspace?.slug }}</span>

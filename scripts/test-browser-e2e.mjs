@@ -311,8 +311,10 @@ async function run() {
     await tabA.waitForSelector('[data-testid="workspace-switcher"]', { timeout: 10000 })
     await tabB.waitForSelector('[data-testid="workspace-switcher"]', { timeout: 10000 })
 
-    await tabA.selectOption('[data-testid="workspace-switcher"]', 'ws-two')
-    await tabA.waitForTimeout(300)
+    const switcher = tabA.getByTestId('workspace-switcher')
+    await switcher.click()
+    await tabA.getByRole('option', { name: 'Workspace Two', exact: true }).click()
+    await switcher.filter({ hasText: 'Workspace Two' }).waitFor()
 
     const selected = tabA.waitForResponse(res => res.url().endsWith('/api/v1/auth/me') && res.request().method() === 'GET')
     await tabA.reload({ waitUntil: 'networkidle' })
