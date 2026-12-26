@@ -79,24 +79,24 @@ async function save() {
         <UFormField :label="isZh ? '空间名称' : 'Workspace Name'">
           <UInput v-model="form.name" required class="w-full" />
         </UFormField>
-        <UFormField :label="isZh ? '门户品牌名称' : 'Portal Brand Name'">
+        <UFormField :label="isZh ? '门户名称' : 'Portal Brand Name'">
           <UInput v-model="form.brand_name" required class="w-full" />
         </UFormField>
-        <UFormField :label="isZh ? '绑定访问域名（留空则默认空间继续服务主域名）' : 'Custom Domain'">
+        <UFormField :label="isZh ? '自定义域名（可选）' : 'Custom Domain'">
           <UInput v-model="form.custom_domain" placeholder="portal.example.com" class="w-full" />
         </UFormField>
-        <UFormField :label="isZh ? '门户默认推荐模型' : 'Default Recommended Model'">
+        <UFormField :label="isZh ? '默认模型' : 'Default model'">
           <UInput v-model="form.default_model" placeholder="solo-auto" class="w-full" />
         </UFormField>
-        <UFormField :label="isZh ? '用户门户公告（展示于门户顶部）' : 'Portal Announcement'">
-          <UTextarea v-model="form.announcement" :rows="3" :placeholder="isZh ? '例如：欢迎使用 SoloAPI，推荐使用 model: solo-auto 自动选择性价比最优模型。' : 'Optional announcement banner...'" class="w-full" />
+        <UFormField :label="isZh ? '门户公告' : 'Portal Announcement'">
+          <UTextarea v-model="form.announcement" :rows="3" class="w-full" />
         </UFormField>
         <div class="rounded-lg border border-slate-200 p-4 space-y-3 bg-slate-50/50">
           <div class="flex items-center justify-between gap-4">
             <div>
               <div class="text-sm font-medium text-slate-900">{{ isZh ? '会话抓包捕获（默认关闭）' : 'Opt-In Session Capture (Off by Default)' }}</div>
               <div class="text-xs text-slate-500">
-                {{ isZh ? '仅在排查问题时开启：自动对 Authorization、API Key 与密钥字段脱敏，并在过期后清理' : 'Redacts Authorization, API keys, and tokens automatically and purges after retention expiry.' }}
+                {{ isZh ? '仅用于排查问题。凭据自动脱敏，记录到期删除。' : 'For troubleshooting only. Credentials are masked and records expire automatically.' }}
               </div>
             </div>
             <label class="inline-flex items-center gap-2 text-sm">

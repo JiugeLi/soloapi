@@ -356,7 +356,7 @@ async function reconcileRefund(refundId: string) {
       <UCard>
         <template #header>
           <div class="flex items-center justify-between">
-            <h2 class="font-semibold">{{ isZh ? '人工充值钱包' : 'Manual Wallet Top-up' }}</h2>
+            <h2 class="font-semibold">{{ isZh ? '人工充值' : 'Manual top-up' }}</h2>
             <UBadge size="xs" color="neutral" variant="subtle">{{ isZh ? '人工调账' : 'Manual' }}</UBadge>
           </div>
         </template>
@@ -401,7 +401,7 @@ async function reconcileRefund(refundId: string) {
 
     <!-- Credit Packages Management -->
     <UCard>
-      <template #header><h2 class="font-semibold">{{ isZh ? '额度套餐管理（支持编辑与软归档）' : 'Credit Packages' }} ({{ packages.length }})</h2></template>
+      <template #header><h2 class="font-semibold">{{ isZh ? '额度套餐' : 'Credit Packages' }} ({{ packages.length }})</h2></template>
       <div v-if="editingPkg" class="mb-4 p-4 rounded-xl border border-slate-200 bg-slate-50/70 space-y-3">
         <div class="flex items-center justify-between">
           <span class="text-sm font-semibold">{{ isZh ? '编辑套餐' : 'Edit Package' }}</span>
@@ -503,7 +503,7 @@ async function reconcileRefund(refundId: string) {
     </div>
 
     <UCard>
-      <template #header><h2 class="font-semibold">{{ isZh ? '支付渠道配置（Workspace 独立收款与 Webhook）' : 'Workspace Payment Accounts' }}</h2></template>
+      <template #header><h2 class="font-semibold">{{ isZh ? '支付渠道' : 'Payment accounts' }}</h2></template>
       <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
         <form class="space-y-3" @submit.prevent="createPaymentAccount">
           <select v-model="acctForm.provider" class="console-select w-full">
@@ -539,7 +539,7 @@ async function reconcileRefund(refundId: string) {
             <textarea v-model="acctForm.platform_public_key_pem" rows="2" class="console-input w-full font-mono text-xs" placeholder="WeChat Platform Public Key PEM" />
           </template>
 
-          <UButton type="submit" size="sm">{{ isZh ? '保存收款渠道（AES-GCM 加密）' : 'Save Payment Account' }}</UButton>
+          <UButton type="submit" size="sm">{{ isZh ? '保存渠道' : 'Save Payment Account' }}</UButton>
         </form>
         <div class="divide-y divide-slate-100 text-sm">
           <div v-for="a in accounts" :key="a.id" class="py-2.5 space-y-1">
@@ -564,7 +564,7 @@ async function reconcileRefund(refundId: string) {
     </UCard>
 
     <UCard>
-      <template #header><h2 class="font-semibold">{{ isZh ? '充值订单列表' : 'Recharge Orders' }}</h2></template>
+      <template #header><h2 class="font-semibold">{{ isZh ? '充值订单' : 'Recharge Orders' }}</h2></template>
       <div class="overflow-x-auto">
         <table class="text-sm text-left w-full">
           <thead class="bg-slate-50/80 text-xs text-slate-500 border-b border-slate-200">
@@ -641,7 +641,7 @@ async function reconcileRefund(refundId: string) {
     </UCard>
 
     <UCard>
-      <template #header><h2 class="font-semibold">{{ isZh ? '异常退款与对账处理' : 'Refund Reconciliation Queue' }} ({{ reconciliationItems.length }})</h2></template>
+      <template #header><h2 class="font-semibold">{{ isZh ? '退款对账' : 'Refund reconciliation' }} ({{ reconciliationItems.length }})</h2></template>
       <div class="overflow-x-auto">
         <table class="text-sm text-left w-full">
           <thead class="bg-slate-50/80 text-xs text-slate-500 border-b border-slate-200">
@@ -681,7 +681,7 @@ async function reconcileRefund(refundId: string) {
     </UCard>
 
     <UCard>
-      <template #header><h2 class="font-semibold">{{ isZh ? '支付回调事件审计' : 'Recent Payment Events' }}</h2></template>
+      <template #header><h2 class="font-semibold">{{ isZh ? '支付回调' : 'Recent Payment Events' }}</h2></template>
       <div class="overflow-x-auto">
         <table class="text-sm text-left w-full">
           <thead class="bg-slate-50/80 text-xs text-slate-500 border-b border-slate-200">

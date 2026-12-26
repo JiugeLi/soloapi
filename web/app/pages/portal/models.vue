@@ -92,7 +92,7 @@ async function copySlug(slug: string) {
       <div class="flex flex-wrap items-center justify-between gap-4">
         <div class="flex items-start gap-3.5">
           <div class="w-10 h-10 rounded-xl bg-orange-600 text-white flex items-center justify-center shrink-0 shadow-xs">
-            <UIcon name="i-lucide-sparkles" class="w-5 h-5" />
+            <UIcon name="i-lucide-route" class="w-5 h-5" />
           </div>
           <div>
             <div class="flex items-center gap-2">

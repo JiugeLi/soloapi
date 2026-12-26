@@ -287,15 +287,15 @@ async function runLiveTest() {
     <!-- Summary KPIs -->
     <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
       <UCard>
-        <div class="text-xs text-slate-500">{{ isZh ? '模型广场收录数' : 'Total Catalog Items' }}</div>
+        <div class="text-xs text-slate-500">{{ isZh ? '总数' : 'Total' }}</div>
         <div class="text-2xl font-bold text-slate-900 mt-1">{{ stats.total }}</div>
       </UCard>
       <UCard>
-        <div class="text-xs text-slate-500">{{ isZh ? '当前启用上架' : 'Active / Enabled' }}</div>
+        <div class="text-xs text-slate-500">{{ isZh ? '已启用' : 'Enabled' }}</div>
         <div class="text-2xl font-bold text-emerald-600 mt-1">{{ stats.enabled }}</div>
       </UCard>
       <UCard>
-        <div class="text-xs text-slate-500">{{ isZh ? '多供应商聚合模型' : 'Multi-Provider Pooled' }}</div>
+        <div class="text-xs text-slate-500">{{ isZh ? '多供应商模型' : 'Multi-provider' }}</div>
         <div class="text-2xl font-bold text-orange-700 mt-1">{{ stats.multiProviderCount }}</div>
       </UCard>
     </div>
@@ -375,7 +375,7 @@ async function runLiveTest() {
             </tr>
             <tr v-if="!filtered.length">
               <td colspan="5" class="px-4 py-10 text-center text-slate-400">
-                {{ isZh ? '暂无匹配模型，请先在「供应商管理」测活并导入上游模型，或点击右上角「新增模型 / 能力」' : 'No matching capabilities.' }}
+                {{ isZh ? '未找到匹配项' : 'No matching capabilities.' }}
               </td>
             </tr>
           </tbody>
@@ -395,7 +395,7 @@ async function runLiveTest() {
               <option value="agent">agent</option>
             </select>
           </UFormField>
-          <UFormField :label="isZh ? '对外调用模型 ID (Slug)' : 'Public Model ID (Slug)'">
+          <UFormField :label="isZh ? '对外模型 ID' : 'Public model ID'">
             <UInput v-model="createForm.slug" placeholder="deepseek-flash / gpt-4o" required class="w-full font-mono" />
           </UFormField>
           <div v-if="createForm.kind === 'model'" class="grid grid-cols-2 gap-3">
@@ -427,7 +427,7 @@ async function runLiveTest() {
     <UModal v-model:open="editOpen" :title="isZh ? `编辑对外定价：${editingCap?.slug || ''}` : 'Edit Tariff'">
       <template #body>
         <form class="space-y-3.5" @submit.prevent="saveEdit">
-          <UFormField :label="isZh ? '对外调用模型 ID (Slug)' : 'Public Model ID (Slug)'">
+          <UFormField :label="isZh ? '对外模型 ID' : 'Public model ID'">
             <UInput v-model="editForm.slug" required class="w-full font-mono" />
           </UFormField>
           <div v-if="editingCap?.kind === 'model'" class="grid grid-cols-2 gap-3">

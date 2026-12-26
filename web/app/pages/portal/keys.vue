@@ -199,7 +199,7 @@ async function revokeKey(id: string) {
         <UInput v-model="form.name" :placeholder="isZh ? '备注名称（如 prod-app）' : 'Key name'" required />
         <UInput v-model.number="form.rpm_limit" type="number" :placeholder="isZh ? 'RPM 限流（可选）' : 'RPM Limit (opt)'" />
         <UInput v-model.number="form.daily_usd" type="number" min="0" step="0.01" :placeholder="isZh ? '日限额 USD（可选）' : 'Daily Limit USD (opt)'" />
-        <UInput v-model="form.allowed_models" :placeholder="isZh ? '允许模型白名单，逗号分隔（如 gpt-4o, solo-auto）' : 'Allowed models (comma-separated, opt)'" />
+        <UInput v-model="form.allowed_models" :placeholder="isZh ? '允许的模型（逗号分隔）' : 'Allowed models (comma-separated, opt)'" />
         <UInput v-model="form.expires_at" type="datetime-local" :title="isZh ? '过期时间（可选）' : 'Expires at (optional)'" />
         <UButton type="submit" icon="i-lucide-plus">{{ isZh ? '生成密钥' : 'Create Key' }}</UButton>
       </form>
@@ -252,7 +252,7 @@ async function revokeKey(id: string) {
               </td>
             </tr>
             <tr v-if="!apiKeys.length">
-              <td colspan="5" class="px-4 py-8 text-center text-slate-400">{{ isZh ? '暂无 API 密钥，点击上方「生成密钥」即可开始接入' : 'No API keys.' }}</td>
+              <td colspan="5" class="px-4 py-8 text-center text-slate-400">{{ isZh ? '暂无 API 密钥' : 'No API keys.' }}</td>
             </tr>
           </tbody>
         </table>

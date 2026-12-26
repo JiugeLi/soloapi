@@ -10,7 +10,7 @@ const routes = ref<any[]>([])
 const providers = ref<any[]>([])
 const metricsByRouteId = ref<Record<string, any>>({})
 
-const prompt = ref('请设计一个支持高并发的 PostgreSQL 分布式账本架构，给出 Go 核心事务代码。')
+const prompt = ref('')
 const hasTools = ref(true)
 const simResult = ref<any>(null)
 const simLoading = ref(false)
@@ -60,10 +60,10 @@ const mergeForm = reactive({
 const merging = ref(false)
 
 const tierMeta = [
-  { tier: 0, title: 'T0 · Fast', desc: '简单问答、打招呼、轻量翻译与快速分类' },
-  { tier: 1, title: 'T1 · Balanced', desc: '日常写作、中等长度上下文与常规对话' },
-  { tier: 2, title: 'T2 · Capable', desc: '长文本理解、工具调用与多轮复杂任务' },
-  { tier: 3, title: 'T3 · Strong', desc: '架构设计、代码生成、复杂排错与深度推理' },
+  { tier: 0, title: 'T0 · Fast' },
+  { tier: 1, title: 'T1 · Balanced' },
+  { tier: 2, title: 'T2 · Capable' },
+  { tier: 3, title: 'T3 · Strong' },
 ]
 
 async function load() {
@@ -341,10 +341,10 @@ async function simulate() {
       <UButton
         :variant="activeTab === 'solo-auto' ? 'solid' : 'outline'"
         :color="activeTab === 'solo-auto' ? 'primary' : 'neutral'"
-        icon="i-lucide-sparkles"
+        icon="i-lucide-route"
         @click="activeTab = 'solo-auto'"
       >
-        {{ isZh ? 'solo-auto 多档位分配' : 'solo-auto Tiers' }}
+        {{ isZh ? 'solo-auto 分级' : 'solo-auto Tiers' }}
       </UButton>
     </div>
 
@@ -435,7 +435,7 @@ async function simulate() {
               </tr>
               <tr v-if="!(routesByCapId[c.id] || []).length">
                 <td colspan="7" class="px-3 py-6 text-center text-slate-400">
-                  {{ isZh ? '该模型池暂无绑定供应商，点击右上角「追加上游供应商」即可添加' : 'No routes attached.' }}
+                  {{ isZh ? '未绑定供应商' : 'No routes attached.' }}
                 </td>
               </tr>
             </tbody>
@@ -445,7 +445,7 @@ async function simulate() {
 
       <UCard v-if="!capabilities.length">
         <div class="py-10 text-center text-sm text-slate-400">
-          {{ isZh ? '暂无模型，请先在「供应商管理」添加供应商并导入模型' : 'No models configured.' }}
+          {{ isZh ? '暂无模型' : 'No models configured.' }}
         </div>
       </UCard>
     </div>
@@ -460,7 +460,6 @@ async function simulate() {
               <UBadge size="xs" color="primary">{{ modelsInTier(t.tier).length }}</UBadge>
             </div>
           </template>
-          <p class="text-xs text-slate-500 mb-3">{{ t.desc }}</p>
           <div class="space-y-2 mb-3">
             <div v-for="m in modelsInTier(t.tier)" :key="m.id" class="border border-slate-200 rounded-lg p-2.5 text-xs bg-slate-50/50">
               <div class="flex items-center justify-between gap-1">
@@ -492,17 +491,17 @@ async function simulate() {
 
       <UCard>
         <template #header>
-          <h2 class="font-semibold text-slate-900">{{ isZh ? '在线路由决策模拟器' : 'Live solo-auto Route Simulator' }}</h2>
+          <h2 class="font-semibold text-slate-900">{{ isZh ? '路由测试' : 'Route test' }}</h2>
         </template>
         <div class="space-y-4">
-          <UTextarea v-model="prompt" :rows="3" :placeholder="isZh ? '输入一段测试提示词，查看 solo-auto 会将其分配到哪个档位与模型...' : 'Enter prompt...'" class="w-full" />
+          <UTextarea v-model="prompt" :rows="3" :placeholder="isZh ? '输入测试内容' : 'Enter prompt...'" class="w-full" />
           <div class="flex flex-wrap items-center justify-between gap-3">
             <label class="flex items-center gap-2 text-sm cursor-pointer">
               <input v-model="hasTools" type="checkbox">
-              <span>{{ isZh ? '请求携带 Function Calling / Tools' : 'Request includes tools' }}</span>
+              <span>{{ isZh ? '包含工具调用' : 'Request includes tools' }}</span>
             </label>
             <UButton :loading="simLoading" icon="i-lucide-zap" @click="simulate">
-              {{ isZh ? '模拟 solo-auto 路由决策' : 'Simulate Route' }}
+              {{ isZh ? '模拟路由' : 'Simulate Route' }}
             </UButton>
           </div>
 
@@ -514,7 +513,7 @@ async function simulate() {
             <div class="text-slate-900">
               {{ isZh ? '最终选中模型：' : 'Selected Model:' }}
               <span v-if="simResult.selected_model" class="font-mono font-bold text-orange-700">{{ simResult.selected_model.slug }}</span>
-              <span v-else class="text-red-600">{{ isZh ? '当前无可用分层模型（请先在上方将模型加入对应 T0–T3 档位）' : 'No available tiered model' }}</span>
+              <span v-else class="text-red-600">{{ isZh ? '暂无可用模型' : 'No available tiered model' }}</span>
             </div>
           </div>
         </div>
@@ -525,7 +524,7 @@ async function simulate() {
     <UModal v-model:open="editRouteOpen" :title="isZh ? `编辑路由成本：${editingRoute?.provider_name || ''}` : 'Edit Route'">
       <template #body>
         <form class="space-y-3.5" @submit.prevent="saveEditRoute">
-          <UFormField :label="isZh ? '上游实际模型 ID (upstream_model)' : 'Upstream Model ID'">
+          <UFormField :label="isZh ? '上游模型 ID' : 'Upstream Model ID'">
             <UInput v-model="editRouteForm.upstream_model" required class="w-full" />
           </UFormField>
           <UFormField :label="isZh ? '上游协议' : 'Upstream Protocol'">
@@ -579,7 +578,7 @@ async function simulate() {
               <option v-for="p in providers" :key="p.id" :value="p.id">{{ p.name }} ({{ p.protocol }})</option>
             </select>
           </UFormField>
-          <UFormField :label="isZh ? '该供应商实际模型 ID (upstream_model)' : 'Upstream Model ID'">
+          <UFormField :label="isZh ? '上游模型 ID' : 'Upstream Model ID'">
             <UInput v-model="addRouteForm.upstream_model" required class="w-full" />
           </UFormField>
           <UFormField :label="isZh ? '上游协议' : 'Upstream Protocol'">

@@ -41,8 +41,8 @@ async function acceptInvitation() {
     }
     user.value = me.user
     notice.value = isZh.value
-      ? '已接受空间邀请，当前工作区已切换为受邀空间。若拥有管理权限，可前往管理控制台继续配置。'
-      : 'Invitation accepted. Your active workspace switched to the invited workspace.'
+      ? '已接受空间邀请'
+      : 'Invitation accepted.'
   } catch (e: any) {
     errorMsg.value = e.message
   } finally {
@@ -74,7 +74,7 @@ async function acceptInvitation() {
         </UButton>
       </form>
       <p class="text-xs text-slate-400 mt-3">
-        {{ isZh ? '邀请令牌仅对受邀邮箱生效，且有效期与使用次数由管理员设置。管理员可在「Workspace 与 App」页面创建邀请。' : 'The token only works for the invited email address and follows the expiry and usage rules set by the admin.' }}
+        {{ isZh ? '仅限受邀邮箱使用，有效期和次数由管理员设置。' : 'Only the invited email can use this token. Expiry and usage limits apply.' }}
       </p>
     </UCard>
 

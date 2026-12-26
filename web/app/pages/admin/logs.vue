@@ -230,7 +230,7 @@ async function loadCapture() {
     <!-- 5 KPI Cards -->
     <div class="grid grid-cols-2 lg:grid-cols-5 gap-4">
       <UCard>
-        <div class="text-xs text-slate-500">{{ isZh ? '匹配记录数' : 'Matched Requests' }}</div>
+        <div class="text-xs text-slate-500">{{ isZh ? '请求数' : 'Matched Requests' }}</div>
         <div class="text-xl font-bold text-slate-900 mt-1">{{ stats.total }}</div>
       </UCard>
       <UCard>
@@ -238,7 +238,7 @@ async function loadCapture() {
         <div class="text-xl font-bold text-emerald-600 mt-1">{{ stats.successRate }}%</div>
       </UCard>
       <UCard>
-        <div class="text-xs text-slate-500">{{ isZh ? '用户扣费总额' : 'Total Charged' }}</div>
+        <div class="text-xs text-slate-500">{{ isZh ? '总计费' : 'Total Charged' }}</div>
         <div class="text-xl font-bold text-slate-900 mt-1">{{ formatLogAmount(stats.chargeNano) }}</div>
       </UCard>
       <UCard>
@@ -251,7 +251,7 @@ async function loadCapture() {
         </div>
       </UCard>
       <UCard>
-        <div class="text-xs text-slate-500">{{ isZh ? '平均总耗时' : 'Avg Latency' }}</div>
+        <div class="text-xs text-slate-500">{{ isZh ? '平均耗时' : 'Avg Latency' }}</div>
         <div class="text-xl font-bold text-orange-700 mt-1">{{ stats.avgLatency }} ms</div>
       </UCard>
     </div>

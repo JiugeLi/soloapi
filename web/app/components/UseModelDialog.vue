@@ -229,8 +229,7 @@ async function copyField(text: string, field: string) {
 <template>
   <UModal
     :open="open"
-    :title="`${isZh ? '接入与使用' : 'Use Model'} - ${activeSlug}`"
-    :description="isModel ? (isZh ? '同一模型自动支持 Responses API、OpenAI Compatible 与 Anthropic 三种协议接入' : 'Unified gateway across Responses API, OpenAI Compatible, and Anthropic protocols.') : (isZh ? '调用统一能力网关接入示例' : 'Unified capability invocation endpoint.')"
+    :title="`${isZh ? '接入' : 'Use Model'} - ${activeSlug}`"
     :ui="{ content: 'max-w-2xl' }"
     @update:open="emit('update:open', $event)"
   >
@@ -266,7 +265,7 @@ async function copyField(text: string, field: string) {
                 </option>
               </select>
               <div v-else class="flex-1 text-xs text-amber-600 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
-                {{ isZh ? '暂无密钥，可先在「API 密钥」页面创建' : 'No API keys yet' }}
+                {{ isZh ? '请先创建 API 密钥' : 'No API keys yet' }}
               </div>
               <UButton
                 size="sm"
@@ -285,7 +284,7 @@ async function copyField(text: string, field: string) {
               v-model="manualRawKey"
               size="sm"
               type="password"
-              :placeholder="isZh ? '可选：粘贴完整 sk-solo-... 以在下方代码中直接生成可用密钥' : 'Optional: paste full sk-solo-... for code preview'"
+              :placeholder="isZh ? '可选：在示例代码中填入完整密钥' : 'Optional: paste full sk-solo-... for code preview'"
               class="flex-1 font-mono text-xs"
             />
           </div>

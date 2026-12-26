@@ -130,7 +130,7 @@ function badgeColor(status: string): 'success' | 'error' | 'warning' | 'neutral'
       </UCard>
 
       <UCard>
-        <template #header><h2 class="font-semibold">{{ isZh ? '发布 App 到 Cloudflare' : 'Publish App to Cloudflare Workers' }}</h2></template>
+        <template #header><h2 class="font-semibold">{{ isZh ? '发布应用' : 'Deploy app' }}</h2></template>
         <form class="space-y-3" @submit.prevent="deployApp">
           <select v-model="selectedAppId" class="console-select w-full" @change="load">
             <option v-for="a in apps" :key="a.id" :value="a.id">{{ a.name }} ({{ a.slug }})</option>
@@ -147,7 +147,7 @@ function badgeColor(status: string): 'success' | 'error' | 'warning' | 'neutral'
     </div>
 
     <UCard>
-      <template #header><h2 class="font-semibold">{{ isZh ? '发布历史记录' : 'Deployment History' }}</h2></template>
+      <template #header><h2 class="font-semibold">{{ isZh ? '发布记录' : 'Deployment History' }}</h2></template>
       <div class="divide-y divide-slate-100">
         <div v-for="d in deployments" :key="d.id" class="py-3 flex flex-wrap items-center justify-between gap-2 text-sm">
           <div>

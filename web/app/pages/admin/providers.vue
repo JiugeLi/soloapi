@@ -7,14 +7,14 @@ const { api } = useSoloApi()
 const { isZh } = useI18nText()
 
 const presets = [
-  { key: 'openai', name: 'OpenAI', protocol: 'openai', base_url: 'https://api.openai.com', desc: 'GPT-4o / o3 官方或标准兼容接口' },
-  { key: 'deepseek', name: 'DeepSeek', protocol: 'openai', base_url: 'https://api.deepseek.com', desc: 'DeepSeek V3 / R1 推理与对话' },
-  { key: 'anthropic', name: 'Anthropic', protocol: 'anthropic', base_url: 'https://api.anthropic.com', desc: 'Claude Sonnet / Opus 原生 Messages' },
-  { key: 'openrouter', name: 'OpenRouter', protocol: 'openai', base_url: 'https://openrouter.ai/api/v1', desc: '多模型聚合路由接口' },
-  { key: 'siliconflow', name: 'SiliconFlow 硅基流动', protocol: 'openai', base_url: 'https://api.siliconflow.cn/v1', desc: '国内高速开源大模型推理' },
-  { key: 'bailian', name: '阿里云百炼', protocol: 'openai', base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', desc: 'Qwen / 通义千问系列模型' },
-  { key: 'tool-http', name: '外部 Tool 服务', protocol: 'http', base_url: 'https://example.com', desc: 'HTTP/Multipart 工具（附带 HMAC 签名）' },
-  { key: 'mcp-srv', name: 'MCP Server', protocol: 'mcp', base_url: 'https://example.com/mcp', desc: 'Streamable HTTP JSON-RPC MCP' },
+  { key: 'openai', name: 'OpenAI', protocol: 'openai', base_url: 'https://api.openai.com' },
+  { key: 'deepseek', name: 'DeepSeek', protocol: 'openai', base_url: 'https://api.deepseek.com' },
+  { key: 'anthropic', name: 'Anthropic', protocol: 'anthropic', base_url: 'https://api.anthropic.com' },
+  { key: 'openrouter', name: 'OpenRouter', protocol: 'openai', base_url: 'https://openrouter.ai/api/v1' },
+  { key: 'siliconflow', englishName: 'SiliconFlow', name: 'SiliconFlow 硅基流动', protocol: 'openai', base_url: 'https://api.siliconflow.cn/v1' },
+  { key: 'bailian', englishName: 'Alibaba Cloud', name: '阿里云百炼', protocol: 'openai', base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1' },
+  { key: 'tool-http', englishName: 'HTTP Tool', name: '外部 Tool 服务', protocol: 'http', base_url: 'https://example.com' },
+  { key: 'mcp-srv', name: 'MCP Server', protocol: 'mcp', base_url: 'https://example.com/mcp' },
 ]
 
 const providers = ref<any[]>([])
@@ -470,8 +470,8 @@ async function deleteRouteMapping(id: string) {
         <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '供应商' : 'Providers' }}</h1>
       </div>
       <div class="flex flex-wrap gap-2">
-        <UButton to="/admin/models" variant="outline" color="neutral" icon="i-lucide-sparkles">
-          {{ isZh ? '前往模型广场' : 'Model Marketplace' }}
+        <UButton to="/admin/models" variant="outline" color="neutral" icon="i-lucide-layers">
+          {{ isZh ? '模型' : 'Models' }}
         </UButton>
         <UButton variant="soft" icon="i-lucide-git-branch" @click="routeModalOpen = true">
           {{ isZh ? '绑定路由' : 'Bind Route' }}
@@ -485,30 +485,24 @@ async function deleteRouteMapping(id: string) {
     <UAlert v-if="notice" color="success" :title="notice" />
     <UAlert v-if="errorMsg" color="error" :title="errorMsg" />
 
-    <!-- Quick Presets -->
-    <UCard>
-      <template #header>
-        <div class="flex items-center justify-between">
-          <h2 class="font-semibold text-slate-900">{{ isZh ? '快速接入预设供应商' : 'Quick Provider Presets' }}</h2>
-          <span class="text-xs text-slate-400">{{ isZh ? '点击卡片即可预填协议与接口地址' : 'Click any preset to configure' }}</span>
-        </div>
-      </template>
-      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-        <button
+    <details class="group rounded-xl border border-slate-200 bg-white" :open="providers.length === 0">
+      <summary class="flex cursor-pointer items-center justify-between px-4 py-3 text-sm font-medium">
+        {{ isZh ? '供应商预设' : 'Provider presets' }}
+        <UIcon name="i-lucide-chevron-down" class="size-4 text-stone-500 group-open:rotate-180" />
+      </summary>
+      <div class="flex flex-wrap gap-2 px-4 pb-4">
+        <UButton
           v-for="p in presets"
           :key="p.key"
-          type="button"
-          class="text-left border border-slate-200 rounded-xl p-3.5 hover:border-orange-500 hover:bg-orange-50/40 transition-colors cursor-pointer"
+          variant="outline"
+          color="neutral"
+          size="sm"
           @click="openPreset(p)"
         >
-          <div class="flex items-center justify-between">
-            <span class="font-semibold text-sm text-slate-900">{{ p.name }}</span>
-            <UBadge size="xs" variant="subtle">{{ p.protocol }}</UBadge>
-          </div>
-          <p class="text-xs text-slate-500 mt-1.5 line-clamp-2">{{ p.desc }}</p>
-        </button>
+          {{ isZh ? p.name : (p.englishName || p.name) }}
+        </UButton>
       </div>
-    </UCard>
+    </details>
 
     <!-- Probe Result -->
     <UCard v-if="testResult">
@@ -536,7 +530,7 @@ async function deleteRouteMapping(id: string) {
       <div v-if="testResult.result.error" class="text-sm text-red-600 font-mono">{{ testResult.result.error }}</div>
       <div v-if="testResult.result.models?.length" class="space-y-2">
         <div class="text-xs text-slate-500">
-          {{ isZh ? `探测到 ${testResult.result.models.length} 个上游模型（点击后可选择「并入已有模型池」或「新建对外模型」并确认成本价）：` : `Discovered ${testResult.result.models.length} models (click to map & set procurement cost):` }}
+          {{ isZh ? `发现 ${testResult.result.models.length} 个模型` : `Discovered ${testResult.result.models.length} models` }}
         </div>
         <div class="flex flex-wrap gap-2 max-h-48 overflow-y-auto">
           <UButton
@@ -562,7 +556,7 @@ async function deleteRouteMapping(id: string) {
     <!-- Providers Table -->
     <UCard>
       <template #header>
-        <h2 class="font-semibold text-slate-900">{{ isZh ? '已接入供应商' : 'Configured Providers' }} ({{ providers.length }})</h2>
+        <h2 class="font-semibold text-slate-900">{{ isZh ? '已接入' : 'Providers' }} ({{ providers.length }})</h2>
       </template>
       <div class="overflow-x-auto">
         <table class="text-sm text-left">
@@ -625,7 +619,7 @@ async function deleteRouteMapping(id: string) {
             </tr>
             <tr v-if="!providers.length">
               <td colspan="5" class="px-4 py-8 text-center text-slate-400">
-                {{ isZh ? '暂无供应商，点击上方预设卡片即可快速接入' : 'No providers yet.' }}
+                {{ isZh ? '暂无供应商' : 'No providers yet.' }}
               </td>
             </tr>
           </tbody>
@@ -636,7 +630,7 @@ async function deleteRouteMapping(id: string) {
     <!-- Active Routes Table -->
     <UCard>
       <template #header>
-        <h2 class="font-semibold text-slate-900">{{ isZh ? '路由映射列表' : 'Active Route Bindings' }} ({{ routes.length }})</h2>
+        <h2 class="font-semibold text-slate-900">{{ isZh ? '路由绑定' : 'Routes' }} ({{ routes.length }})</h2>
       </template>
       <div class="overflow-x-auto">
         <table class="text-sm text-left">
@@ -666,7 +660,7 @@ async function deleteRouteMapping(id: string) {
             </tr>
             <tr v-if="!routes.length">
               <td colspan="6" class="px-4 py-8 text-center text-slate-400">
-                {{ isZh ? '暂无路由绑定，测活供应商后点击探测到的模型即可自动绑定' : 'No routes bound yet.' }}
+                {{ isZh ? '暂无路由' : 'No routes bound yet.' }}
               </td>
             </tr>
           </tbody>
@@ -824,7 +818,7 @@ async function deleteRouteMapping(id: string) {
               :disabled="!modelCapabilities.length"
               @click="importForm.mode = 'merge'"
             >
-              {{ isZh ? '并入已有模型池（推荐多供应商聚合）' : 'Merge into Existing Model' }}
+              {{ isZh ? '加入模型池' : 'Merge into Existing Model' }}
             </UButton>
             <UButton
               type="button"
@@ -836,7 +830,7 @@ async function deleteRouteMapping(id: string) {
             </UButton>
           </div>
 
-          <UFormField v-if="importForm.mode === 'merge'" :label="isZh ? '选择目标对外模型（Slug）' : 'Target Model Pool'">
+          <UFormField v-if="importForm.mode === 'merge'" :label="isZh ? '目标模型' : 'Target Model Pool'">
             <select v-model="importForm.target_capability_id" class="console-select w-full">
               <option v-for="c in modelCapabilities" :key="c.id" :value="c.id">{{ c.slug }} ({{ c.name }})</option>
             </select>
@@ -857,10 +851,10 @@ async function deleteRouteMapping(id: string) {
           </template>
 
           <div class="grid grid-cols-2 gap-2.5">
-            <UFormField :label="isZh ? '该供应商输入成本 ($/1M)' : 'Procurement In ($/1M)'">
+            <UFormField :label="isZh ? '输入成本 ($/1M)' : 'Procurement In ($/1M)'">
               <UInput v-model.number="importForm.procurement_in_usd_per_1m" type="number" step="0.0001" class="w-full" />
             </UFormField>
-            <UFormField :label="isZh ? '该供应商输出成本 ($/1M)' : 'Procurement Out ($/1M)'">
+            <UFormField :label="isZh ? '输出成本 ($/1M)' : 'Procurement Out ($/1M)'">
               <UInput v-model.number="importForm.procurement_out_usd_per_1m" type="number" step="0.0001" class="w-full" />
             </UFormField>
             <UFormField :label="isZh ? '缓存读取成本 ($/1M)' : 'Cache Read Cost ($/1M)'">
@@ -902,10 +896,10 @@ async function deleteRouteMapping(id: string) {
     <UModal v-model:open="editRouteModalOpen" :title="isZh ? `编辑路由映射：${editingRoute?.provider_name || ''}` : 'Edit Route Mapping'">
       <template #body>
         <form class="space-y-3.5" @submit.prevent="saveEditRouteMapping">
-          <UFormField :label="isZh ? '对外调用模型 ID (Slug)' : 'Public Model ID (Slug)'">
+          <UFormField :label="isZh ? '对外模型 ID' : 'Public model ID'">
             <UInput v-model="editRouteForm.public_slug" placeholder="例如 deepseek-flash / qwen3-4b" required class="w-full font-mono" />
           </UFormField>
-          <UFormField :label="isZh ? '上游实际模型 ID (upstream_model)' : 'Upstream Model ID'">
+          <UFormField :label="isZh ? '上游模型 ID' : 'Upstream Model ID'">
             <UInput v-model="editRouteForm.upstream_model" class="w-full font-mono" />
           </UFormField>
           <div class="grid grid-cols-2 gap-2.5">

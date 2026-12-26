@@ -318,12 +318,12 @@ async function cancelOrder(orderId: string) {
           </UButton>
         </div>
       </div>
-      <p v-else class="text-sm text-slate-400 py-4 text-center">{{ isZh ? '当前空间暂未上架套餐，可使用兑换码充值' : 'No packages available.' }}</p>
+      <p v-else class="text-sm text-slate-400 py-4 text-center">{{ isZh ? '暂无套餐，可用兑换码充值' : 'No packages available.' }}</p>
     </UCard>
 
     <!-- Orders -->
     <UCard>
-      <template #header><h2 class="font-semibold">{{ isZh ? '我的充值订单' : 'My Orders' }}</h2></template>
+      <template #header><h2 class="font-semibold">{{ isZh ? '充值订单' : 'My Orders' }}</h2></template>
       <div class="overflow-x-auto">
         <table class="text-sm text-left w-full">
           <thead class="bg-slate-50/80 text-xs text-slate-500 border-b border-slate-200">
@@ -391,7 +391,7 @@ async function cancelOrder(orderId: string) {
 
     <!-- Ledger -->
     <UCard>
-      <template #header><h2 class="font-semibold">{{ isZh ? '账务流水明细' : 'Ledger Entries' }}</h2></template>
+      <template #header><h2 class="font-semibold">{{ isZh ? '账务流水' : 'Ledger Entries' }}</h2></template>
       <div class="overflow-x-auto">
         <table class="text-sm text-left w-full">
           <thead class="bg-slate-50/80 text-xs text-slate-500 border-b border-slate-200">
