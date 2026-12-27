@@ -187,6 +187,8 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.redis.yml -
 
 生产环境按主机名或自定义域名定位工作空间，忽略开发用的 `X-SoloAPI-Workspace-Slug`。公开注册、登录和密码找回只接受当前空间的 `app_id`。控制台通过会话认证后，用 `X-SoloAPI-Admin-Workspace` 指定空间短名。空间不存在或无权访问时返回 403。具体操作仍需单独授权。
 
+浏览器控制台把会话保存在名为 `soloapi_session` 的 `HttpOnly`、`SameSite=Lax` Cookie 中：`/api/v1/setup/init`、`/api/v1/auth/register` 与 `/api/v1/auth/login` 负责下发，`/api/v1/auth/logout` 负责过期清除（请求经 TLS 或带 `X-Forwarded-Proto: https` 时追加 `Secure`）。页面脚本不再存储或读取会话令牌。读请求仅凭 Cookie 即可认证；凭 Cookie 认证的写请求（`POST`、`PATCH`、`PUT`、`DELETE`）还须携带 `X-SoloAPI-CSRF: 1`，否则返回 `403 csrf_required`，且不会注销当前会话。`Authorization: Bearer <token>` 客户端无需该请求头；JSON 响应中的 `token` 字段继续为这些客户端保留。
+
 公开登录与应用运行时登录共用密码尝试次数。按工作空间、应用和规范化邮箱计数，固定 15 分钟内可尝试 5 次。成功后清零，超限后返回 HTTP 429，直到窗口到期。
 
 持有 `billing:manage` 权限的人可以配置支付回调密钥并为本空间钱包入账。仅向可信人员授权，确认收入前应与支付机构对账。参见[安全说明](SECURITY.md)和[双应用交付与对账示例](examples/reference-journeys/README.md)。

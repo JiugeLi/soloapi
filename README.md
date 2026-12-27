@@ -192,6 +192,8 @@ Payment accounts are configured per Workspace under `billing:manage`. A Workspac
 
 After session authentication, the console sends `X-SoloAPI-Admin-Workspace` with the selected slug. Unknown or inaccessible selections return 403. Each operation still requires its own permission.
 
+Browser consoles keep their session in an `HttpOnly`, `SameSite=Lax` cookie named `soloapi_session`, set by `/api/v1/setup/init`, `/api/v1/auth/register` and `/api/v1/auth/login` and expired by `/api/v1/auth/logout` (add `Secure` when the request arrives over TLS or with `X-Forwarded-Proto: https`). Page scripts never store or read the session token. Reads authenticate with the cookie alone; cookie-authenticated writes (`POST`, `PATCH`, `PUT`, `DELETE`) must also send `X-SoloAPI-CSRF: 1`, otherwise Core returns `403 csrf_required` without revoking the session. `Authorization: Bearer <token>` clients keep working without that header; the JSON `token` field is still returned for non-browser clients.
+
 Public and App Runtime password login share five attempts per Workspace, App and normalized email in a fixed 15-minute window. Success clears the counter. Further attempts return HTTP 429 until expiry.
 
 Workspace owner roles are protected across both member updates and invitation acceptance: accepting an invitation cannot demote the last remaining owner, and granting ownership or changing an owner's role requires an invitation created by someone who still holds owner-transfer authority.

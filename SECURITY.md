@@ -52,7 +52,9 @@ These behaviours are deliberate parts of the design rather than vulnerabilities:
   per installation with `openssl rand -hex 32`.
 - Gateway API keys and session tokens are bearer credentials. Revoke API keys and log out
   sessions that may have leaked. Report any path that exposes another Workspace's keys or
-  credentials.
+  credentials. The web console keeps the session in an `HttpOnly`, `SameSite=Lax` cookie
+  and sends `X-SoloAPI-CSRF: 1` on state-changing requests; a console script no longer
+  persists the token in `localStorage`.
 - Ledger, hold and settlement invariants are enforced in PostgreSQL transactions. A
   report showing a wallet balance that differs from the sum of its `ledger_entries`, or a
   duplicate debit for one operation, is in scope and high priority.
