@@ -660,10 +660,7 @@ func resolveMediaURL(baseURL, upstreamPath, defaultV1Path string) string {
 	if up := strings.TrimSpace(upstreamPath); up != "" {
 		return base + ensureLeadingSlash(up)
 	}
-	if strings.HasSuffix(base, "/v1") && strings.HasPrefix(defaultV1Path, "/v1/") {
-		return base + strings.TrimPrefix(defaultV1Path, "/v1")
-	}
-	return base + defaultV1Path
+	return httpx.ModelEndpoint(base, defaultV1Path)
 }
 
 func encodeMultipartWithModel(form *multipart.Form, upstreamModel string) ([]byte, string, error) {

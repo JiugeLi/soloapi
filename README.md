@@ -166,6 +166,14 @@ SoloAPI runs natively in single-instance mode without Redis (`REDIS_URL` unset).
 
 ## Models and capabilities
 
+In **Admin → Providers**, save a workspace connection once. Expand its row to see linked routes. The model presets include Alibaba Cloud (Beijing), DeepSeek and Google Gemini. Choose the endpoint for your account region before entering credentials.
+
+| Connection | Actions |
+| --- | --- |
+| Model | Discover models or enter a model ID. Create a public model or link an existing one. |
+| Tool / Agent | Reuse an HTTP base URL and credentials across operations. Set each operation's path separately. |
+| MCP | Save the full server URL. Test sends an MCP initialize request. Add MCP reuses the server and its credentials. |
+
 In both consoles, **Models** handles inference and **Capabilities** groups Tools, MCP servers and Agents. In **Capabilities → Add capability**, enter the full Tool, MCP server or Agent URL and an optional Bearer key, or choose an existing provider and a path. Saving creates the first route in the same transaction.
 
 For `POST /api/v1/capabilities`, include `"upstream":{"url":"https://example.org/custom/mcp"}` or `"upstream":{"provider_id":"<uuid>","path":"/custom/mcp"}`. Direct URLs use HTTP(S) without embedded credentials, query or fragment. Direct entry creates a reusable provider. MCP providers keep the full server URL. HTTP providers share an origin, with each Tool or Agent path on its route. Use `upstream.api_key` for the optional encrypted credential. Omit `upstream` to bind routes later.

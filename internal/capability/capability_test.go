@@ -419,3 +419,68 @@ func TestPricingEditsAndAppBindingsImmediateEffect(t *testing.T) {
 		t.Fatalf("expected appB still allowed, got %v", err)
 	}
 }
+
+func TestProviderConnectionProbes(t *testing.T) {
+	_, store, _, _, init := setupCapabilityTestEnv(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1beta/openai/models":
+			io.WriteString(w, `{"data":[{"id":"gemini-test"}]}`)
+		case "/v1beta/openai/chat/completions":
+			w.WriteHeader(400)
+		case "/v1beta/openai/responses":
+			w.WriteHeader(404)
+		case "/mcp", "/events", "/bad":
+			if r.Method == "DELETE" {
+				if r.URL.Path != "/mcp" || r.Header.Get("Mcp-Session-Id") != "probe-fixture" || r.Header.Get("MCP-Protocol-Version") != "2025-11-25" {
+					t.Error("invalid session termination")
+				}
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			if r.URL.Path == "/mcp" {
+				w.Header().Set("Mcp-Session-Id", "probe-fixture")
+			}
+			if r.Method != "POST" || !strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+				t.Error("invalid MCP probe")
+			}
+			var rpc struct{ Method string }
+			if json.NewDecoder(r.Body).Decode(&rpc) != nil || rpc.Method != "initialize" {
+				t.Error("expected initialize")
+			}
+			result := `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25"}}`
+			if r.URL.Path == "/events" {
+				w.Header().Set("Content-Type", "text/event-stream")
+				io.WriteString(w, "data: {}\n\ndata: "+result+"\n\n")
+				return
+			}
+			if r.URL.Path == "/bad" {
+				io.WriteString(w, `{"jsonrpc":"2.0","id":1,"error":{"code":-32601}}`)
+				return
+			}
+			io.WriteString(w, result)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+	ctx := context.Background()
+	for _, path := range []string{"mcp", "events", "bad", "v1beta/openai"} {
+		protocol := "mcp"
+		if path == "v1beta/openai" {
+			protocol = "openai"
+		}
+		p, err := store.CreateProvider(ctx, capability.CreateProviderInput{WorkspaceID: init.WorkspaceID, Slug: strings.ReplaceAll(path, "/", "-"), Name: path, BaseURL: srv.URL + "/" + path, Protocol: protocol, APIKey: uuid.NewString()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := store.TestProvider(ctx, init.WorkspaceID, p.ID)
+		if err != nil || result.OK != (path != "bad") {
+			t.Fatalf("probe %s: %v %v", path, result.OK, err)
+		}
+		if protocol == "openai" && (len(result.Models) != 1 || result.Models[0] != "gemini-test" || strings.Join(result.DetectedProtocols, ",") != "openai_chat") {
+			t.Fatal("wrong Gemini catalog or protocol")
+		}
+	}
+}

@@ -63,7 +63,12 @@ function resetConnection(useURL = true) {
   route.upstream_model = ''
   error.value = ''
 }
-watch(modal, () => { apiKey.value = '' })
+watch(modal, (panel) => {
+  apiKey.value = ''
+  if (!panel && props.admin && (page.query.provider || page.query.binding)) {
+    navigateTo('/admin/capabilities', { replace: true })
+  }
+})
 
 function unit(c: Item) {
   const units: Record<string, string> = { request: '次', image: '张', minute: '分钟', second: '秒', page: '页' }
@@ -94,8 +99,27 @@ async function load() {
   routes.value = pool?.routes || []
   if (!available.value.some(p => p.id === route.provider_id)) route.provider_id = available.value[0]?.id || ''
 }
+const page = useRoute()
 onMounted(async () => {
-  try { await load() } catch (e: any) { error.value = e.message }
+  try {
+    await load()
+    if (!props.admin) return
+    const { provider, kind, binding } = page.query
+    if (binding) {
+      const item = items.value.find(c => c.id === binding)
+      if (item) open('routes', item)
+    } else if (provider && (kind === 'tool' || kind === 'mcp' || kind === 'agent')) {
+      form.kind = kind
+      if (!available.value.some(p => p.id === provider)) {
+        error.value = isZh.value ? '供应商不可用' : 'Provider unavailable'
+        return
+      }
+      filter.value = kind
+      open('edit')
+      resetConnection(false)
+      route.provider_id = String(provider)
+    }
+  } catch (e: any) { error.value = e.message }
   finally { loading.value = false }
 })
 

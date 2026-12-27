@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/JiugeLi/soloapi/internal/db"
+	"github.com/JiugeLi/soloapi/internal/httpx"
 	"github.com/JiugeLi/soloapi/internal/redisx"
 )
 
@@ -1251,11 +1252,7 @@ func (s *Store) TestProvider(ctx context.Context, workspaceID, providerID uuid.U
 		probeURL = strings.TrimRight(baseURL, "/")
 	}
 	if protocol == "openai" || protocol == "openai_chat" || protocol == "openai_responses" {
-		if strings.HasSuffix(probeURL, "/v1") {
-			probeURL += "/models"
-		} else {
-			probeURL += "/v1/models"
-		}
+		probeURL = httpx.ModelEndpoint(probeURL, "/v1/models")
 	}
 
 	start := time.Now()
@@ -1265,7 +1262,7 @@ func (s *Store) TestProvider(ctx context.Context, workspaceID, providerID uuid.U
 	var apiKey string
 	resp, err := s.withProviderCredentials(probeCtx, providerID, keys, nil, func(key string) (*http.Response, error) {
 		apiKey = key
-		req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, probeURL, nil)
+		req, err := probeRequest(probeCtx, protocol, probeURL)
 		if err != nil {
 			return nil, err
 		}
@@ -1280,7 +1277,6 @@ func (s *Store) TestProvider(ctx context.Context, workspaceID, providerID uuid.U
 	}
 	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	res := ProviderTestResult{
 		OK:                resp.StatusCode >= 200 && resp.StatusCode < 300,
 		StatusCode:        resp.StatusCode,
@@ -1290,6 +1286,31 @@ func (s *Store) TestProvider(ctx context.Context, workspaceID, providerID uuid.U
 		DetectedProtocols: []string{},
 	}
 
+	var body []byte
+	if protocol == "mcp" && res.OK {
+		version := mcpProbeVersion(resp)
+		if version == "" {
+			res.OK = false
+			res.Error = "invalid MCP initialize response"
+			return res, nil
+		}
+		if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
+			resp.Body.Close()
+			req, err := http.NewRequestWithContext(probeCtx, http.MethodDelete, probeURL, nil)
+			if err == nil {
+				req.Header.Set("Mcp-Session-Id", sid)
+				req.Header.Set("MCP-Protocol-Version", version)
+				if apiKey != "" {
+					req.Header.Set("Authorization", "Bearer "+apiKey)
+				}
+				if end, err := client.Do(req); err == nil {
+					end.Body.Close()
+				}
+			}
+		}
+	} else if strings.HasPrefix(protocol, "openai") {
+		body, _ = io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	}
 	var parsed struct {
 		Data []struct {
 			ID      string `json:"id"`
@@ -1374,13 +1395,7 @@ func detectProviderProtocols(ctx context.Context, client *http.Client, baseURL, 
 		name string
 		path string
 	}
-	base := strings.TrimRight(baseURL, "/")
-	buildEndpoint := func(suffix string) string {
-		if strings.HasSuffix(base, "/v1") {
-			return base + suffix
-		}
-		return base + "/v1" + suffix
-	}
+	buildEndpoint := func(suffix string) string { return httpx.ModelEndpoint(baseURL, "/v1"+suffix) }
 
 	specs := []probeSpec{
 		{name: "openai_chat", path: "/chat/completions"},

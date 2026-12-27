@@ -7,17 +7,36 @@ const { api } = useSoloApi()
 const { isZh } = useI18nText()
 
 const presets = [
-  { key: 'openai', name: 'OpenAI', protocol: 'openai', base_url: 'https://api.openai.com' },
-  { key: 'deepseek', name: 'DeepSeek', protocol: 'openai', base_url: 'https://api.deepseek.com' },
-  { key: 'openrouter', name: 'OpenRouter', protocol: 'openai', base_url: 'https://openrouter.ai/api/v1' },
-  { key: 'siliconflow', englishName: 'SiliconFlow', name: 'SiliconFlow 硅基流动', protocol: 'openai', base_url: 'https://api.siliconflow.cn/v1' },
-  { key: 'bailian', englishName: 'Alibaba Cloud', name: '阿里云百炼', protocol: 'openai', base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1' },
-  { key: 'tool-http', englishName: 'HTTP Tool', name: '外部 Tool 服务', protocol: 'http', base_url: 'https://example.com' },
-  { key: 'mcp-srv', name: 'MCP Server', protocol: 'mcp', base_url: 'https://example.com/mcp' },
+  { key: 'bailian', englishName: 'Alibaba Cloud', name: '阿里云百炼', base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1' },
+  { key: 'deepseek', name: 'DeepSeek', base_url: 'https://api.deepseek.com' },
+  { key: 'google', name: 'Google Gemini', base_url: 'https://generativelanguage.googleapis.com/v1beta/openai' },
+  { key: 'openai', name: 'OpenAI', base_url: 'https://api.openai.com' },
+  { key: 'openrouter', name: 'OpenRouter', base_url: 'https://openrouter.ai/api/v1' },
+  { key: 'siliconflow', englishName: 'SiliconFlow', name: 'SiliconFlow 硅基流动', base_url: 'https://api.siliconflow.cn/v1' },
 ]
+const groups = computed(() => [
+  { value: 'openai', label: isZh.value ? '模型' : 'Models', icon: 'i-lucide-layers' },
+  { value: 'http', label: 'Tool / Agent', icon: 'i-lucide-globe' },
+  { value: 'mcp', label: 'MCP', icon: 'i-lucide-plug' },
+])
+const filter = ref('all')
+const search = ref('')
+const expanded = ref('')
+const pending = ref(true)
+const modelSearch = ref('')
+function group(p: any) {
+  return p.protocol.startsWith('openai') ? 'openai' : p.protocol
+}
+function mark(p: any) {
+  let host = ''
+  try { host = new URL(p.base_url).hostname } catch { /* Existing incomplete address */ }
+  if (host === 'api.deepseek.com') return { icon: 'i-lucide-waves', color: 'bg-blue-50 text-blue-600' }
+  if (host === 'generativelanguage.googleapis.com') return { icon: 'i-lucide-sparkle', color: 'bg-indigo-50 text-indigo-600' }
+  if (host === 'dashscope.aliyuncs.com') return { icon: 'i-lucide-cloud', color: 'bg-orange-50 text-orange-600' }
+  return { icon: groups.value.find(g => g.value === group(p))?.icon || 'i-lucide-box', color: 'bg-stone-100 text-stone-700' }
+}
 
 const providers = ref<any[]>([])
-const modelProviders = computed(() => providers.value.filter(p => p.protocol.startsWith('openai')))
 const capabilities = ref<any[]>([])
 const routes = ref<any[]>([])
 const errorMsg = ref('')
@@ -45,20 +64,17 @@ const savingEdit = ref(false)
 // Probe Result & Import Model Modal
 const testingId = ref('')
 const testResult = ref<{ provider: any; result: any } | null>(null)
-const importingModel = ref('')
 const importModalOpen = ref(false)
+const discovered = ref(false)
 const importSaving = ref(false)
 const importForm = reactive({
   provider_id: '',
   provider_name: '',
-  provider_protocol: 'openai',
-  provider_base_url: '',
   upstream_model: '',
   pricing_source: 'unknown' as 'upstream_api' | 'reference' | 'unknown',
   mode: 'new' as 'merge' | 'new',
   target_capability_id: '',
   new_slug: '',
-  new_name: '',
   sell_in_usd_per_1m: 1.0,
   sell_out_usd_per_1m: 2.0,
   procurement_in_usd_per_1m: 0,
@@ -68,21 +84,6 @@ const importForm = reactive({
   upstream_protocol: 'auto',
   priority: 100,
   weight: 100,
-})
-
-// Bind model Modal
-const routeModalOpen = ref(false)
-const routeForm = reactive({
-  capability_id: '',
-  provider_id: '',
-  upstream_model: '',
-  upstream_path: '',
-  upstream_protocol: 'auto',
-  procurement_in_usd_per_1m: 0,
-  procurement_out_usd_per_1m: 0,
-  procurement_cache_read_usd_per_1m: 0,
-  procurement_cache_write_usd_per_1m: 0,
-  priority: 100,
 })
 
 // Edit Route Mapping Modal
@@ -109,19 +110,42 @@ async function load() {
   ])
   providers.value = pRes.providers || []
   capabilities.value = cRes.capabilities || []
-  routes.value = (rRes.routes || []).filter(r => r.capability_kind === 'model')
-  if (!routeForm.provider_id && modelProviders.value.length) routeForm.provider_id = modelProviders.value[0].id
-  if (!routeForm.capability_id && capabilities.value.length) routeForm.capability_id = capabilities.value[0].id
+  routes.value = rRes.routes || []
 }
-
-onMounted(load)
+onMounted(async () => {
+  try { await load() } catch (e: any) { errorMsg.value = e.message }
+  finally { pending.value = false }
+})
+const filtered = computed(() => providers.value.filter(p =>
+  (filter.value === 'all' || group(p) === filter.value)
+  && [p.name, p.slug, p.base_url].join(' ').toLowerCase().includes(search.value.trim().toLowerCase())))
+const byProvider = computed(() => {
+  const map: Record<string, any[]> = {}
+  for (const route of routes.value) (map[route.provider_id] ??= []).push(route)
+  return map
+})
+function uses(p: any) {
+  return byProvider.value[p.id] || []
+}
+function setGroup(value: string) {
+  if (provForm.protocol === value) return
+  applyPreset('custom')
+  provForm.protocol = value
+}
+function capabilityLink(p: any, kind: string) {
+  return { path: '/admin/capabilities', query: { provider: p.id, kind } }
+}
 
 function applyPreset(key: string) {
   const preset = presets.find(p => p.key === key)
   selectedPreset.value = key
-  provForm.slug = preset ? preset.key + '-' + Math.random().toString(36).slice(2, 5) : ''
-  provForm.name = preset?.name ?? ''
-  provForm.protocol = preset?.protocol ?? 'openai'
+  provForm.slug = preset?.key || ''
+  if (preset) {
+    let index = 2
+    while (providers.value.some(p => p.slug === provForm.slug)) provForm.slug = preset.key + '-' + index++
+  }
+  provForm.name = preset ? (isZh.value ? preset.name : preset.englishName || preset.name) : ''
+  provForm.protocol = 'openai'
   provForm.base_url = preset?.base_url ?? ''
   errorMsg.value = ''
   // Never carry credentials over to another provider endpoint.
@@ -130,6 +154,7 @@ function applyPreset(key: string) {
 
 function openBlankProvider() {
   applyPreset('custom')
+  if (filter.value !== 'all') setGroup(filter.value)
   provModalOpen.value = true
 }
 
@@ -137,7 +162,7 @@ async function saveProvider() {
   errorMsg.value = ''
   savingProv.value = true
   try {
-    await api('/api/v1/providers', {
+    const created = await api<{ id: string }>('/api/v1/providers', {
       method: 'POST',
       body: JSON.stringify({
         ...provForm,
@@ -145,8 +170,11 @@ async function saveProvider() {
       }),
     })
     providerKeys.value = []
+    search.value = ''
+    filter.value = 'all'
+    expanded.value = created.id
     provModalOpen.value = false
-    notice.value = isZh.value ? `供应商「${provForm.name}」已加密保存` : `Provider ${provForm.name} saved`
+    notice.value = ''
     await load()
   } catch (e: any) {
     errorMsg.value = e.message
@@ -225,6 +253,9 @@ function isProviderInCooldown(p: any) {
 }
 
 async function testProvider(prov: any) {
+  if (testingId.value) return
+  testResult.value = null
+  modelSearch.value = ''
   testingId.value = prov.id
   errorMsg.value = ''
   try {
@@ -238,7 +269,7 @@ async function testProvider(prov: any) {
   }
 }
 
-const modelCapabilities = computed(() => capabilities.value.filter(c => c.kind === 'model'))
+
 
 const probeDetailMap = computed(() => {
   const m: Record<string, any> = {}
@@ -249,53 +280,63 @@ const probeDetailMap = computed(() => {
 })
 
 function openImportModal(prov: any, modelId: string) {
-  const detail = probeDetailMap.value[modelId]
-  const exact = modelCapabilities.value.find(c => c.slug === modelId)
+  errorMsg.value = ''
+  const detail = testResult.value?.provider.id === prov.id ? probeDetailMap.value[modelId] : undefined
+  discovered.value = !!modelId
+  const exact = capabilities.value.find(c => c.slug === modelId)
 
   importForm.provider_id = prov.id
   importForm.provider_name = prov.name
-  importForm.provider_protocol = prov.protocol
-  importForm.provider_base_url = prov.base_url
   importForm.upstream_model = modelId
   importForm.pricing_source = detail?.pricing_source || 'unknown'
   importForm.procurement_in_usd_per_1m = Number(detail?.input_usd_per_1m || 0)
   importForm.procurement_out_usd_per_1m = Number(detail?.output_usd_per_1m || 0)
   importForm.procurement_cache_read_usd_per_1m = Number(detail?.cache_read_usd_per_1m || 0)
   importForm.procurement_cache_write_usd_per_1m = Number(detail?.cache_write_usd_per_1m || 0)
-  importForm.upstream_protocol = 'auto'
+  importForm.upstream_protocol = ['openai_chat', 'openai_responses'].includes(prov.protocol) ? prov.protocol : 'auto'
   importForm.priority = 100
   importForm.weight = 100
 
   if (exact) {
     importForm.mode = 'merge'
     importForm.target_capability_id = exact.id
-  } else if (modelCapabilities.value.length > 0) {
+  } else if (capabilities.value.length > 0) {
     importForm.mode = 'new'
-    importForm.target_capability_id = modelCapabilities.value[0].id
+    importForm.target_capability_id = capabilities.value[0].id
   } else {
     importForm.mode = 'new'
     importForm.target_capability_id = ''
   }
   importForm.new_slug = modelId
-  importForm.new_name = modelId
   importForm.sell_in_usd_per_1m = importForm.procurement_in_usd_per_1m > 0
     ? Number((importForm.procurement_in_usd_per_1m * 1.5).toFixed(4))
     : 1.0
   importForm.sell_out_usd_per_1m = importForm.procurement_out_usd_per_1m > 0
     ? Number((importForm.procurement_out_usd_per_1m * 1.5).toFixed(4))
     : 2.0
+  testResult.value = null
   importModalOpen.value = true
 }
 
+watch(() => importForm.upstream_model, (next, prev) => {
+  if (!discovered.value && importForm.new_slug === prev) importForm.new_slug = next
+})
+watch(provModalOpen, (open) => { if (!open) providerKeys.value = [] })
+watch(editModalOpen, (open) => { if (!open) newProviderKeys.value = [] })
+
 async function submitImportModel() {
   errorMsg.value = ''
+  if (!importForm.upstream_model.trim()) {
+    errorMsg.value = isZh.value ? '请输入上游模型 ID' : 'Enter an upstream model ID'
+    return
+  }
   importSaving.value = true
   try {
     let capId = importForm.target_capability_id
     let targetSlug = ''
 
     if (importForm.mode === 'merge') {
-      const target = modelCapabilities.value.find(c => c.id === capId)
+      const target = capabilities.value.find(c => c.id === capId)
       if (!target) {
         errorMsg.value = isZh.value ? '请选择要并入的目标模型池' : 'Select target model'
         return
@@ -308,7 +349,7 @@ async function submitImportModel() {
         return
       }
       // If slug already exists, automatically merge into existing model pool instead of creating duplicate!
-      const existing = modelCapabilities.value.find(c => c.slug === desiredSlug)
+      const existing = capabilities.value.find(c => c.slug === desiredSlug)
       if (existing) {
         capId = existing.id
         targetSlug = existing.slug
@@ -318,7 +359,7 @@ async function submitImportModel() {
           body: JSON.stringify({
             kind: 'model',
             slug: desiredSlug,
-            name: importForm.new_name.trim() || desiredSlug,
+            name: desiredSlug,
             input_price_nano_usd: Math.round(Number(importForm.sell_in_usd_per_1m) * 1_000_000_000),
             output_price_nano_usd: Math.round(Number(importForm.sell_out_usd_per_1m) * 1_000_000_000),
             cache_read_price_nano_usd: Math.round(Number(importForm.procurement_cache_read_usd_per_1m) * 1.5 * 1_000_000_000),
@@ -348,9 +389,8 @@ async function submitImportModel() {
     })
 
     importModalOpen.value = false
-    notice.value = isZh.value
-      ? `已将上游「${importForm.upstream_model}」接入模型池「${targetSlug}」`
-      : `Bound ${importForm.upstream_model} -> ${targetSlug}`
+    expanded.value = importForm.provider_id
+    notice.value = isZh.value ? `已关联 ${targetSlug}` : `Linked ${targetSlug}`
     await load()
   } catch (e: any) {
     errorMsg.value = e.message
@@ -360,33 +400,11 @@ async function submitImportModel() {
 }
 
 async function deleteProvider(id: string) {
-  await api(`/api/v1/providers/${id}`, { method: 'DELETE' })
-  await load()
-}
-
-async function saveRoute() {
-  errorMsg.value = ''
+  if (!window.confirm(isZh.value ? '删除供应商及其路由？' : 'Delete provider and its routes?')) return
   try {
-    await api(`/api/v1/capabilities/${routeForm.capability_id}/routes`, {
-      method: 'POST',
-      body: JSON.stringify({
-        provider_id: routeForm.provider_id,
-        upstream_model: routeForm.upstream_model,
-        upstream_path: routeForm.upstream_path,
-        upstream_protocol: routeForm.upstream_protocol,
-        procurement_input_nano_usd: Math.round(Number(routeForm.procurement_in_usd_per_1m) * 1_000_000_000),
-        procurement_output_nano_usd: Math.round(Number(routeForm.procurement_out_usd_per_1m) * 1_000_000_000),
-        procurement_cache_read_nano_usd: Math.round(Number(routeForm.procurement_cache_read_usd_per_1m) * 1_000_000_000),
-        procurement_cache_write_nano_usd: Math.round(Number(routeForm.procurement_cache_write_usd_per_1m) * 1_000_000_000),
-        priority: Number(routeForm.priority),
-      }),
-    })
-    routeModalOpen.value = false
-    notice.value = isZh.value ? '路由绑定成功' : 'Route bound'
+    await api(`/api/v1/providers/${id}`, { method: 'DELETE' })
     await load()
-  } catch (e: any) {
-    errorMsg.value = e.message
-  }
+  } catch (e: any) { errorMsg.value = e.message }
 }
 
 function openEditRouteMapping(r: any) {
@@ -454,6 +472,7 @@ async function saveEditRouteMapping() {
 }
 
 async function deleteRouteMapping(id: string) {
+  if (!window.confirm(isZh.value ? '移除该路由？' : 'Remove this route?')) return
   errorMsg.value = ''
   try {
     await api(`/api/v1/routes/${id}`, { method: 'DELETE' })
@@ -466,58 +485,99 @@ async function deleteRouteMapping(id: string) {
 
 <template>
   <div class="space-y-6">
-    <!-- Header -->
-    <div class="flex flex-wrap items-center justify-between gap-4">
-      <div>
-        <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '供应商' : 'Providers' }}</h1>
+    <div class="flex items-center justify-between gap-3">
+      <h1 class="text-xl font-semibold">{{ isZh ? '供应商' : 'Providers' }}</h1>
+      <UButton icon="i-lucide-plus" @click="openBlankProvider">{{ isZh ? '添加供应商' : 'Add Provider' }}</UButton>
+    </div>
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div class="flex gap-1 rounded-xl bg-stone-200/60 p-1">
+        <button v-for="g in [{ value: 'all', label: isZh ? '全部' : 'All' }, ...groups]" :key="g.value"
+          class="px-2.5 sm:px-3 py-1.5 text-sm rounded-lg cursor-pointer" :aria-pressed="filter === g.value"
+          :class="filter === g.value ? 'bg-white shadow-xs text-stone-950' : 'text-stone-500 hover:text-stone-900'"
+          @click="filter = g.value">{{ g.label }}</button>
       </div>
-      <div class="flex flex-wrap gap-2">
-        <UButton to="/admin/models" variant="outline" color="neutral" icon="i-lucide-layers">
-          {{ isZh ? '模型' : 'Models' }}
-        </UButton>
-        <UButton variant="soft" icon="i-lucide-git-branch" @click="routeModalOpen = true">
-          {{ isZh ? '绑定模型' : 'Bind model' }}
-        </UButton>
-        <UButton icon="i-lucide-plus" @click="openBlankProvider">
-          {{ isZh ? '添加供应商' : 'Add Provider' }}
-        </UButton>
-      </div>
+      <UInput v-model="search" icon="i-lucide-search" :placeholder="isZh ? '搜索供应商' : 'Search providers'" class="w-full sm:w-60" />
+    </div>
+    <UAlert v-if="notice" color="success" :title="notice" close @update:open="notice = ''" />
+    <UAlert v-if="errorMsg && !provModalOpen && !editModalOpen && !importModalOpen && !editRouteModalOpen" color="error" :title="errorMsg" />
+    <div class="bg-white border border-stone-200 rounded-2xl divide-y divide-stone-100 overflow-hidden">
+      <section v-for="p in filtered" :key="p.id">
+        <div class="flex flex-wrap items-center gap-3 px-4 sm:px-5 py-4">
+          <button class="flex items-center gap-3 text-left flex-1 min-w-0 cursor-pointer group" :aria-expanded="expanded === p.id"
+            @click="expanded = expanded === p.id ? '' : p.id">
+            <span class="size-10 shrink-0 inline-grid place-items-center rounded-xl" :class="mark(p).color">
+              <UIcon :name="mark(p).icon" class="size-5" />
+            </span>
+            <span class="min-w-0">
+              <span class="flex items-center gap-1.5">
+                <span class="truncate text-sm font-semibold group-hover:text-orange-700">{{ p.name }}</span>
+                <UIcon name="i-lucide-chevron-down" class="size-3.5 shrink-0 text-stone-400 transition-transform" :class="{ 'rotate-180': expanded === p.id }" />
+              </span>
+              <span class="block truncate text-xs text-stone-500 mt-1" :title="p.base_url">{{ p.base_url }}</span>
+            </span>
+          </button>
+          <span class="hidden lg:block w-28 text-xs text-stone-500">{{ groups.find(g => g.value === group(p))?.label }}</span>
+          <span class="flex items-center gap-1.5 text-xs sm:w-20" :class="!p.is_enabled ? 'text-stone-400' : isProviderInCooldown(p) || p.health_status === 'degraded' ? 'text-amber-700' : 'text-emerald-700'">
+            <span class="size-1.5 rounded-full bg-current" />
+            {{ !p.is_enabled ? (isZh ? '已停用' : 'Disabled') : isProviderInCooldown(p) ? (isZh ? '冷却中' : 'Cooldown') : p.health_status === 'degraded' ? (isZh ? '异常' : 'Degraded') : (isZh ? '已启用' : 'Enabled') }}
+          </span>
+          <div class="flex items-center justify-end gap-1 w-full sm:w-64 shrink-0">
+            <button class="mr-auto text-xs text-stone-500 hover:text-orange-700 cursor-pointer tabular-nums" @click="expanded = expanded === p.id ? '' : p.id">
+              {{ isZh ? `关联 ${uses(p).length}` : `${uses(p).length} linked` }}
+            </button>
+            <UButton size="sm" variant="ghost" color="neutral" :disabled="!!testingId || !p.is_enabled" :loading="testingId === p.id" @click="testProvider(p)">
+              {{ group(p) === 'openai' ? (isZh ? '发现模型' : 'Discover') : (isZh ? '测试' : 'Test') }}
+            </UButton>
+            <UButton v-if="group(p) === 'openai'" size="sm" variant="soft" :disabled="!p.is_enabled" @click="openImportModal(p, '')">{{ isZh ? '添加模型' : 'Add model' }}</UButton>
+            <UButton v-else-if="p.protocol === 'mcp'" size="sm" variant="soft" :disabled="!p.is_enabled" :to="capabilityLink(p, 'mcp')">{{ isZh ? '添加 MCP' : 'Add MCP' }}</UButton>
+            <template v-else>
+              <UButton v-for="kind in ['tool','agent']" :key="kind" size="sm" variant="soft" :disabled="!p.is_enabled" :to="capabilityLink(p, kind)">{{ kind === 'tool' ? 'Tool' : 'Agent' }}</UButton>
+            </template>
+            <UButton color="neutral" size="sm" variant="ghost" icon="i-lucide-settings-2" :aria-label="isZh ? '编辑供应商' : 'Edit provider'" @click="openEditProvider(p)" />
+          </div>
+        </div>
+        <div v-if="expanded === p.id" class="px-4 sm:px-6 py-3 bg-stone-50 border-t border-stone-100 text-sm">
+          <div class="flex flex-wrap gap-2 items-center text-xs text-stone-500">
+            <span class="break-all">{{ p.slug }}</span>
+            <span>· {{ p.credentials?.length || 0 }} {{ isZh ? '个密钥' : 'keys' }}</span>
+            <span class="flex-1" />
+            <UButton v-if="isProviderInCooldown(p)" size="xs" variant="soft" :loading="resettingId === p.id" @click="resetCooldown(p)">{{ isZh ? '解除冷却' : 'Reset cooldown' }}</UButton>
+            <UButton size="xs" color="neutral" variant="ghost" @click="toggleProviderEnabled(p)">{{ p.is_enabled ? (isZh ? '停用' : 'Disable') : (isZh ? '启用' : 'Enable') }}</UButton>
+            <UButton size="xs" color="error" variant="ghost" @click="deleteProvider(p.id)">{{ isZh ? '删除' : 'Delete' }}</UButton>
+          </div>
+          <div v-for="r in uses(p)" :key="r.id" class="flex items-center gap-2 border-t border-stone-200 mt-2 pt-2">
+            <span class="uppercase text-[10px] text-stone-500">{{ r.capability_kind }}</span>
+            <span class="truncate font-medium">{{ r.capability_slug }}</span>
+            <span class="truncate flex-1 text-xs text-stone-500">{{ r.upstream_model || r.upstream_path }}</span>
+            <span v-if="!r.is_enabled" class="text-xs text-stone-500">{{ isZh ? '停用' : 'Disabled' }}</span>
+            <UButton v-if="r.capability_kind === 'model'" size="xs" color="neutral" variant="ghost" @click="openEditRouteMapping(r)">{{ isZh ? '编辑' : 'Edit' }}</UButton>
+            <UButton v-else size="xs" color="neutral" variant="ghost" :to="{path:'/admin/capabilities',query:{binding:r.capability_id}}">{{ isZh ? '路由' : 'Routes' }}</UButton>
+            <UButton size="xs" variant="ghost" color="error" icon="i-lucide-unlink" :aria-label="isZh ? '解绑' : 'Unlink'" @click="deleteRouteMapping(r.id)" />
+          </div>
+        </div>
+      </section>
+      <div v-if="!pending && !filtered.length" class="text-center py-14 text-sm text-stone-500">{{ search ? (isZh ? '没有匹配项' : 'No matches') : (isZh ? '暂无供应商' : 'No providers yet') }}</div>
     </div>
 
-    <UAlert v-if="notice" color="success" :title="notice" />
-    <UAlert v-if="errorMsg" color="error" :title="errorMsg" />
-
     <!-- Probe Result -->
-    <UCard v-if="testResult">
-      <template #header>
-        <div class="flex items-center justify-between">
-          <div class="flex items-center gap-2 flex-wrap">
-            <UBadge :color="testResult.result.ok ? 'success' : 'error'">
-              {{ testResult.result.ok ? (isZh ? '连通成功' : 'Healthy') : (isZh ? '连通失败' : 'Failed') }}
-            </UBadge>
-            <span class="font-semibold text-sm">{{ testResult.provider.name }}</span>
-            <span class="text-xs text-slate-500">HTTP {{ testResult.result.status_code }} · {{ testResult.result.latency_ms }} ms</span>
-            <UBadge
-              v-for="dp in (testResult.result.detected_protocols || [])"
-              :key="dp"
-              size="xs"
-              color="primary"
-              variant="subtle"
-            >
-              {{ dp }}
-            </UBadge>
-          </div>
-          <UButton size="xs" variant="ghost" icon="i-lucide-x" @click="testResult = null" />
+    <UModal :open="!!testResult" :title="testResult?.provider.name" @update:open="testResult = null">
+      <template #body>
+      <div v-if="testResult" class="space-y-3">
+        <div class="flex items-center gap-2">
+          <UBadge :color="testResult.result.ok ? 'success' : 'error'">
+            {{ testResult.result.ok ? (isZh ? '连接成功' : 'Connected') : (isZh ? '连接失败' : 'Failed') }}
+          </UBadge>
+          <span class="text-xs text-stone-500">{{ testResult.result.latency_ms }} ms</span>
         </div>
-      </template>
       <div v-if="testResult.result.error" class="text-sm text-red-600 font-mono">{{ testResult.result.error }}</div>
       <div v-if="testResult.result.models?.length" class="space-y-2">
         <div class="text-xs text-slate-500">
           {{ isZh ? `发现 ${testResult.result.models.length} 个模型` : `Discovered ${testResult.result.models.length} models` }}
         </div>
-        <div class="flex flex-wrap gap-2 max-h-48 overflow-y-auto">
+        <UInput v-if="testResult.result.models.length > 8" v-model="modelSearch" icon="i-lucide-search" :placeholder="isZh ? '搜索模型' : 'Search models'" class="w-full" />
+        <div class="flex flex-wrap gap-2 max-h-64 overflow-y-auto">
           <UButton
-            v-for="m in testResult.result.models.slice(0, 60)"
+            v-for="m in testResult.result.models.filter((id: string) => id.toLowerCase().includes(modelSearch.toLowerCase()))"
             :key="m"
             size="xs"
             variant="outline"
@@ -534,128 +594,23 @@ async function deleteRouteMapping(id: string) {
           </UButton>
         </div>
       </div>
-    </UCard>
-
-    <!-- Providers Table -->
-    <UCard>
-      <template #header>
-        <h2 class="font-semibold text-slate-900">{{ isZh ? '已接入' : 'Providers' }} ({{ providers.length }})</h2>
-      </template>
-      <div class="overflow-x-auto">
-        <table class="text-sm text-left">
-          <thead class="bg-slate-50/80 text-xs text-slate-500 border-b border-slate-200">
-            <tr>
-              <th class="px-4 py-2.5">{{ isZh ? '名称 / Slug' : 'Name / Slug' }}</th>
-              <th class="px-4 py-2.5">{{ isZh ? '协议' : 'Protocol' }}</th>
-              <th class="px-4 py-2.5">Base URL</th>
-              <th class="px-4 py-2.5">{{ isZh ? '状态 / 密钥' : 'Status' }}</th>
-              <th class="px-4 py-2.5 text-right">{{ isZh ? '操作' : 'Actions' }}</th>
-            </tr>
-          </thead>
-          <tbody class="divide-y divide-slate-100">
-            <tr v-for="p in providers" :key="p.id" class="hover:bg-slate-50/60">
-              <td class="px-4 py-3">
-                <div class="font-medium text-slate-900">{{ p.name }}</div>
-                <div class="text-xs font-mono text-slate-400">{{ p.slug }}</div>
-              </td>
-              <td class="px-4 py-3">
-                <div class="flex flex-wrap gap-1 items-center">
-                  <UBadge size="xs" variant="subtle">{{ p.protocol }}</UBadge>
-                  <UBadge
-                    v-for="dp in (p.config?.detected_protocols || [])"
-                    :key="dp"
-                    size="xs"
-                    color="info"
-                    variant="outline"
-                  >
-                    {{ dp }}
-                  </UBadge>
-                </div>
-              </td>
-              <td class="px-4 py-3 font-mono text-xs text-slate-600">{{ p.base_url }}</td>
-              <td class="px-4 py-3 space-x-1.5">
-                <UBadge :color="p.is_enabled ? 'success' : 'neutral'" size="xs">{{ p.is_enabled ? (isZh ? '启用' : 'Enabled') : (isZh ? '停用' : 'Disabled') }}</UBadge>
-                <UBadge :color="p.health_status === 'healthy' ? 'info' : 'warning'" size="xs">{{ p.health_status }}</UBadge>
-                <UBadge v-if="p.credentials?.length" color="neutral" variant="outline" size="xs">
-                  {{ isZh ? `${p.credentials.length} 个密钥` : `${p.credentials.length} API key${p.credentials.length === 1 ? '' : 's'}` }}
-                </UBadge>
-              </td>
-              <td class="px-4 py-3 text-right space-x-1.5">
-                <UButton
-                  v-if="isProviderInCooldown(p)"
-                  size="xs"
-                  variant="soft"
-                  color="warning"
-                  :loading="resettingId === p.id"
-                  icon="i-lucide-rotate-ccw"
-                  @click="resetCooldown(p)"
-                >
-                  {{ isZh ? '解除冷却' : 'Reset Cooldown' }}
-                </UButton>
-                <UButton size="xs" variant="soft" :loading="testingId === p.id" icon="i-lucide-activity" @click="testProvider(p)">
-                  {{ isZh ? '测试' : 'Test' }}
-                </UButton>
-                <UButton size="xs" variant="ghost" color="neutral" icon="i-lucide-pencil" :aria-label="isZh ? '编辑供应商' : 'Edit provider'" @click="openEditProvider(p)" />
-                <UButton size="xs" variant="ghost" :color="p.is_enabled ? 'warning' : 'success'" :icon="p.is_enabled ? 'i-lucide-power-off' : 'i-lucide-power'" @click="toggleProviderEnabled(p)" />
-                <UButton size="xs" color="error" variant="ghost" icon="i-lucide-trash-2" @click="deleteProvider(p.id)" />
-              </td>
-            </tr>
-            <tr v-if="!providers.length">
-              <td colspan="5" class="px-4 py-8 text-center text-slate-400">
-                {{ isZh ? '暂无供应商' : 'No providers yet.' }}
-              </td>
-            </tr>
-          </tbody>
-        </table>
       </div>
-    </UCard>
-
-    <!-- Active Routes Table -->
-    <UCard>
-      <template #header>
-        <h2 class="font-semibold text-slate-900">{{ isZh ? '模型路由' : 'Model routes' }} ({{ routes.length }})</h2>
       </template>
-      <div class="overflow-x-auto">
-        <table class="text-sm text-left">
-          <thead class="bg-slate-50/80 text-xs text-slate-500 border-b border-slate-200">
-            <tr>
-              <th class="px-4 py-2.5">{{ isZh ? '对外调用模型 ID' : 'Public Model ID' }}</th>
-              <th class="px-4 py-2.5">{{ isZh ? '目标供应商' : 'Provider' }}</th>
-              <th class="px-4 py-2.5">{{ isZh ? '上游模型名' : 'Upstream Model' }}</th>
-              <th class="px-4 py-2.5">{{ isZh ? '上游路径' : 'Path' }}</th>
-              <th class="px-4 py-2.5">{{ isZh ? '优先级' : 'Priority' }}</th>
-              <th class="px-4 py-2.5 text-right">{{ isZh ? '操作' : 'Actions' }}</th>
-            </tr>
-          </thead>
-          <tbody class="divide-y divide-slate-100">
-            <tr v-for="r in routes" :key="r.id" class="hover:bg-slate-50/60">
-              <td class="px-4 py-3 font-mono text-xs font-medium text-slate-900">{{ r.capability_slug }}</td>
-              <td class="px-4 py-3">{{ r.provider_name }}</td>
-              <td class="px-4 py-3 font-mono text-xs">{{ r.upstream_model || '-' }}</td>
-              <td class="px-4 py-3 font-mono text-xs text-slate-500">{{ r.upstream_path || '-' }}</td>
-              <td class="px-4 py-3"><UBadge size="xs" variant="subtle">P{{ r.priority }}</UBadge></td>
-              <td class="px-4 py-3 text-right space-x-1 whitespace-nowrap">
-                <UButton size="xs" variant="ghost" color="neutral" icon="i-lucide-pencil" @click="openEditRouteMapping(r)">
-                  {{ isZh ? '修改' : 'Edit' }}
-                </UButton>
-                <UButton size="xs" variant="ghost" color="error" icon="i-lucide-trash-2" @click="deleteRouteMapping(r.id)" />
-              </td>
-            </tr>
-            <tr v-if="!routes.length">
-              <td colspan="6" class="px-4 py-8 text-center text-slate-400">
-                {{ isZh ? '暂无路由' : 'No routes bound yet.' }}
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </UCard>
+    </UModal>
 
     <!-- Modal: Add Provider -->
     <UModal v-model:open="provModalOpen" :title="isZh ? '添加供应商' : 'Add Provider'">
       <template #body>
         <form class="space-y-4" @submit.prevent="saveProvider">
-          <UFormField :label="isZh ? '供应商预设' : 'Provider preset'">
+          <div class="flex gap-1 p-1 rounded-xl bg-stone-100">
+            <button v-for="g in groups" :key="g.value" type="button" :disabled="savingProv" :aria-pressed="provForm.protocol === g.value"
+              class="flex-1 flex justify-center items-center gap-1.5 py-2 rounded-lg text-sm font-medium cursor-pointer"
+              :class="provForm.protocol === g.value ? 'bg-white text-stone-950 shadow-xs' : 'text-stone-500'"
+              @click="setGroup(g.value)">
+              <UIcon :name="g.icon" class="size-4 hidden sm:block" />{{ g.label }}
+            </button>
+          </div>
+          <UFormField v-if="provForm.protocol === 'openai'" :label="isZh ? '预设' : 'Preset'">
             <USelect
               :model-value="selectedPreset"
               :items="presetOptions"
@@ -664,21 +619,16 @@ async function deleteRouteMapping(id: string) {
               @update:model-value="applyPreset"
             />
           </UFormField>
-          <UFormField :label="isZh ? '供应商标识 (Slug)' : 'Slug'">
-            <UInput v-model="provForm.slug" placeholder="my-provider" required class="w-full" />
-          </UFormField>
-          <UFormField :label="isZh ? '显示名称' : 'Name'">
-            <UInput v-model="provForm.name" required class="w-full" />
-          </UFormField>
-          <UFormField :label="isZh ? '协议类型' : 'Protocol'">
-            <select v-model="provForm.protocol" class="console-select w-full">
-              <option value="openai">openai (OpenAI Chat / Compatible)</option>
-              <option value="http">http (Tool / Agent)</option>
-              <option value="mcp">mcp (Streamable HTTP)</option>
-            </select>
-          </UFormField>
-          <UFormField label="Base URL">
-            <UInput v-model="provForm.base_url" placeholder="https://api.example.com" required class="w-full" />
+          <div class="grid grid-cols-2 gap-3">
+            <UFormField :label="isZh ? '名称' : 'Name'">
+              <UInput v-model="provForm.name" required class="w-full" />
+            </UFormField>
+            <UFormField :label="isZh ? '标识' : 'Slug'">
+              <UInput v-model="provForm.slug" placeholder="my-provider" required class="w-full" />
+            </UFormField>
+          </div>
+          <UFormField :label="provForm.protocol === 'mcp' ? (isZh ? 'MCP 服务器 URL' : 'MCP server URL') : 'Base URL'">
+            <UInput v-model="provForm.base_url" type="url" :placeholder="provForm.protocol === 'mcp' ? 'https://example.com/mcp' : 'https://api.example.com'" required class="w-full" />
           </UFormField>
           <ProviderKeyFields v-model="providerKeys" />
           <UAlert v-if="errorMsg" color="error" :title="errorMsg" />
@@ -700,8 +650,8 @@ async function deleteRouteMapping(id: string) {
           <UFormField :label="isZh ? '显示名称' : 'Name'">
             <UInput v-model="editForm.name" required class="w-full" />
           </UFormField>
-          <UFormField label="Base URL">
-            <UInput v-model="editForm.base_url" required class="w-full" />
+          <UFormField :label="editProv?.protocol === 'mcp' ? (isZh ? 'MCP 服务器 URL' : 'MCP server URL') : 'Base URL'">
+            <UInput v-model="editForm.base_url" type="url" required class="w-full" />
           </UFormField>
           <fieldset v-if="editProv?.credentials?.length" class="space-y-2">
             <legend class="text-sm font-medium">{{ isZh ? '现有上游密钥' : 'Saved upstream API keys' }}</legend>
@@ -727,57 +677,8 @@ async function deleteRouteMapping(id: string) {
       </template>
     </UModal>
 
-    <!-- Modal: Bind model -->
-    <UModal v-model:open="routeModalOpen" :title="isZh ? '绑定模型' : 'Bind model'">
-      <template #body>
-        <form class="space-y-3.5" @submit.prevent="saveRoute">
-          <UFormField :label="isZh ? '模型' : 'Model'">
-            <select v-model="routeForm.capability_id" class="console-select w-full">
-              <option v-for="c in capabilities" :key="c.id" :value="c.id">{{ c.slug }}</option>
-            </select>
-          </UFormField>
-          <UFormField :label="isZh ? '目标供应商' : 'Provider'">
-            <select v-model="routeForm.provider_id" class="console-select w-full">
-              <option v-for="p in modelProviders" :key="p.id" :value="p.id">{{ p.name }} ({{ p.protocol }})</option>
-            </select>
-          </UFormField>
-          <UFormField :label="isZh ? '上游模型名' : 'Upstream Model'">
-            <UInput v-model="routeForm.upstream_model" placeholder="deepseek-chat" class="w-full" />
-          </UFormField>
-          <UFormField :label="isZh ? '上游协议' : 'Upstream Protocol'">
-            <select v-model="routeForm.upstream_protocol" class="console-select w-full">
-              <option value="auto">auto ({{ isZh ? '自动探测/降级' : 'Auto' }})</option>
-              <option value="openai_chat">openai_chat</option>
-              <option value="openai_responses">openai_responses</option>
-            </select>
-          </UFormField>
-          <div class="grid grid-cols-2 gap-2.5">
-            <UFormField :label="isZh ? '采购输入价 ($/1M)' : 'Procurement In ($/1M)'">
-              <UInput v-model.number="routeForm.procurement_in_usd_per_1m" type="number" step="0.0001" class="w-full" />
-            </UFormField>
-            <UFormField :label="isZh ? '采购输出价 ($/1M)' : 'Procurement Out ($/1M)'">
-              <UInput v-model.number="routeForm.procurement_out_usd_per_1m" type="number" step="0.0001" class="w-full" />
-            </UFormField>
-            <UFormField :label="isZh ? '采购缓存读取 ($/1M)' : 'Cache Read ($/1M)'">
-              <UInput v-model.number="routeForm.procurement_cache_read_usd_per_1m" type="number" step="0.0001" class="w-full" />
-            </UFormField>
-            <UFormField :label="isZh ? '采购缓存写入 ($/1M)' : 'Cache Write ($/1M)'">
-              <UInput v-model.number="routeForm.procurement_cache_write_usd_per_1m" type="number" step="0.0001" class="w-full" />
-            </UFormField>
-          </div>
-          <UFormField :label="isZh ? '优先级（数值越小越优先）' : 'Priority'">
-            <UInput v-model.number="routeForm.priority" type="number" class="w-full" />
-          </UFormField>
-          <div class="flex justify-end gap-2 pt-2">
-            <UButton variant="ghost" color="neutral" @click="routeModalOpen = false">{{ isZh ? '取消' : 'Cancel' }}</UButton>
-            <UButton type="submit">{{ isZh ? '确认绑定' : 'Bind' }}</UButton>
-          </div>
-        </form>
-      </template>
-    </UModal>
-
     <!-- Modal: Import Discovered Model with Merge + Cost Detection -->
-    <UModal v-model:open="importModalOpen" :title="isZh ? '导入上游模型并配置成本价' : 'Import Model & Procurement Cost'">
+    <UModal v-model:open="importModalOpen" :title="isZh ? '添加模型' : 'Add model'">
       <template #body>
         <form class="space-y-3.5" @submit.prevent="submitImportModel">
           <div class="rounded-lg bg-slate-50 border border-slate-200 p-3 text-xs space-y-1">
@@ -790,14 +691,14 @@ async function deleteRouteMapping(id: string) {
               >
                 {{
                   importForm.pricing_source === 'upstream_api'
-                    ? (isZh ? '上游接口自动抓取成本' : 'Detected from upstream')
+                    ? (isZh ? '上游报价' : 'Detected from upstream')
                     : importForm.pricing_source === 'reference'
                       ? (isZh ? '已匹配参考采购价' : 'Reference price matched')
                       : (isZh ? '无公开价 · 请手动核对成本' : 'Manual cost required')
                 }}
               </UBadge>
             </div>
-            <div class="font-mono text-slate-700 break-all">upstream_model: {{ importForm.upstream_model }}</div>
+            <UInput v-model.trim="importForm.upstream_model" :readonly="discovered" required :placeholder="isZh ? '上游模型 ID' : 'Upstream model ID'" class="w-full" />
           </div>
 
           <div class="flex gap-2">
@@ -805,10 +706,10 @@ async function deleteRouteMapping(id: string) {
               type="button"
               size="xs"
               :variant="importForm.mode === 'merge' ? 'solid' : 'outline'"
-              :disabled="!modelCapabilities.length"
+              :disabled="!capabilities.length"
               @click="importForm.mode = 'merge'"
             >
-              {{ isZh ? '加入模型池' : 'Merge into Existing Model' }}
+              {{ isZh ? '加入模型池' : 'Existing model' }}
             </UButton>
             <UButton
               type="button"
@@ -816,25 +717,25 @@ async function deleteRouteMapping(id: string) {
               :variant="importForm.mode === 'new' ? 'solid' : 'outline'"
               @click="importForm.mode = 'new'"
             >
-              {{ isZh ? '新建对外请求名' : 'Create New Model Slug' }}
+              {{ isZh ? '新建模型' : 'New model' }}
             </UButton>
           </div>
 
           <UFormField v-if="importForm.mode === 'merge'" :label="isZh ? '目标模型' : 'Target Model Pool'">
             <select v-model="importForm.target_capability_id" class="console-select w-full">
-              <option v-for="c in modelCapabilities" :key="c.id" :value="c.id">{{ c.slug }} ({{ c.name }})</option>
+              <option v-for="c in capabilities" :key="c.id" :value="c.id">{{ c.slug }} ({{ c.name }})</option>
             </select>
           </UFormField>
 
           <template v-else>
-            <UFormField :label="isZh ? '对外请求名 Slug（同名自动并入同一路由池）' : 'Public Request Slug'">
+            <UFormField :label="isZh ? '对外模型 ID' : 'Public Request Slug'">
               <UInput v-model="importForm.new_slug" placeholder="例如 deepseek-flash / deepseek-v3" required class="w-full" />
             </UFormField>
             <div class="grid grid-cols-2 gap-2.5">
-              <UFormField :label="isZh ? '输入对外售价 ($/1M)' : 'Sell Input ($/1M)'">
+              <UFormField :label="isZh ? '输入售价 ($/1M)' : 'Sell Input ($/1M)'">
                 <UInput v-model.number="importForm.sell_in_usd_per_1m" type="number" step="0.0001" class="w-full" />
               </UFormField>
-              <UFormField :label="isZh ? '输出对外售价 ($/1M)' : 'Sell Output ($/1M)'">
+              <UFormField :label="isZh ? '输出售价 ($/1M)' : 'Sell Output ($/1M)'">
                 <UInput v-model.number="importForm.sell_out_usd_per_1m" type="number" step="0.0001" class="w-full" />
               </UFormField>
             </div>
@@ -855,7 +756,9 @@ async function deleteRouteMapping(id: string) {
             </UFormField>
           </div>
 
-          <div class="grid grid-cols-3 gap-2.5">
+          <details>
+            <summary class="cursor-pointer text-sm text-stone-600">{{ isZh ? '路由设置' : 'Routing options' }}</summary>
+          <div class="grid grid-cols-3 gap-2.5 mt-3">
             <UFormField :label="isZh ? '上游协议' : 'Protocol'">
               <select v-model="importForm.upstream_protocol" class="console-select w-full">
                 <option value="auto">auto</option>
@@ -871,10 +774,12 @@ async function deleteRouteMapping(id: string) {
             </UFormField>
           </div>
 
+          </details>
+          <UAlert v-if="errorMsg" color="error" :title="errorMsg" />
           <div class="flex justify-end gap-2 pt-2">
             <UButton variant="ghost" color="neutral" @click="importModalOpen = false">{{ isZh ? '取消' : 'Cancel' }}</UButton>
             <UButton type="submit" :loading="importSaving" icon="i-lucide-check">
-              {{ importForm.mode === 'merge' ? (isZh ? '确认并入路由池' : 'Merge Route') : (isZh ? '确认导入并绑定' : 'Import & Bind') }}
+              {{ isZh ? '保存' : 'Save' }}
             </UButton>
           </div>
         </form>
@@ -920,6 +825,7 @@ async function deleteRouteMapping(id: string) {
               <UInput v-model.number="editRouteForm.procurement_cache_write_usd_per_1m" type="number" step="0.0001" class="w-full" />
             </UFormField>
           </div>
+          <UAlert v-if="errorMsg" color="error" :title="errorMsg" />
           <div class="flex justify-end gap-2 pt-2">
             <UButton variant="ghost" color="neutral" @click="editRouteModalOpen = false">{{ isZh ? '取消' : 'Cancel' }}</UButton>
             <UButton type="submit" :loading="editRouteSaving">{{ isZh ? '保存修改' : 'Save' }}</UButton>

@@ -167,6 +167,14 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.redis.yml -
 
 ## 模型与能力
 
+在「后台 → 供应商」保存工作空间连接，展开一行即可查看关联路由。模型预设包括阿里云百炼（北京）、DeepSeek 和 Google Gemini。填写密钥前，请按账号所在地域确认地址。
+
+| 连接 | 操作 |
+| --- | --- |
+| 模型 | 发现模型或手动填写模型 ID，可新建或关联已有模型。 |
+| Tool / Agent | 共用 HTTP 地址和密钥，各自配置调用路径。 |
+| MCP | 保存完整服务器地址。「测试」发送 MCP 初始化请求，「添加 MCP」复用地址和凭据。 |
+
 后台和用户门户都将「模型」与「能力」分开。模型用于推理，能力包括 Tool、MCP 和 Agent。在「能力 → 添加能力」中直接填写 Tool、MCP 服务器或 Agent 的完整地址和可选 Bearer 密钥，也可选择已有供应商并填写路径。保存时在同一事务中绑定首条路由。
 
 调用 `POST /api/v1/capabilities` 时，传入 `"upstream":{"url":"https://example.org/custom/mcp"}` 或 `"upstream":{"provider_id":"<uuid>","path":"/custom/mcp"}`。直填地址使用 HTTP(S)，不包含凭据、查询参数或片段。直填地址会创建可复用的供应商。MCP 供应商保留完整服务器地址。HTTP 供应商保存站点地址，Tool 和 Agent 的路径保存在各自路由上。可选密钥通过 `upstream.api_key` 提交并加密存储。省略 `upstream` 时可稍后绑定路由。

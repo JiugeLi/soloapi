@@ -8,6 +8,8 @@ import (
 	"maps"
 	"net/http"
 	"strings"
+
+	"github.com/JiugeLi/soloapi/internal/httpx"
 )
 
 // PathForProtocol returns the standard API endpoint path for a given wire protocol.
@@ -31,10 +33,7 @@ func ResolveEndpointURL(baseURL, explicitPath string, upstreamProto Protocol) st
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
 	}
-	if strings.HasSuffix(base, "/v1") && strings.HasPrefix(path, "/v1/") {
-		return base + strings.TrimPrefix(path, "/v1")
-	}
-	return base + path
+	return httpx.ModelEndpoint(base, path)
 }
 
 func pathMatchesProtocol(path string, p Protocol) bool {

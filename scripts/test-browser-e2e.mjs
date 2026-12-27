@@ -237,6 +237,26 @@ async function run() {
     assert(!(await endpoint.inputValue()), 'Reopened form retained provider data')
     await tabA.keyboard.press('Escape')
 
+    await dialog.waitFor({ state: 'hidden' })
+    for (const [name, url] of [
+      ['阿里云百炼', 'https://dashscope.aliyuncs.com/compatible-mode/v1'],
+      ['DeepSeek', 'https://api.deepseek.com'],
+      ['Google Gemini', 'https://generativelanguage.googleapis.com/v1beta/openai'],
+    ]) {
+      await addProvider.click()
+      await preset.click()
+      await tabA.getByRole('option', { name, exact: true }).click()
+      assert(await endpoint.inputValue() === url, 'Incorrect model endpoint')
+      await dialog.getByRole('button', { name: '保存供应商' }).click()
+      await dialog.waitFor({ state: 'hidden' })
+    }
+    const gemini = tabA.locator('section').filter({ hasText: 'Google Gemini' }).last()
+    await gemini.getByRole('button', { name: '添加模型' }).click()
+    await dialog.getByPlaceholder('上游模型 ID').fill('fixture-gemini')
+    await dialog.locator('button[type=submit]').click()
+    await dialog.waitFor({ state: 'hidden' })
+    await gemini.getByText('fixture-gemini', { exact: true }).first().waitFor()
+
     // Create MCP by URL and reuse a provider for a Tool, without external traffic.
     const fixtureStatus = await tabA.evaluate(async () => (await fetch('/api/v1/providers', {
       method: 'POST',
@@ -286,6 +306,32 @@ async function run() {
     for (const page of ['admin', 'portal']) {
       await tabA.goto(`${BASE_URL}/${page}/models`, { waitUntil: 'networkidle' })
       assert(await tabA.getByText('fixture.lookup').count() === 0, 'Tool leaked into models')
+    }
+
+    await tabA.goto(`${BASE_URL}/admin/providers`, { waitUntil: 'networkidle' })
+    await tabA.setViewportSize({ width: 390, height: 844 })
+    assert(await tabA.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 2), 'Provider list overflow')
+    await tabA.getByPlaceholder('搜索供应商').fill('deepseek')
+    assert(await tabA.getByText('Google Gemini', { exact: true }).count() === 0, 'Provider filter ignored')
+    await tabA.getByText('DeepSeek', { exact: true }).waitFor()
+    await tabA.setViewportSize({ width: 1440, height: 900 })
+    for (const [action, hint, providerName] of [
+      ['Agent', 'research', 'Fixture HTTP'],
+      ['Tool', 'web.search', 'Fixture HTTP'],
+      ['添加 MCP', 'git-mcp', 'fixture.mcp'],
+    ]) {
+      await tabA.goto(`${BASE_URL}/admin/providers`, { waitUntil: 'networkidle' })
+      await tabA.getByRole('link', { name: action, exact: true }).click()
+      await dialog.getByPlaceholder(hint).waitFor()
+      await dialog.getByRole('combobox').filter({ hasText: providerName }).waitFor()
+      assert(await dialog.locator('input[type=password]').count() === 0, 'Reuse should not request credentials')
+      if (action === 'Agent') {
+        await dialog.getByPlaceholder(hint).fill('fixture.agent')
+        await dialog.getByPlaceholder('/run').fill('/run')
+        await dialog.locator('button[type=submit]').click()
+        await dialog.waitFor({ state: 'hidden' })
+        await tabA.getByText('fixture.agent', { exact: true }).waitFor()
+      }
     }
 
     // 2. Visit every admin screen at 1440px, checking layout overflow & headings

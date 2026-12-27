@@ -7,10 +7,10 @@ const { isZh } = useI18nText()
 
 <template>
   <fieldset class="space-y-2">
-    <legend class="text-sm font-medium">{{ isZh ? '新增上游密钥' : 'New upstream API keys' }}</legend>
+    <legend class="text-sm font-medium">{{ isZh ? 'API 密钥' : 'API keys' }}</legend>
     <div v-for="(key, index) in keys" :key="index" class="grid grid-cols-[minmax(0,1fr)_minmax(0,2fr)_auto] gap-2">
       <UInput v-model="key.name" :aria-label="isZh ? '密钥名称' : 'Key name'" :placeholder="isZh ? '名称' : 'Name'" />
-      <UInput v-model="key.api_key" aria-label="API key" type="password" autocomplete="new-password" placeholder="sk-..." />
+      <UInput v-model="key.api_key" aria-label="API key" type="password" autocomplete="new-password" placeholder="API Key" />
       <UButton
         type="button"
         color="neutral"
