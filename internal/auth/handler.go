@@ -83,6 +83,7 @@ func (s *Service) handleSetupInit(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
+	setSessionCookie(w, r, res.Token)
 	httpx.WriteJSON(w, http.StatusCreated, res)
 }
 
@@ -141,6 +142,7 @@ func (s *Service) handleRegister(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
+	setSessionCookie(w, r, token)
 	httpx.WriteJSON(w, http.StatusCreated, map[string]any{"user": p, "token": token})
 }
 
@@ -193,6 +195,7 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
 		return
 	}
+	setSessionCookie(w, r, token)
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"user": p, "token": token})
 }
 
@@ -201,6 +204,7 @@ func (s *Service) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if p.SessionID != uuid.Nil {
 		_ = s.RevokeSession(r.Context(), p.SessionID)
 	}
+	clearSessionCookie(w, r)
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 definePageMeta({ layout: 'portal' })
 
-const { api, token, workspaceSlug, formatNanoUSD } = useSoloApi()
+const { api, workspaceSlug, formatNanoUSD } = useSoloApi()
 const { isZh } = useI18nText()
 
 const logs = ref<any[]>([])
@@ -75,9 +75,8 @@ async function exportCSV() {
   const query = buildQueryParams(true)
   query.set('format', 'csv')
   const headers: Record<string, string> = {}
-  if (token.value) headers.Authorization = `Bearer ${token.value}`
   if (workspaceSlug.value) headers['X-SoloAPI-Admin-Workspace'] = workspaceSlug.value
-  const res = await fetch(`/api/v1/request-logs/export?${query.toString()}`, { headers })
+  const res = await fetch(`/api/v1/request-logs/export?${query.toString()}`, { headers, credentials: 'same-origin' })
   if (!res.ok) return
   const blob = await res.blob()
   const url = URL.createObjectURL(blob)

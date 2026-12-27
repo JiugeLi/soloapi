@@ -291,13 +291,20 @@ async function run() {
 
     // 6. TEN-01e: Two-tab workspace isolation (Tab A switches to ws-two; Tab B stays on default across reload)
     console.log('[e2e] Verifying TEN-01e two-tab workspace isolation...')
-    const ownerToken = await tabA.evaluate(() => window.localStorage.getItem('soloapi_session_token') || '')
-    assert(ownerToken.length > 10, 'Missing owner token in localStorage')
+    const cookies = await context.cookies(BASE_URL)
+    const sessionCookie = cookies.find(c => c.name === 'soloapi_session')
+    assert(sessionCookie && sessionCookie.value.length > 10, 'Missing soloapi_session cookie in the browser context')
+    assert(sessionCookie.httpOnly === true, 'soloapi_session cookie must be HttpOnly')
+    const storedToken = await tabA.evaluate(() => window.localStorage.getItem('soloapi_session_token') || '')
+    assert(storedToken === '', 'Session token must not be stored in localStorage')
+    const ownerToken = sessionCookie.value
+    const cookieHeaders = { Cookie: `soloapi_session=${ownerToken}` }
     const createWsRes = await fetch(`${BASE_URL}/api/v1/workspaces`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${ownerToken}`,
+        ...cookieHeaders,
+        'X-SoloAPI-CSRF': '1',
       },
       body: JSON.stringify({ slug: 'ws-two', name: 'Workspace Two' }),
     })
@@ -419,13 +426,13 @@ async function run() {
     // 8. Invited user without admin access can accept the workspace invitation from the portal
     console.log('[e2e] Verifying invited user can accept workspace invitation from portal...')
     const meRes = await fetch(`${BASE_URL}/api/v1/auth/me`, {
-      headers: { Authorization: `Bearer ${ownerToken}` },
+      headers: cookieHeaders,
     })
     const meJson = await meRes.json()
     const inviteEmail = `e2e-invitee-${Date.now()}@soloapi.dev`
     const invRes = await fetch(`${BASE_URL}/api/v1/workspaces/${meJson.workspace.workspace_id}/invitations`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerToken}` },
+      headers: { 'Content-Type': 'application/json', ...cookieHeaders, 'X-SoloAPI-CSRF': '1' },
       body: JSON.stringify({ email: inviteEmail, role: 'admin', expires_in_hours: 24 }),
     })
     assert(invRes.ok, `Expected invitation creation to succeed, got ${invRes.status}`)
@@ -441,11 +448,15 @@ async function run() {
     assert(regRes.ok, `Expected invitee registration to succeed, got ${regRes.status}`)
     const regJson = await regRes.json()
     const inviteCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+    await inviteCtx.addCookies([{
+      name: 'soloapi_session',
+      value: regJson.token,
+      url: BASE_URL,
+      httpOnly: true,
+      sameSite: 'Lax',
+    }])
     const invPage = await inviteCtx.newPage()
     attachMonitors(invPage)
-    await invPage.addInitScript((tok) => {
-      window.localStorage.setItem('soloapi_session_token', tok)
-    }, regJson.token)
     await invPage.goto(`${BASE_URL}/portal/invitations`, { waitUntil: 'networkidle' })
     await invPage.waitForSelector('h1', { timeout: 10000 })
     await invPage.fill('input[placeholder="wsinv_..."]', inviteToken)

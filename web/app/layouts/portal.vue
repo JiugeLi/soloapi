@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { Principal } from '~/composables/useSoloApi'
 
-const { api, refreshAuth, canAccessAdmin, logout, token, currentWorkspace: workspace } = useSoloApi()
+const { api, refreshAuth, canAccessAdmin, logout, currentWorkspace: workspace } = useSoloApi()
 const { t, isZh, toggleLocale } = useI18nText()
 const route = useRoute()
 const router = useRouter()
@@ -54,10 +54,6 @@ onMounted(async () => {
     const status = await api<{ initialized: boolean }>('/api/v1/setup/status')
     if (!status.initialized) {
       await router.replace('/setup')
-      return
-    }
-    if (!token.value) {
-      await router.replace('/login')
       return
     }
     const me = await refreshAuth()

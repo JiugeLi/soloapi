@@ -1,5 +1,5 @@
 <script setup lang="ts">
-const { api, setToken } = useSoloApi()
+const { api } = useSoloApi()
 const { isZh, toggleLocale, t } = useI18nText()
 const router = useRouter()
 
@@ -29,11 +29,10 @@ async function submit() {
   errorMsg.value = ''
   loading.value = true
   try {
-    const res = await api<{ token: string }>('/api/v1/setup/init', {
+    await api('/api/v1/setup/init', {
       method: 'POST',
       body: JSON.stringify(form),
     })
-    setToken(res.token)
     await router.push('/admin/providers')
   } catch (e: any) {
     errorMsg.value = e.message || 'Initialization failed'
