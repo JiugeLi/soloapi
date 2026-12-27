@@ -647,12 +647,14 @@ func (s *Service) WorkspaceMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// RequireAuth validates the Bearer session token and stores Principal in context.
+// RequireAuth validates the session token from an Authorization bearer header or
+// the HttpOnly session cookie and stores Principal in context. Cookie-authenticated
+// state-changing requests must also send the CSRF header.
 func (s *Service) RequireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		token := bearerToken(r)
+		token, fromCookie := sessionTokenFromRequest(r)
 		if token == "" {
-			httpx.WriteError(w, http.StatusUnauthorized, "unauthorized", "missing bearer token")
+			httpx.WriteError(w, http.StatusUnauthorized, "unauthorized", "missing bearer token or session cookie")
 			return
 		}
 		p, err := s.AuthenticateSession(r.Context(), token)
@@ -662,6 +664,10 @@ func (s *Service) RequireAuth(next http.Handler) http.Handler {
 				return
 			}
 			httpx.WriteError(w, http.StatusUnauthorized, "unauthorized", "invalid or expired session")
+			return
+		}
+		if fromCookie && !isSafeMethod(r.Method) && !hasCSRFHeader(r) {
+			httpx.WriteError(w, http.StatusForbidden, "csrf_required", "cookie-authenticated writes require the "+CSRFHeader+": "+CSRFHeaderValue+" header")
 			return
 		}
 		ctx := context.WithValue(r.Context(), ctxPrincipalKey, p)
