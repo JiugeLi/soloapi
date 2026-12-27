@@ -753,7 +753,7 @@ func (s *Store) handlePortalCapabilities(w http.ResponseWriter, r *http.Request)
 	rows, err := s.pool.Query(r.Context(), `
 		SELECT c.id, c.kind, c.slug, c.name, c.description, c.pricing_unit,
 			c.input_price_nano_usd, c.output_price_nano_usd, c.cache_read_price_nano_usd, c.cache_write_price_nano_usd,
-			c.unit_price_nano_usd, c.solo_auto_tier, c.solo_auto_tiers, b.price_override
+			c.unit_price_nano_usd, c.solo_auto_tier, c.solo_auto_tiers, b.price_override, COALESCE(c.metadata->'provider_service'->>'adapter','')
 		FROM capabilities c
 		LEFT JOIN app_capability_bindings b ON b.capability_id = c.id AND b.app_id = $2
 		WHERE c.workspace_id = $1
@@ -774,6 +774,7 @@ func (s *Store) handlePortalCapabilities(w http.ResponseWriter, r *http.Request)
 	defer rows.Close()
 
 	type portalCap struct {
+		Adapter                string    `json:"adapter,omitempty"`
 		ID                     uuid.UUID `json:"id"`
 		Kind                   string    `json:"kind"`
 		Slug                   string    `json:"slug"`
@@ -799,7 +800,7 @@ func (s *Store) handlePortalCapabilities(w http.ResponseWriter, r *http.Request)
 		if err := rows.Scan(
 			&item.ID, &item.Kind, &item.Slug, &item.Name, &item.Description, &item.PricingUnit,
 			&item.InputPriceNanoUSD, &item.OutputPriceNanoUSD, &item.CacheReadPriceNanoUSD, &item.CacheWritePriceNanoUSD,
-			&item.UnitPriceNanoUSD, &item.SoloAutoTier, &tiersDB, &priceOverride,
+			&item.UnitPriceNanoUSD, &item.SoloAutoTier, &tiersDB, &priceOverride, &item.Adapter,
 		); err != nil {
 			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
 			return

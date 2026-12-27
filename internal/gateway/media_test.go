@@ -970,3 +970,52 @@ func TestCreateWithInitialUpstream(t *testing.T) {
 		}
 	}
 }
+
+func TestCatalogTool(t *testing.T) {
+	env, _ := setupMediaGatewayEnv(t)
+	key := uuid.NewString()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/mcp" || r.Header.Get("Authorization") != "Bearer "+key {
+			t.Error("incorrect endpoint or auth")
+		}
+		var msg struct {
+			Method string
+			Params struct {
+				Name      string
+				Arguments map[string]string
+			}
+		}
+		json.NewDecoder(r.Body).Decode(&msg)
+		switch msg.Method {
+		case "initialize":
+			io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}}}}`)
+		case "notifications/initialized":
+			w.WriteHeader(202)
+		case "tools/list":
+			io.WriteString(w, `{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"lookup"}]}}`)
+		case "tools/call":
+			if msg.Params.Name != "lookup" || msg.Params.Arguments["name"] != "other" {
+				t.Error("tool name not pinned")
+			}
+			io.WriteString(w, `{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"done"}]}}`)
+		default:
+			t.Error("unexpected method")
+		}
+	}))
+	defer upstream.Close()
+	id := createProvider(t, env, "catalog", "mcp", upstream.URL+"/mcp", key)
+	rec := reqJSON(t, env.handler, "POST", "/api/v1/providers/"+id+"/test", env.sessToken, nil, nil)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "mcp:lookup") {
+		t.Fatalf("probe failed %d", rec.Code)
+	}
+	for _, name := range []string{"other", "lookup"} {
+		rec = reqJSON(t, env.handler, "POST", "/api/v1/capabilities", env.sessToken, nil, map[string]any{"kind": "tool", "slug": "find", "name": "find", "upstream": map[string]string{"provider_id": id, "service_id": "mcp:" + name}})
+		if (name == "lookup") != (rec.Code == 201) {
+			t.Fatalf("unexpected bind %d", rec.Code)
+		}
+	}
+	rec = reqJSON(t, env.handler, "POST", "/v1/tools/find/invoke", env.apiKey, nil, map[string]string{"name": "other"})
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "done") {
+		t.Fatalf("invoke failed %d", rec.Code)
+	}
+}

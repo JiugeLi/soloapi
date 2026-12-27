@@ -16,7 +16,8 @@ interface Item {
   is_enabled: boolean
   unit_price_nano_usd: number
   pricing_unit: string
-  metadata?: { http_method?: string }
+  adapter?: string
+  metadata?: { http_method?: string, provider_service?: { adapter?: string } }
 }
 interface Binding {
   id: string
@@ -52,6 +53,9 @@ const endpointLabel = computed(() => ({
 const pathHint = computed(() => ({ tool: '/search', mcp: '/mcp', agent: '/run' })[form.kind])
 function routeURL(r: Binding) {
   const base = providers.value.find(p => p.id === r.provider_id)?.base_url || r.provider_name
+  if (r.upstream_path && items.value.find(c => c.id === r.capability_id)?.metadata?.provider_service) {
+    return new URL(base).origin + r.upstream_path
+  }
   return base + (r.upstream_path && !r.upstream_path.startsWith('/') ? '/' : '') + r.upstream_path
 }
 function resetConnection(useURL = true) {
@@ -262,7 +266,7 @@ function remove(path: string, label: string) {
             </UFormField>
           </template>
           <template v-else>
-            <UFormField v-if="form.kind === 'tool'" :label="isZh ? '上游请求方法' : 'Upstream method'">
+            <UFormField v-if="form.kind === 'tool' && !current.metadata?.provider_service" :label="isZh ? '上游请求方法' : 'Upstream method'">
               <USelect v-model="form.method" :items="['POST','GET','PUT','PATCH','DELETE']" class="w-full" />
             </UFormField>
             <div v-for="r in bindings(current.id)" :key="r.id" class="text-sm break-all text-stone-600">{{ routeURL(r) }}</div>
@@ -285,7 +289,7 @@ function remove(path: string, label: string) {
             <span v-if="!r.is_enabled">{{ isZh ? '已停用' : 'Disabled' }}</span>
             <UButton color="error" variant="ghost" icon="i-lucide-trash-2" :aria-label="isZh ? '删除路由' : 'Delete route'" @click="remove('/api/v1/routes/' + r.id, r.provider_name)" />
           </div>
-          <form v-if="available.length" class="space-y-4" @submit.prevent="bind">
+          <form v-if="available.length && !current.metadata?.provider_service" class="space-y-4" @submit.prevent="bind">
             <UFormField :label="isZh ? '供应商' : 'Provider'">
               <USelect v-model="route.provider_id" :items="available" label-key="name" value-key="id" class="w-full" />
             </UFormField>
@@ -297,11 +301,12 @@ function remove(path: string, label: string) {
             </UFormField>
             <UButton type="submit" :loading="busy" icon="i-lucide-plus">{{ isZh ? '添加路由' : 'Add route' }}</UButton>
           </form>
+          <UButton v-else-if="current.metadata?.provider_service" to="/admin/providers">{{ isZh ? '供应商配置' : 'Provider settings' }}</UButton>
           <UButton v-else to="/admin/providers" icon="i-lucide-plus">{{ isZh ? '添加供应商' : 'Add provider' }}</UButton>
           <UAlert v-if="error" :title="error" color="error" />
         </div>
       </template>
     </UModal>
-    <InvokeDialog v-if="modal === 'use' && current" :kind="current.kind" :slug="current.slug" @close="modal = null" />
+    <InvokeDialog v-if="modal === 'use' && current" :kind="current.kind" :slug="current.slug" :adapter="current.adapter || current.metadata?.provider_service?.adapter" @close="modal = null" />
   </div>
 </template>

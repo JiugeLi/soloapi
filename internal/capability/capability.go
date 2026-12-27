@@ -313,6 +313,9 @@ func (s *Store) insertProvider(ctx context.Context, tx pgx.Tx, in CreateProvider
 	}
 
 	cfgBytes := []byte("{}")
+	if _, reserved := in.Config["services"]; reserved {
+		return Provider{}, errors.New("reserved provider config")
+	}
 	if len(in.Config) > 0 {
 		b, err := json.Marshal(in.Config)
 		if err != nil {
@@ -471,6 +474,9 @@ func (s *Store) CreateCapability(ctx context.Context, in CreateCapabilityInput) 
 			in.PricingUnit = "request"
 		}
 	}
+	if _, reserved := in.Metadata["provider_service"]; reserved {
+		return Capability{}, errors.New("reserved capability metadata")
+	}
 	if value, ok := in.Metadata["http_method"]; ok {
 		if kind != "tool" {
 			return Capability{}, errors.New("http_method is only supported for tools")
@@ -515,7 +521,7 @@ func (s *Store) CreateCapability(ctx context.Context, in CreateCapabilityInput) 
 		if err != nil || in.Upstream == nil {
 			return err
 		}
-		return s.bindInitialUpstream(ctx, tx, capItem, *in.Upstream)
+		return s.bindInitialUpstream(ctx, tx, &capItem, *in.Upstream)
 	})
 	if err != nil {
 		return Capability{}, err
@@ -681,7 +687,7 @@ func (s *Store) UpdateRoute(ctx context.Context, workspaceID, routeID uuid.UUID,
 		FROM capabilities c
 		WHERE r.id = $1 AND r.capability_id = c.id AND c.workspace_id = $2
           AND ($13::uuid IS NULL OR EXISTS (SELECT 1 FROM capabilities dest WHERE dest.id=$13 AND dest.kind=c.kind AND dest.workspace_id=$2))
-          AND (c.kind='model' OR $5 IS NULL OR $5='auto')
+          AND (c.kind='model' OR $5::text IS NULL OR $5='auto')
 		`, routeID, workspaceID, in.UpstreamModel, in.UpstreamPath, in.UpstreamProtocol,
 		in.ProcurementInputNanoUSD, in.ProcurementOutputNanoUSD,
 		in.ProcurementCacheReadNanoUSD, in.ProcurementCacheWriteNanoUSD,
@@ -1007,7 +1013,7 @@ func (s *Store) loadTargetFromDB(ctx context.Context, workspaceID, appID uuid.UU
 		WHERE c.workspace_id = $1
 		  AND c.slug = $2
 		  AND ($4::text IS NULL OR c.kind = $4 OR ($4 = 'media' AND (
-            c.kind = 'model' OR (c.kind = 'tool' AND (c.pricing_unit IN ('image','second','minute')
+            c.kind = 'model' OR (c.kind = 'tool' AND NOT (c.metadata ? 'provider_service') AND (c.pricing_unit IN ('image','second','minute')
                 OR EXISTS (SELECT 1 FROM capability_routes mr JOIN providers mp ON mp.id=mr.provider_id
                            WHERE mr.capability_id=c.id AND mr.is_enabled AND mp.protocol IN ('openai','openai_chat','openai_responses'))))
           )))
@@ -1216,6 +1222,7 @@ func (s *Store) ListRoutes(ctx context.Context, workspaceID uuid.UUID) ([]RouteV
 
 // ProviderTestResult holds the outcome of probing an upstream provider.
 type ProviderTestResult struct {
+	Services          []ProviderService  `json:"services"`
 	OK                bool               `json:"ok"`
 	StatusCode        int                `json:"status_code"`
 	LatencyMS         int64              `json:"latency_ms"`
@@ -1256,7 +1263,7 @@ func (s *Store) TestProvider(ctx context.Context, workspaceID, providerID uuid.U
 	}
 
 	start := time.Now()
-	client := &http.Client{Timeout: 12 * time.Second}
+	client := &http.Client{Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	probeCtx, cancel := context.WithTimeout(ctx, client.Timeout)
 	defer cancel()
 	var apiKey string
@@ -1288,29 +1295,22 @@ func (s *Store) TestProvider(ctx context.Context, workspaceID, providerID uuid.U
 
 	var body []byte
 	if protocol == "mcp" && res.OK {
-		version := mcpProbeVersion(resp)
-		if version == "" {
+		session, err := openSession(resp, client, probeURL, apiKey)
+		if err != nil {
 			res.OK = false
 			res.Error = "invalid MCP initialize response"
 			return res, nil
 		}
-		if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
-			resp.Body.Close()
-			req, err := http.NewRequestWithContext(probeCtx, http.MethodDelete, probeURL, nil)
-			if err == nil {
-				req.Header.Set("Mcp-Session-Id", sid)
-				req.Header.Set("MCP-Protocol-Version", version)
-				if apiKey != "" {
-					req.Header.Set("Authorization", "Bearer "+apiKey)
-				}
-				if end, err := client.Do(req); err == nil {
-					end.Body.Close()
-				}
-			}
+		names, listErr := session.list(probeCtx)
+		res.addTools(names, "")
+		if listErr != nil {
+			res.Error = "tools/list incomplete"
 		}
-	} else if strings.HasPrefix(protocol, "openai") {
-		body, _ = io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	} else {
+		body, _ = io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	}
+	res.discover(probeCtx, client, baseURL, apiKey, protocol, body)
+	res.LatencyMS = time.Since(start).Milliseconds()
 	var parsed struct {
 		Data []struct {
 			ID      string `json:"id"`
@@ -1322,7 +1322,7 @@ func (s *Store) TestProvider(ctx context.Context, workspaceID, providerID uuid.U
 			} `json:"pricing"`
 		} `json:"data"`
 	}
-	if json.Unmarshal(body, &parsed) == nil {
+	if strings.HasPrefix(protocol, "openai") && json.Unmarshal(body, &parsed) == nil {
 		for _, item := range parsed.Data {
 			if item.ID == "" {
 				continue
@@ -1370,22 +1370,28 @@ func (s *Store) TestProvider(ctx context.Context, workspaceID, providerID uuid.U
 	}
 
 	cfgPatch, _ := json.Marshal(map[string]any{
-		"detected_protocols": res.DetectedProtocols,
-		"last_probed_at":     time.Now().UTC().Format(time.RFC3339),
+		"services": res.Services, "detected_protocols": res.DetectedProtocols,
+		"last_probed_at": time.Now().UTC().Format(time.RFC3339),
 	})
 
-	s.mu.Lock()
-	delete(s.cooldowns, providerID)
-	s.mu.Unlock()
-	s.clearRedisCooldown(providerID)
-	_, _ = s.pool.Exec(ctx, `
+	tag, err := s.pool.Exec(ctx, `
 		UPDATE providers
 		SET health_status = 'healthy',
 		    cooldown_until = NULL,
 		    config = COALESCE(config, '{}'::jsonb) || $2::jsonb,
 		    updated_at = NOW()
-		WHERE id = $1
-	`, providerID, cfgPatch)
+		WHERE id = $1 AND base_url=$3 AND workspace_id=$4 AND COALESCE((SELECT array_agg(id ORDER BY id) FROM provider_credentials WHERE provider_id=$1 AND is_active),'{}') = ARRAY(SELECT unnest($5::uuid[]) ORDER BY 1)
+	`, providerID, cfgPatch, baseURL, workspaceID, ids)
+	if err != nil {
+		return res, err
+	}
+	if tag.RowsAffected() != 1 {
+		return res, errors.New("provider changed during discovery")
+	}
+	s.mu.Lock()
+	delete(s.cooldowns, providerID)
+	s.mu.Unlock()
+	s.clearRedisCooldown(providerID)
 	s.invalidateCache()
 	return res, nil
 }
@@ -1497,10 +1503,11 @@ func (s *Store) UpdateProvider(ctx context.Context, workspaceID, providerID uuid
 				base_url = COALESCE(NULLIF(CASE WHEN protocol='mcp' THEN $4::text ELSE rtrim($4, '/') END, ''), base_url),
 				is_enabled = COALESCE($5, is_enabled),
 				slug = COALESCE($6, slug),
+				config = CASE WHEN $7 OR ($4::text IS NOT NULL AND $4<>base_url) THEN config - 'services' ELSE config END,
 				updated_at = NOW()
 			WHERE id = $1 AND workspace_id = $2
 			RETURNING id, workspace_id, slug, name, protocol, base_url, is_enabled, health_status, cooldown_until, config, created_at
-		`, providerID, workspaceID, in.Name, baseURL, in.IsEnabled, slug).Scan(
+		`, providerID, workspaceID, in.Name, baseURL, in.IsEnabled, slug, in.APIKey != nil || len(in.AddCredentials)+len(in.RemoveCredentialIDs) > 0).Scan(
 			&p.ID, &p.WorkspaceID, &p.Slug, &p.Name, &p.Protocol, &p.BaseURL,
 			&p.IsEnabled, &p.HealthStatus, &p.CooldownUntil, &p.Config, &p.CreatedAt,
 		)

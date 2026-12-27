@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -33,6 +34,7 @@ var nonBillableMCPMethods = map[string]bool{
 // Public invocations remain POST. Only workspace configuration selects the
 // upstream method. Prepare once before reserving funds or trying providers.
 type invocation struct {
+	service  *capability.BoundService
 	method   string
 	body     []byte
 	query    url.Values
@@ -46,6 +48,32 @@ func prepareInvocation(c capability.Capability, body []byte) (invocation, error)
 		method, err := c.ToolMethod()
 		if err != nil {
 			return call, err
+		}
+		var meta struct {
+			Service *capability.BoundService `json:"provider_service"`
+		}
+		if len(c.Metadata) > 0 {
+			if err := json.Unmarshal(c.Metadata, &meta); err != nil {
+				return call, err
+			}
+		}
+		call.service = meta.Service
+		if svc := call.service; svc != nil {
+			method = "POST"
+			if svc.Method != "" {
+				method = svc.Method
+			}
+			switch svc.Adapter {
+			case "media", "async", "aliyun-tts", "mcp", "gemini", "tts":
+				var obj map[string]json.RawMessage
+				if json.Unmarshal(body, &obj) != nil || obj == nil {
+					return call, errors.New("expected a JSON object")
+				}
+				if svc.Adapter == "media" || svc.Adapter == "async" || svc.Adapter == "aliyun-tts" {
+					obj["model"], _ = json.Marshal(svc.Name)
+					call.body, _ = json.Marshal(obj)
+				}
+			}
 		}
 		call.method = method
 		if method == http.MethodGet {
@@ -88,6 +116,19 @@ func prepareInvocation(c capability.Capability, body []byte) (invocation, error)
 
 func (call invocation) request(r *http.Request, kind string, cand capability.RouteCandidate, reqID string, secret []byte) (*http.Request, error) {
 	target := cand.BaseURL + ensureLeadingSlash(cand.UpstreamPath)
+	if svc := call.service; svc != nil {
+		if svc.ProviderID != cand.ProviderID {
+			return nil, errors.New("service provider mismatch")
+		}
+		target = cand.BaseURL
+		if svc.Path != "" {
+			base, err := url.Parse(cand.BaseURL)
+			if err != nil || !strings.HasPrefix(svc.Path, "/") {
+				return nil, errors.New("invalid service path")
+			}
+			target = base.Scheme + "://" + base.Host + svc.Path
+		}
+	}
 	req, err := http.NewRequestWithContext(r.Context(), call.method, target, bytes.NewReader(call.body))
 	if err != nil {
 		return nil, errors.New("invalid upstream URL")
@@ -109,6 +150,17 @@ func (call invocation) request(r *http.Request, kind string, cand capability.Rou
 	req.Header.Set("X-SoloAPI-Request-Id", reqID)
 	if key := cand.PrimaryAPIKey(); key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	if svc := call.service; svc != nil {
+		switch svc.Adapter {
+		case "gemini":
+			req.Header.Del("Authorization")
+			req.Header.Set("x-goog-api-key", cand.PrimaryAPIKey())
+		case "async":
+			req.Header.Set("X-DashScope-Async", "enable")
+		case "ocr":
+			req.Header.Set("Content-Type", r.Header.Get("Content-Type"))
+		}
 	}
 	if kind == "mcp" {
 		req.Header.Set("Accept", "application/json, text/event-stream")
@@ -150,6 +202,13 @@ func (h *Handler) dispatchCapability(w http.ResponseWriter, r *http.Request, p a
 	if err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
+	}
+	if call.service != nil && call.service.Adapter == "ocr" {
+		typ, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil || typ != "multipart/form-data" || params["boundary"] == "" {
+			httpx.WriteError(w, 400, "bad_request", "OCR requires multipart/form-data")
+			return
+		}
 	}
 	isBillable := call.billable
 	var minimumCharge int64
@@ -193,13 +252,25 @@ func (h *Handler) dispatchCapability(w http.ResponseWriter, r *http.Request, p a
 		usedCand capability.RouteCandidate
 		lastErr  error
 	)
+	client := h.client
+	if call.service != nil {
+		scoped := *h.client
+		scoped.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &scoped
+	}
 	for _, cand := range target.Candidates {
 		req, reqErr := call.request(r, target.Capability.Kind, cand, reqID, h.signingSecret)
 		if reqErr != nil {
 			lastErr = reqErr
 			continue
 		}
-		upResp, doErr := h.client.Do(req)
+		var upResp *http.Response
+		var doErr error
+		if svc := call.service; svc != nil && svc.Adapter == "mcp" {
+			upResp, doErr = capability.CallMCPTool(r.Context(), client, req.URL.String(), cand.PrimaryAPIKey(), svc.Name, call.body)
+		} else {
+			upResp, doErr = client.Do(req)
+		}
 		if doErr != nil {
 			lastErr = errors.New("upstream request failed")
 			h.store.MarkProviderCooldown(context.Background(), cand.ProviderID, defaultCooldownDuration)

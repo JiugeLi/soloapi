@@ -23,7 +23,7 @@ const filter = ref('all')
 const search = ref('')
 const expanded = ref('')
 const pending = ref(true)
-const modelSearch = ref('')
+
 function group(p: any) {
   return p.protocol.startsWith('openai') ? 'openai' : p.protocol
 }
@@ -32,12 +32,13 @@ function mark(p: any) {
   try { host = new URL(p.base_url).hostname } catch { /* Existing incomplete address */ }
   if (host === 'api.deepseek.com') return { icon: 'i-lucide-waves', color: 'bg-blue-50 text-blue-600' }
   if (host === 'generativelanguage.googleapis.com') return { icon: 'i-lucide-sparkle', color: 'bg-indigo-50 text-indigo-600' }
-  if (host === 'dashscope.aliyuncs.com') return { icon: 'i-lucide-cloud', color: 'bg-orange-50 text-orange-600' }
+  if (host === 'dashscope.aliyuncs.com' || host.endsWith('.maas.aliyuncs.com')) return { icon: 'i-lucide-cloud', color: 'bg-orange-50 text-orange-600' }
   return { icon: groups.value.find(g => g.value === group(p))?.icon || 'i-lucide-box', color: 'bg-stone-100 text-stone-700' }
 }
 
 const providers = ref<any[]>([])
-const capabilities = ref<any[]>([])
+const allCaps = ref<any[]>([])
+const capabilities = computed(() => allCaps.value.filter(c => c.kind === 'model'))
 const routes = ref<any[]>([])
 const errorMsg = ref('')
 const notice = ref('')
@@ -45,12 +46,24 @@ const notice = ref('')
 // Create Provider Modal
 const provModalOpen = ref(false)
 const selectedPreset = ref('custom')
-const presetOptions = computed(() => [
-  { value: 'custom', label: isZh.value ? '自定义' : 'Custom' },
-  ...presets.map(p => ({ value: p.key, label: isZh.value ? p.name : (p.englishName || p.name) })),
+const choosing = ref(false)
+const secret = ref('')
+const workspace = ref('')
+const activeId = ref('')
+const active = computed(() => providers.value.find(p => p.id === activeId.value))
+const preset = computed(() => presets.find(p => p.key === selectedPreset.value))
+const choices = computed(() => [
+  ...presets.map(p => ({ ...p, protocol: 'openai', label: isZh.value ? p.name : (p.englishName || p.name) })),
+  { key: 'mcp', label: 'MCP', protocol: 'mcp' },
+  { key: 'http', label: 'HTTP API / Agent', protocol: 'http' },
+  { key: 'custom', label: isZh.value ? '自定义模型' : 'Custom models', protocol: 'openai' },
 ])
+function setWorkspace(value: string | number) {
+  const id = String(value).trim()
+  provForm.base_url = id ? 'https://' + id + '.cn-beijing.maas.aliyuncs.com/compatible-mode/v1' : preset.value!.base_url
+}
 const provForm = reactive({ slug: '', name: '', protocol: 'openai', base_url: '' })
-const providerKeys = ref<ProviderKeyInput[]>([])
+
 const savingProv = ref(false)
 
 // Edit Provider Modal
@@ -105,11 +118,11 @@ const editRouteForm = reactive({
 async function load() {
   const [pRes, cRes, rRes] = await Promise.all([
     api<{ providers: any[] }>('/api/v1/providers'),
-    api<{ capabilities: any[] }>('/api/v1/capabilities?kind=model'),
+    api<{ capabilities: any[] }>('/api/v1/capabilities'),
     api<{ routes: any[] }>('/api/v1/routes'),
   ])
   providers.value = pRes.providers || []
-  capabilities.value = cRes.capabilities || []
+  allCaps.value = cRes.capabilities || []
   routes.value = rRes.routes || []
 }
 onMounted(async () => {
@@ -127,16 +140,12 @@ const byProvider = computed(() => {
 function uses(p: any) {
   return byProvider.value[p.id] || []
 }
-function setGroup(value: string) {
-  if (provForm.protocol === value) return
-  applyPreset('custom')
-  provForm.protocol = value
-}
 function capabilityLink(p: any, kind: string) {
   return { path: '/admin/capabilities', query: { provider: p.id, kind } }
 }
 
-function applyPreset(key: string) {
+function choose(key: string) {
+  choosing.value = false
   const preset = presets.find(p => p.key === key)
   selectedPreset.value = key
   provForm.slug = preset?.key || ''
@@ -145,16 +154,17 @@ function applyPreset(key: string) {
     while (providers.value.some(p => p.slug === provForm.slug)) provForm.slug = preset.key + '-' + index++
   }
   provForm.name = preset ? (isZh.value ? preset.name : preset.englishName || preset.name) : ''
-  provForm.protocol = 'openai'
+  provForm.protocol = choices.value.find(c => c.key === key)!.protocol
   provForm.base_url = preset?.base_url ?? ''
   errorMsg.value = ''
-  // Never carry credentials over to another provider endpoint.
-  providerKeys.value = [{ name: '', api_key: '' }]
+  secret.value = ''
+  workspace.value = ''
 }
 
 function openBlankProvider() {
-  applyPreset('custom')
-  if (filter.value !== 'all') setGroup(filter.value)
+  secret.value = ''
+  activeId.value = ''
+  choosing.value = true
   provModalOpen.value = true
 }
 
@@ -166,16 +176,19 @@ async function saveProvider() {
       method: 'POST',
       body: JSON.stringify({
         ...provForm,
-        credentials: providerKeys.value.filter(key => key.name.trim() || key.api_key.trim()),
+        api_key: secret.value.trim(),
       }),
     })
-    providerKeys.value = []
+    const discover = !!secret.value.trim() || !preset.value
+    secret.value = ''
     search.value = ''
     filter.value = 'all'
     expanded.value = created.id
-    provModalOpen.value = false
     notice.value = ''
     await load()
+    const saved = providers.value.find(p => p.id === created.id)
+    if (saved && discover && provModalOpen.value) await testProvider(saved)
+    else provModalOpen.value = false
   } catch (e: any) {
     errorMsg.value = e.message
   } finally {
@@ -216,6 +229,8 @@ async function updateProvider() {
     editModalOpen.value = false
     notice.value = isZh.value ? `供应商「${editForm.name}」已更新` : 'Provider updated'
     await load()
+    const saved = providers.value.find(p => p.id === editProv.value.id)
+    if (saved?.is_enabled && activeId.value === saved.id) await testProvider(saved)
   } catch (e: any) {
     errorMsg.value = e.message
   } finally {
@@ -255,7 +270,9 @@ function isProviderInCooldown(p: any) {
 async function testProvider(prov: any) {
   if (testingId.value) return
   testResult.value = null
-  modelSearch.value = ''
+  activeId.value = prov.id
+  choosing.value = false
+  provModalOpen.value = true
   testingId.value = prov.id
   errorMsg.value = ''
   try {
@@ -263,7 +280,7 @@ async function testProvider(prov: any) {
     testResult.value = { provider: prov, result: res }
     await load()
   } catch (e: any) {
-    errorMsg.value = e.message
+    testResult.value = { provider: prov, result: { ok: false, error: e.message } }
   } finally {
     testingId.value = ''
   }
@@ -321,7 +338,7 @@ function openImportModal(prov: any, modelId: string) {
 watch(() => importForm.upstream_model, (next, prev) => {
   if (!discovered.value && importForm.new_slug === prev) importForm.new_slug = next
 })
-watch(provModalOpen, (open) => { if (!open) providerKeys.value = [] })
+watch(provModalOpen, (open) => { if (!open) secret.value = '' })
 watch(editModalOpen, (open) => { if (!open) newProviderKeys.value = [] })
 
 async function submitImportModel() {
@@ -503,15 +520,15 @@ async function deleteRouteMapping(id: string) {
     <div class="bg-white border border-stone-200 rounded-2xl divide-y divide-stone-100 overflow-hidden">
       <section v-for="p in filtered" :key="p.id">
         <div class="flex flex-wrap items-center gap-3 px-4 sm:px-5 py-4">
-          <button class="flex items-center gap-3 text-left flex-1 min-w-0 cursor-pointer group" :aria-expanded="expanded === p.id"
-            @click="expanded = expanded === p.id ? '' : p.id">
+          <button class="flex items-center gap-3 text-left flex-1 min-w-0 cursor-pointer group" :disabled="!!testingId"
+            @click="p.is_enabled ? testProvider(p) : openEditProvider(p)">
             <span class="size-10 shrink-0 inline-grid place-items-center rounded-xl" :class="mark(p).color">
               <UIcon :name="mark(p).icon" class="size-5" />
             </span>
             <span class="min-w-0">
               <span class="flex items-center gap-1.5">
                 <span class="truncate text-sm font-semibold group-hover:text-orange-700">{{ p.name }}</span>
-                <UIcon name="i-lucide-chevron-down" class="size-3.5 shrink-0 text-stone-400 transition-transform" :class="{ 'rotate-180': expanded === p.id }" />
+                <UIcon name="i-lucide-chevron-right" class="size-3.5 shrink-0 text-stone-400" />
               </span>
               <span class="block truncate text-xs text-stone-500 mt-1" :title="p.base_url">{{ p.base_url }}</span>
             </span>
@@ -526,7 +543,7 @@ async function deleteRouteMapping(id: string) {
               {{ isZh ? `关联 ${uses(p).length}` : `${uses(p).length} linked` }}
             </button>
             <UButton size="sm" variant="ghost" color="neutral" :disabled="!!testingId || !p.is_enabled" :loading="testingId === p.id" @click="testProvider(p)">
-              {{ group(p) === 'openai' ? (isZh ? '发现模型' : 'Discover') : (isZh ? '测试' : 'Test') }}
+              {{ isZh ? '配置' : 'Configure' }}
             </UButton>
             <UButton v-if="group(p) === 'openai'" size="sm" variant="soft" :disabled="!p.is_enabled" @click="openImportModal(p, '')">{{ isZh ? '添加模型' : 'Add model' }}</UButton>
             <UButton v-else-if="p.protocol === 'mcp'" size="sm" variant="soft" :disabled="!p.is_enabled" :to="capabilityLink(p, 'mcp')">{{ isZh ? '添加 MCP' : 'Add MCP' }}</UButton>
@@ -559,82 +576,37 @@ async function deleteRouteMapping(id: string) {
       <div v-if="!pending && !filtered.length" class="text-center py-14 text-sm text-stone-500">{{ search ? (isZh ? '没有匹配项' : 'No matches') : (isZh ? '暂无供应商' : 'No providers yet') }}</div>
     </div>
 
-    <!-- Probe Result -->
-    <UModal :open="!!testResult" :title="testResult?.provider.name" @update:open="testResult = null">
+    <UModal v-model:open="provModalOpen" :dismissible="!savingProv" :title="active?.name || (choosing ? (isZh ? '选择供应商' : 'Choose provider') : provForm.name || (isZh ? '配置供应商' : 'Configure provider'))" :ui="{ content: 'sm:max-w-xl' }">
       <template #body>
-      <div v-if="testResult" class="space-y-3">
-        <div class="flex items-center gap-2">
-          <UBadge :color="testResult.result.ok ? 'success' : 'error'">
-            {{ testResult.result.ok ? (isZh ? '连接成功' : 'Connected') : (isZh ? '连接失败' : 'Failed') }}
-          </UBadge>
-          <span class="text-xs text-stone-500">{{ testResult.result.latency_ms }} ms</span>
+        <div v-if="choosing" class="grid grid-cols-2 gap-2.5">
+          <button v-for="item in choices" :key="item.key" type="button" class="flex items-center gap-2.5 p-3 text-left rounded-xl border border-stone-200 hover:bg-orange-50 hover:border-orange-300 transition-colors cursor-pointer" @click="choose(item.key)">
+            <span class="grid place-items-center shrink-0 size-8 rounded-lg" :class="mark(item).color"><UIcon :name="mark(item).icon" class="size-5" /></span>
+            <span class="text-sm font-medium">{{ item.label }}</span>
+          </button>
         </div>
-      <div v-if="testResult.result.error" class="text-sm text-red-600 font-mono">{{ testResult.result.error }}</div>
-      <div v-if="testResult.result.models?.length" class="space-y-2">
-        <div class="text-xs text-slate-500">
-          {{ isZh ? `发现 ${testResult.result.models.length} 个模型` : `Discovered ${testResult.result.models.length} models` }}
-        </div>
-        <UInput v-if="testResult.result.models.length > 8" v-model="modelSearch" icon="i-lucide-search" :placeholder="isZh ? '搜索模型' : 'Search models'" class="w-full" />
-        <div class="flex flex-wrap gap-2 max-h-64 overflow-y-auto">
-          <UButton
-            v-for="m in testResult.result.models.filter((id: string) => id.toLowerCase().includes(modelSearch.toLowerCase()))"
-            :key="m"
-            size="xs"
-            variant="outline"
-            icon="i-lucide-download"
-            @click="openImportModal(testResult.provider, m)"
-          >
-            <span>{{ m }}</span>
-            <span
-              v-if="probeDetailMap[m]?.pricing_source && probeDetailMap[m].pricing_source !== 'unknown'"
-              class="ml-1 text-[10px] opacity-75"
-            >
-              (${{ probeDetailMap[m].input_usd_per_1m }}/{{ probeDetailMap[m].output_usd_per_1m }})
-            </span>
-          </UButton>
-        </div>
-      </div>
-      </div>
-      </template>
-    </UModal>
-
-    <!-- Modal: Add Provider -->
-    <UModal v-model:open="provModalOpen" :title="isZh ? '添加供应商' : 'Add Provider'">
-      <template #body>
-        <form class="space-y-4" @submit.prevent="saveProvider">
-          <div class="flex gap-1 p-1 rounded-xl bg-stone-100">
-            <button v-for="g in groups" :key="g.value" type="button" :disabled="savingProv" :aria-pressed="provForm.protocol === g.value"
-              class="flex-1 flex justify-center items-center gap-1.5 py-2 rounded-lg text-sm font-medium cursor-pointer"
-              :class="provForm.protocol === g.value ? 'bg-white text-stone-950 shadow-xs' : 'text-stone-500'"
-              @click="setGroup(g.value)">
-              <UIcon :name="g.icon" class="size-4 hidden sm:block" />{{ g.label }}
-            </button>
-          </div>
-          <UFormField v-if="provForm.protocol === 'openai'" :label="isZh ? '预设' : 'Preset'">
-            <USelect
-              :model-value="selectedPreset"
-              :items="presetOptions"
-              :disabled="savingProv"
-              class="w-full"
-              @update:model-value="applyPreset"
-            />
+        <ProviderServices v-else-if="active" :key="active.id" :provider="active" :routes="uses(active)" :capabilities="allCaps" :result="testResult?.result" :loading="!!testingId" :reload="load"
+          @edit="provModalOpen = false; openEditProvider(active)" @refresh="testProvider(active)" @import="provModalOpen = false; openImportModal(active, $event)" />
+        <form v-else class="space-y-4" @submit.prevent="saveProvider">
+          <UFormField v-if="selectedPreset === 'bailian'" :label="isZh ? '业务空间 ID（北京，选填）' : 'Workspace ID (Beijing, optional)'">
+            <UInput v-model.trim="workspace" pattern="[a-zA-Z0-9-]*" placeholder="ws-…" class="w-full" @update:model-value="setWorkspace" />
           </UFormField>
-          <div class="grid grid-cols-2 gap-3">
-            <UFormField :label="isZh ? '名称' : 'Name'">
-              <UInput v-model="provForm.name" required class="w-full" />
-            </UFormField>
-            <UFormField :label="isZh ? '标识' : 'Slug'">
-              <UInput v-model="provForm.slug" placeholder="my-provider" required class="w-full" />
-            </UFormField>
-          </div>
-          <UFormField :label="provForm.protocol === 'mcp' ? (isZh ? 'MCP 服务器 URL' : 'MCP server URL') : 'Base URL'">
-            <UInput v-model="provForm.base_url" type="url" :placeholder="provForm.protocol === 'mcp' ? 'https://example.com/mcp' : 'https://api.example.com'" required class="w-full" />
+          <UFormField label="API Key">
+            <UInput v-model="secret" type="password" autocomplete="new-password" icon="i-lucide-key-round" placeholder="API Key" class="w-full" />
           </UFormField>
-          <ProviderKeyFields v-model="providerKeys" />
+          <details :open="!preset" class="group">
+            <summary v-if="preset" class="cursor-pointer text-sm text-stone-500">{{ isZh ? '高级设置' : 'Advanced' }}</summary>
+            <div class="grid grid-cols-2 gap-3 mt-3">
+              <UFormField :label="isZh ? '名称' : 'Name'"><UInput v-model="provForm.name" required class="w-full" /></UFormField>
+              <UFormField label="Slug"><UInput v-model="provForm.slug" required placeholder="my-provider" class="w-full" /></UFormField>
+              <UFormField class="col-span-2" :label="provForm.protocol === 'mcp' ? 'MCP URL' : 'Base URL'">
+                <UInput v-model="provForm.base_url" type="url" :placeholder="provForm.protocol === 'mcp' ? 'https://example.com/mcp' : 'https://api.example.com'" required class="w-full" />
+              </UFormField>
+            </div>
+          </details>
           <UAlert v-if="errorMsg" color="error" :title="errorMsg" />
-          <div class="flex justify-end gap-2 pt-2">
-            <UButton variant="ghost" color="neutral" @click="provModalOpen = false">{{ isZh ? '取消' : 'Cancel' }}</UButton>
-            <UButton type="submit" :loading="savingProv">{{ isZh ? '保存供应商' : 'Save' }}</UButton>
+          <div class="flex justify-between">
+            <UButton color="neutral" variant="ghost" icon="i-lucide-arrow-left" :disabled="savingProv" @click="openBlankProvider">{{ isZh ? '返回' : 'Back' }}</UButton>
+            <UButton type="submit" :loading="savingProv">{{ secret.trim() || !preset ? (isZh ? '保存并探测' : 'Save and discover') : (isZh ? '保存供应商' : 'Save provider') }}</UButton>
           </div>
         </form>
       </template>

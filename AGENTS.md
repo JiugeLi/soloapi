@@ -33,6 +33,7 @@ This file applies to the whole repository, regardless of the coding tool. Start 
   - Text generation uses only Responses and Chat Completions. Keep gateway routes, probes, streaming adapters and both consoles aligned. Never fall back from a retired Messages route to Chat.
   - Keep model inference separate from Tool, MCP and Agent invocation. Public invocations use POST. Only workspace configuration may select a Tool's upstream HTTP method.
   - Create a capability and its optional initial provider, credentials and route in one transaction. Store full MCP server URLs on providers and HTTP operation paths on routes. Keep secrets in encrypted provider credentials, never capability metadata.
+  - Treat provider discovery as a catalog, never a paid entitlement check. Resolve service IDs from the workspace provider inside the binding transaction. Pin individual MCP tool names and media models server-side.
   - Use `httpx.ModelEndpoint` for standard discovery, protocol probes and model requests. API roots can include `/v1` or Gemini's `/v1beta/openai`. Preserve explicit route paths.
   - Legacy media routes may use `kind=tool` with an upstream model. Preserve media pricing units and test image, audio and video routes when changing catalog or route validation.
   - **Skill** is deferred (not implemented yet).

@@ -82,3 +82,26 @@ func TestInvocationBoundaries(t *testing.T) {
 		t.Fatal("agent inherited MCP semantics or lost stream negotiation")
 	}
 }
+
+func TestCatalogMediaRequest(t *testing.T) {
+	target := capability.RouteCandidate{BaseURL: "https://example.invalid/compatible-mode/v1"}
+	r := httptest.NewRequest("POST", "/v1/tools/movie/invoke", nil)
+	r.Header.Set("Content-Type", "multipart/form-data; boundary=test")
+	for _, adapter := range []string{"ocr", "async"} {
+		c := capability.Capability{Kind: "tool", Metadata: json.RawMessage(`{"provider_service":{"name":"fixed","adapter":"` + adapter + `","path":"/api/generate"}}`)}
+		call, err := prepareInvocation(c, []byte(`{"model":"wrong"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := call.request(r, c.Kind, target, "req", nil)
+		if err != nil || req.URL.String() != "https://example.invalid/api/generate" {
+			t.Fatal("incorrect origin or path")
+		}
+		if adapter == "ocr" && req.Header.Get("Content-Type") != r.Header.Get("Content-Type") {
+			t.Error("lost multipart boundary")
+		}
+		if adapter == "async" && (req.Header.Get("X-DashScope-Async") != "enable" || string(call.body) != `{"model":"fixed"}`) {
+			t.Error("model or async flag not pinned")
+		}
+	}
+}

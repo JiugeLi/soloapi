@@ -166,13 +166,15 @@ SoloAPI runs natively in single-instance mode without Redis (`REDIS_URL` unset).
 
 ## Models and capabilities
 
-In **Admin → Providers**, save a workspace connection once. Expand its row to see linked routes. The model presets include Alibaba Cloud (Beijing), DeepSeek and Google Gemini. Choose the endpoint for your account region before entering credentials.
+In **Admin → Providers → Add provider**, pick a provider, enter a key and choose **Save and discover**. Select a saved connection to refresh its catalog. **Linked** shows routes. Switching a route off preserves its public ID and prices.
 
-| Connection | Actions |
+| Connection | Discovery |
 | --- | --- |
-| Model | Discover models or enter a model ID. Create a public model or link an existing one. |
-| Tool / Agent | Reuse an HTTP base URL and credentials across operations. Set each operation's path separately. |
-| MCP | Save the full server URL. Test sends an MCP initialize request. Add MCP reuses the server and its credentials. |
+| Models | Compatible model list plus Google's native catalog. Enter a Beijing workspace ID for Alibaba Cloud's native catalog and MCP tools. |
+| HTTP API | Static OpenAPI paths at the base URL or its `/openapi.json`. Configure dynamic paths and agents manually. |
+| MCP | Enter the full server URL. Enable individual tools from `tools/list` and submit just the arguments. |
+
+Discovery and presets do not confirm account access. DeepSeek OCR and text to speech are presets. Call image, video, speech, API and individual MCP tools through `POST /v1/tools/{slug}/invoke`. Send a multipart file and purpose for OCR, or the upstream JSON format for other services. Async calls return upstream job details. New tools default to zero user price. Review pricing and App permissions before granting access because providers may charge for calls.
 
 In both consoles, **Models** handles inference and **Capabilities** groups Tools, MCP servers and Agents. In **Capabilities → Add capability**, enter the full Tool, MCP server or Agent URL and an optional Bearer key, or choose an existing provider and a path. Saving creates the first route in the same transaction.
 

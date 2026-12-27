@@ -84,6 +84,11 @@ async function waitForHealth(url, timeoutMs = 15000) {
 function startStaticAndProxyServer() {
   const server = http.createServer(async (req, res) => {
     const reqUrl = req.url || '/'
+    if (reqUrl.startsWith('/fixture-provider/')) {
+      res.setHeader('Content-Type', 'application/json')
+      res.end(JSON.stringify({ data: [{ id: 'sample-chat' }, { id: 'sample-image' }, { id: 'sample-tts' }] }))
+      return
+    }
     if (
       reqUrl.startsWith('/api/') ||
       reqUrl.startsWith('/v1/') ||
@@ -218,25 +223,28 @@ async function run() {
     const addProvider = tabA.getByRole('button', { name: '添加供应商' })
     await addProvider.click()
     const dialog = tabA.getByRole('dialog')
-    const preset = dialog.getByRole('combobox').first()
-    await preset.filter({ hasText: '自定义' }).waitFor()
-    await preset.click()
-    assert(await tabA.getByRole('option', { name: 'Anthropic' }).count() === 0, 'Retired preset is still available')
-    await tabA.getByRole('option', { name: 'DeepSeek', exact: true }).click()
+    const pick = name => dialog.getByRole('button', { name, exact: true }).click()
     const endpoint = dialog.getByPlaceholder('https://api.example.com')
-    assert(await endpoint.inputValue() === 'https://api.deepseek.com', 'Preset endpoint missing')
+    assert(await dialog.getByRole('button', { name: 'Anthropic' }).count() === 0, 'Retired preset is still available')
+    await pick('DeepSeek')
     await dialog.locator('input[type=password]').fill('fixture')
-    await preset.click()
-    await tabA.getByRole('option', { name: '自定义' }).click()
+    await pick('返回')
+    await pick('自定义模型')
     assert(!(await endpoint.inputValue()) && !(await dialog.locator('input[type=password]').inputValue()), 'Custom form retained provider data')
-    await preset.click()
-    await tabA.getByRole('option', { name: 'DeepSeek', exact: true }).click()
-    await dialog.getByRole('button', { name: '取消' }).click()
-    await addProvider.click()
-    await preset.filter({ hasText: '自定义' }).waitFor()
-    assert(!(await endpoint.inputValue()), 'Reopened form retained provider data')
+    await dialog.getByPlaceholder('my-provider').fill('fixture-provider')
+    await dialog.locator('input[type=text]').first().fill('Fixture Catalog')
+    await endpoint.fill(BASE_URL + '/fixture-provider')
+    await pick('保存并探测')
+    const modelSwitch = dialog.getByRole('switch', { name: 'sample-chat' })
+    await modelSwitch.waitFor()
+    for (const state of ['true', 'false', 'true']) {
+      await modelSwitch.click()
+      await dialog.locator('[role=switch][aria-checked=' + state + '][aria-label="sample-chat"]:not(:disabled)').waitFor()
+    }
+    await pick('图像')
+    assert(await modelSwitch.count() === 0, 'Category filter ignored')
+    await dialog.getByRole('switch', { name: 'sample-image' }).waitFor()
     await tabA.keyboard.press('Escape')
-
     await dialog.waitFor({ state: 'hidden' })
     for (const [name, url] of [
       ['阿里云百炼', 'https://dashscope.aliyuncs.com/compatible-mode/v1'],
@@ -244,8 +252,7 @@ async function run() {
       ['Google Gemini', 'https://generativelanguage.googleapis.com/v1beta/openai'],
     ]) {
       await addProvider.click()
-      await preset.click()
-      await tabA.getByRole('option', { name, exact: true }).click()
+      await pick(name)
       assert(await endpoint.inputValue() === url, 'Incorrect model endpoint')
       await dialog.getByRole('button', { name: '保存供应商' }).click()
       await dialog.waitFor({ state: 'hidden' })
