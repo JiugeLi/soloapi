@@ -15,6 +15,7 @@ const navGroups = computed(() => [
     { label: t('portalDashboard'), to: '/', icon: 'i-lucide-layout-dashboard' },
     { label: t('portalKeys'), to: '/portal/keys', icon: 'i-lucide-key-round' },
     { label: t('portalModels'), to: '/portal/models', icon: 'i-lucide-book-open' },
+    { label: t('navCapabilities'), to: '/portal/capabilities', icon: 'i-lucide-blocks' },
     { label: t('portalLogs'), to: '/portal/logs', icon: 'i-lucide-scroll-text' },
   ],
   [

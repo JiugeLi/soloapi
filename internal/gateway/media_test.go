@@ -827,3 +827,73 @@ func TestMessagesUpgradePreservesOnlySupportedRoutes(t *testing.T) {
 		t.Fatal("retired route re-enabled")
 	}
 }
+
+func TestSplitCatalogAndInvocation(t *testing.T) {
+	env, _ := setupMediaGatewayEnv(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/lookup":
+			if r.Method != "GET" || r.URL.Query().Get("q") != "a & b" || r.URL.Query().Get("n") != "10000000000000001" || r.Header.Get("Mcp-Session-Id") != "" || r.Header.Get("X-SoloAPI-Signature") == "" {
+				t.Error("invalid GET tool request")
+			}
+		case "/stream":
+			if r.Method != "POST" || r.Header.Get("Mcp-Session-Id") != "test-session" || r.Header.Get("Mcp-Protocol-Version") != "test-version" || !strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+				t.Error("MCP negotiation failed")
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, "data: {}\n\n")
+		default:
+			t.Error("unexpected route")
+		}
+	}))
+	defer upstream.Close()
+	prov := createProvider(t, env, "split", "http", upstream.URL, "")
+	tool := createCapability(t, env, map[string]any{"kind": "tool", "name": "Lookup", "slug": "lookup"})
+	createRoute(t, env, tool, prov, "", "/lookup", 10)
+	mcp := createCapability(t, env, map[string]any{"kind": "mcp", "name": "Stream", "slug": "stream"})
+	createRoute(t, env, mcp, prov, "", "/stream", 10)
+	model := createCapability(t, env, map[string]any{"kind": "model", "name": "Model", "slug": "model-only"})
+	createRoute(t, env, model, prov, "model-only", "", 10)
+	for _, prefix := range []string{"/api/v1/", "/api/v1/portal/"} {
+		for _, kind := range []string{"model", "non_model"} {
+			rec := reqJSON(t, env.handler, "GET", prefix+"capabilities?kind="+kind, env.sessToken, nil, nil)
+			if rec.Code != 200 || strings.Contains(rec.Body.String(), "model-only") != (kind == "model") || strings.Contains(rec.Body.String(), "lookup") != (kind == "non_model") {
+				t.Fatalf("mixed catalog %s%s status %d", prefix, kind, rec.Code)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		id, method string
+		ok         bool
+	}{{tool, "TRACE", false}, {model, "GET", false}, {tool, "GET", true}} {
+		rec := reqJSON(t, env.handler, "PATCH", "/api/v1/capabilities/"+tc.id, env.sessToken, nil, map[string]any{"http_method": tc.method})
+		if (rec.Code == 200) != tc.ok {
+			t.Fatalf("method %s: %d", tc.method, rec.Code)
+		}
+	}
+	for _, slug := range []string{"lookup", "stream"} {
+		rec := reqJSON(t, env.handler, "POST", "/v1/images/generations", env.apiKey, nil, map[string]any{"model": slug, "prompt": "x"})
+		if rec.Code != 404 {
+			t.Fatalf("media endpoint accepted %s: %d", slug, rec.Code)
+		}
+	}
+	hdr := map[string]string{"Mcp-Session-Id": "test-session", "Mcp-Protocol-Version": "test-version"}
+	for _, tc := range []struct {
+		path   string
+		body   any
+		status int
+	}{
+		{"/v1/tools/lookup/invoke", map[string]any{"q": "a & b", "n": int64(10000000000000001)}, 200},
+		{"/v1/tools/lookup/invoke", map[string]any{"q": []string{"bad"}}, 400},
+		{"/v1/mcp/stream", map[string]any{"input": "invalid"}, 400},
+		{"/v1/mcp/stream", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, 200},
+	} {
+		rec := reqJSON(t, env.handler, "POST", tc.path, env.apiKey, hdr, tc.body)
+		if rec.Code != tc.status {
+			t.Fatalf("%s: got %d expected %d", tc.path, rec.Code, tc.status)
+		}
+		if tc.path == "/v1/mcp/stream" && tc.status == 200 && (!rec.Flushed || rec.Body.String() != "data: {}\n\n") {
+			t.Error("MCP event not flushed")
+		}
+	}
+}

@@ -75,7 +75,7 @@ async function load() {
   ])
   capabilities.value = cRes.capabilities || []
   routes.value = (rRes.routes || []).filter(r => r.capability_kind === 'model')
-  providers.value = pRes.providers || []
+  providers.value = (pRes.providers || []).filter(p => p.protocol.startsWith('openai'))
   const mMap: Record<string, any> = {}
   for (const m of (mRes.metrics || [])) {
     mMap[m.route_id] = m

@@ -123,7 +123,7 @@ func (h *Handler) handleCreateVideo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	target, err := h.store.ResolveRoutes(r.Context(), p.WorkspaceID, p.AppID, "", modelSlug)
+	target, err := h.store.ResolveRoutes(r.Context(), p.WorkspaceID, p.AppID, "media", modelSlug)
 	if err != nil {
 		h.writeCapabilityError(w, err)
 		return

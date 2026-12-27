@@ -54,11 +54,12 @@ onMounted(async () => {
         <div class="my-3 text-4xl sm:text-5xl tracking-tight font-semibold tabular-nums wrap-anywhere">{{ formatNanoUSD(wallet.available_nano_usd) }}</div>
         <div class="text-sm text-stone-200">{{ isZh ? '冻结' : 'Reserved' }} {{ formatNanoUSD(wallet.reserved_nano_usd) }}</div>
       </div>
-      <div class="grid sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 border border-slate-200 bg-white rounded-2xl overflow-hidden">
+      <div class="grid sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 border border-slate-200 bg-white rounded-2xl overflow-hidden">
         <NuxtLink
           v-for="item in [
             { to: '/portal/keys', icon: 'i-lucide-key-round', title: isZh ? 'API 密钥' : 'API keys', count: apiKeys.length },
-            { to: '/portal/models', icon: 'i-lucide-layers', title: isZh ? '可用能力' : 'Capabilities', count: caps.length },
+            { to: '/portal/models', icon: 'i-lucide-layers', title: isZh ? '模型' : 'Models', count: caps.filter(c => c.kind === 'model').length },
+            { to: '/portal/capabilities', icon: 'i-lucide-blocks', title: isZh ? '能力' : 'Capabilities', count: caps.filter(c => c.kind !== 'model').length },
             { to: '/portal/logs', icon: 'i-lucide-activity', title: isZh ? '最近调用' : 'Recent calls', count: logs.length },
           ]"
           :key="item.to" :to="item.to"

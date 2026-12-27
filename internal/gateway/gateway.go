@@ -40,15 +40,6 @@ const (
 	taskActivityTTL = 30 * time.Minute
 )
 
-var nonBillableMCPMethods = map[string]bool{
-	"initialize":                true,
-	"notifications/initialized": true,
-	"ping":                      true,
-	"tools/list":                true,
-	"resources/list":            true,
-	"prompts/list":              true,
-}
-
 // Handler serves the unified /v1/* AI capability gateway and task budget endpoints.
 type Handler struct {
 	pool                 *pgxpool.Pool
@@ -474,7 +465,7 @@ func (h *Handler) handleInvokeKind(kind string) http.HandlerFunc {
 			return
 		}
 
-		// If unified /v1/capabilities/{slug}/invoke receives a model request, route via model dispatcher when JSON has messages.
+		// Keep the legacy unified endpoint compatible with Chat callers.
 		target, err := h.store.ResolveRoutes(r.Context(), p.WorkspaceID, p.AppID, kind, slug)
 		if err != nil {
 			h.writeCapabilityError(w, err)
@@ -501,7 +492,7 @@ func (h *Handler) handleInvokeKind(kind string) http.HandlerFunc {
 			return
 		}
 
-		h.dispatchNonModel(w, r, p, target, rawBody)
+		h.dispatchCapability(w, r, p, target, rawBody)
 	}
 }
 
@@ -959,147 +950,6 @@ func isUnsupportedResponsesEndpoint(resp *http.Response) bool {
 	default:
 		return false
 	}
-}
-
-func (h *Handler) dispatchNonModel(w http.ResponseWriter, r *http.Request, p auth.Principal, target capability.ResolvedTarget, rawBody []byte) {
-	start := time.Now()
-	reqID := requestIDFromRequest(r)
-
-	if !h.checkRateLimits(w, p, target) {
-		return
-	}
-
-	isBillable := true
-	if target.Capability.Kind == "mcp" {
-		var rpc struct {
-			Method string `json:"method"`
-		}
-		if json.Unmarshal(rawBody, &rpc) == nil && nonBillableMCPMethods[rpc.Method] {
-			isBillable = false
-		}
-	}
-
-	var minimumCharge int64
-	if isBillable {
-		minimumCharge = target.Capability.UnitPriceNanoUSD
-	}
-	taskID, err := h.validateTaskHeader(r.Context(), p, r.Header.Get("X-SoloAPI-Task-Id"), minimumCharge)
-	if err != nil {
-		writeTaskError(w, err)
-		return
-	}
-	hasTask := taskID != uuid.Nil
-
-	var hold billing.WalletHold
-	effCap := target.Capability
-	if isBillable && !hasTask && target.Capability.UnitPriceNanoUSD > 0 {
-		pinned := snapshotForCapability(target.Capability)
-		hold, err = h.ledger.Reserve(r.Context(), billing.ReserveInput{
-			APIKeyID:       p.APIKeyID,
-			WorkspaceID:    p.WorkspaceID,
-			AppID:          p.AppID,
-			UserID:         p.UserID,
-			HoldType:       billing.HoldRequest,
-			AmountNanoUSD:  target.Capability.UnitPriceNanoUSD,
-			IdempotencyKey: requestReserveIdempotencyKey(r, p),
-			PinnedPricing:  &pinned,
-		})
-		if err != nil {
-			if !writeReserveBudgetError(w, err) {
-				httpx.WriteError(w, http.StatusInternalServerError, "reserve_failed", err.Error())
-			}
-			return
-		}
-		effCap = applyPinnedPricing(effCap, hold.PinnedPricing)
-		stopLease := h.ledger.KeepRequestHoldAlive(r.Context(), hold.ID)
-		defer stopLease()
-	}
-
-	var (
-		resp     *http.Response
-		usedCand capability.RouteCandidate
-		lastErr  error
-	)
-	for _, cand := range target.Candidates {
-		targetURL := cand.BaseURL + ensureLeadingSlash(cand.UpstreamPath)
-		req, reqErr := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL, bytes.NewReader(rawBody))
-		if reqErr != nil {
-			lastErr = reqErr
-			continue
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-SoloAPI-Request-Id", reqID)
-		if key := cand.PrimaryAPIKey(); key != "" {
-			req.Header.Set("Authorization", "Bearer "+key)
-		}
-		if target.Capability.Kind == "tool" || target.Capability.Kind == "agent" {
-			ts := strconv.FormatInt(time.Now().Unix(), 10)
-			req.Header.Set("X-SoloAPI-Timestamp", ts)
-			req.Header.Set("X-SoloAPI-Signature", signPayload(h.signingSecret, ts, rawBody))
-		}
-		if sid := r.Header.Get("Mcp-Session-Id"); sid != "" {
-			req.Header.Set("Mcp-Session-Id", sid)
-		}
-
-		upResp, doErr := h.client.Do(req)
-		if doErr != nil {
-			lastErr = doErr
-			h.store.MarkProviderCooldown(context.Background(), cand.ProviderID, defaultCooldownDuration)
-			continue
-		}
-		if upResp.StatusCode >= 500 {
-			_, _ = io.Copy(io.Discard, io.LimitReader(upResp.Body, 4096))
-			_ = upResp.Body.Close()
-			lastErr = fmt.Errorf("upstream %s returned HTTP %d", cand.ProviderSlug, upResp.StatusCode)
-			h.store.MarkProviderCooldown(context.Background(), cand.ProviderID, defaultCooldownDuration)
-			continue
-		}
-		resp = upResp
-		usedCand = cand
-		break
-	}
-
-	if resp == nil {
-		if hold.ID != uuid.Nil {
-			h.releaseRequestHold(reqID, hold.ID)
-		}
-		msg := "all upstream providers failed"
-		if lastErr != nil {
-			msg = lastErr.Error()
-		}
-		h.enqueueLog(p, reqID, taskID, effCap, usedCand.ProviderSlug, http.StatusBadGateway, start, 0, 0, 0, 0, 0, 0, true, msg)
-		httpx.WriteError(w, http.StatusBadGateway, "upstream_error", msg)
-		return
-	}
-	defer resp.Body.Close()
-
-	ttfbMS := int(time.Since(start).Milliseconds())
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-	if err != nil {
-		if hold.ID != uuid.Nil {
-			h.releaseRequestHold(reqID, hold.ID)
-		}
-		httpx.WriteError(w, http.StatusBadGateway, "upstream_read_error", err.Error())
-		return
-	}
-
-	w.Header().Set("X-Request-Id", reqID)
-	charge, undercollected, err := h.finalizeBillingAndLog(p, reqID, taskID, hold.ID, effCap, usedCand, protocol.Protocol(effCap.Kind), resp.StatusCode, start, ttfbMS, protocol.Usage{}, isBillable, nil, nil)
-	if err != nil {
-		writeGatewayResultError(w, err)
-		return
-	}
-	setChargeHeaders(w, charge, undercollected)
-
-	if ct := resp.Header.Get("Content-Type"); ct != "" {
-		w.Header().Set("Content-Type", ct)
-	}
-	if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
-		w.Header().Set("Mcp-Session-Id", sid)
-	}
-	w.WriteHeader(resp.StatusCode)
-	_, _ = w.Write(respBytes)
-
 }
 
 // CalcTokenAmountNanoUSD computes total token charge/cost using cache-read/cache-write

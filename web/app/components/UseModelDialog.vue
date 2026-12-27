@@ -2,7 +2,6 @@
 export interface UseModelOption {
   slug: string
   name?: string
-  kind?: string
 }
 
 export interface UseKeyOption {
@@ -18,14 +17,12 @@ type CodeLang = 'python' | 'nodejs' | 'curl'
 const props = withDefaults(defineProps<{
   open: boolean
   modelId?: string
-  kind?: string
   models?: UseModelOption[]
   keys?: UseKeyOption[]
   selectedKeyId?: string
   initialRawKey?: string
 }>(), {
   modelId: '',
-  kind: 'model',
   models: () => [],
   keys: () => [],
   selectedKeyId: '',
@@ -51,8 +48,8 @@ const activeModelObj = computed(() => {
 })
 
 const activeSlug = computed(() => activeModelObj.value?.slug || currentModelSlug.value || props.modelId || 'solo-auto')
-const activeKind = computed(() => activeModelObj.value?.kind || props.kind || 'model')
-const isModel = computed(() => activeKind.value === 'model')
+
+
 
 const selectedKeyObj = computed(() => props.keys.find(k => k.id === activeKeyId.value))
 const effectiveRawKey = computed(() => {
@@ -118,13 +115,6 @@ const codeBlock = computed(() => {
   const key = effectiveRawKey.value || 'sk-solo-YOUR_API_KEY'
   const v1 = gatewayV1.value
   const model = activeSlug.value
-
-  if (!isModel.value) {
-    return `curl "${v1}/capabilities/${model}/invoke" \\
-  -H "Authorization: Bearer ${key}" \\
-  -H "Content-Type: application/json" \\
-  -d '{"query":"Hello from SoloAPI"}'`
-  }
 
   if (protocol.value === 'responses') {
     if (codeLang.value === 'python') {
@@ -203,7 +193,7 @@ async function copyField(text: string, field: string) {
   >
     <template #body>
       <div class="space-y-4">
-        <div v-if="isModel" class="grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-1">
+        <div class="grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-1">
           <button
             v-for="item in ([
               { id: 'responses', label: 'Responses API' },
@@ -295,7 +285,7 @@ async function copyField(text: string, field: string) {
         <div class="space-y-2 pt-1">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <span class="text-xs font-semibold text-slate-700">{{ isZh ? '接入代码示例' : 'Code Example' }}</span>
-            <div v-if="isModel" class="flex gap-1 rounded-md bg-slate-100 p-0.5">
+            <div class="flex gap-1 rounded-md bg-slate-100 p-0.5">
               <button
                 v-for="lang in ([
                   { id: 'python', label: 'Python' },

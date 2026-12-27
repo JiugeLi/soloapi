@@ -31,7 +31,8 @@ This file applies to the whole repository, regardless of the coding tool. Start 
 - **No Cloud Lock-in**: SoloAPI Core must run natively on Linux/Docker + PostgreSQL with zero cloud-provider runtime dependencies. Cloudflare Workers deployment (`internal/deploy`) is strictly an optional outbound target for publishing user Apps.
 - **Capabilities & Boundaries**:
   - Text generation uses only Responses and Chat Completions. Keep gateway routes, probes, streaming adapters and both consoles aligned. Never fall back from a retired Messages route to Chat.
-  - Core supports `model`, `tool`, `mcp`, `agent`.
+  - Keep model inference separate from Tool, MCP and Agent invocation. Public invocations use POST. Only workspace configuration may select a Tool's upstream HTTP method.
+  - Legacy media routes may use `kind=tool` with an upstream model. Preserve media pricing units and test image, audio and video routes when changing catalog or route validation.
   - **Skill** is deferred (not implemented yet).
   - **Workflow** is managed by each App; SoloAPI Core only provides `task` budget holds and `X-SoloAPI-Task-Id` cost attribution.
   - Intelligent model routing is named **`solo-auto`**. **`SoloMux`** is the Workspace user portal (default built-in App per Workspace).

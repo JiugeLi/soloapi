@@ -236,7 +236,7 @@ func (h *Handler) dispatchImageRequest(
 		return
 	}
 
-	target, err := h.store.ResolveRoutes(r.Context(), p.WorkspaceID, p.AppID, "", modelSlug)
+	target, err := h.store.ResolveRoutes(r.Context(), p.WorkspaceID, p.AppID, "media", modelSlug)
 	if err != nil {
 		h.writeCapabilityError(w, err)
 		return
@@ -356,7 +356,7 @@ func (h *Handler) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	target, err := h.store.ResolveRoutes(r.Context(), p.WorkspaceID, p.AppID, "", modelSlug)
+	target, err := h.store.ResolveRoutes(r.Context(), p.WorkspaceID, p.AppID, "media", modelSlug)
 	if err != nil {
 		h.writeCapabilityError(w, err)
 		return
@@ -494,7 +494,7 @@ func (h *Handler) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	target, err := h.store.ResolveRoutes(r.Context(), p.WorkspaceID, p.AppID, "", modelSlug)
+	target, err := h.store.ResolveRoutes(r.Context(), p.WorkspaceID, p.AppID, "media", modelSlug)
 	if err != nil {
 		h.writeCapabilityError(w, err)
 		return

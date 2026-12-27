@@ -697,6 +697,7 @@ func (s *Store) handleUpdateCapability(authSvc *auth.Service) http.HandlerFunc {
 			OutputPriceNanoUSD     *int64  `json:"output_price_nano_usd"`
 			CacheReadPriceNanoUSD  *int64  `json:"cache_read_price_nano_usd"`
 			CacheWritePriceNanoUSD *int64  `json:"cache_write_price_nano_usd"`
+			HTTPMethod             *string `json:"http_method"`
 			UnitPriceNanoUSD       *int64  `json:"unit_price_nano_usd"`
 			ProcurementNanoUSD     *int64  `json:"procurement_nano_usd"`
 			RoutingStrategy        *string `json:"routing_strategy"`
@@ -716,6 +717,7 @@ func (s *Store) handleUpdateCapability(authSvc *auth.Service) http.HandlerFunc {
 		_, setTiers := rawMap["solo_auto_tiers"]
 
 		item, err := s.UpdateCapability(r.Context(), wsID, capID, UpdateCapabilityInput{
+			HTTPMethod:             body.HTTPMethod,
 			Slug:                   body.Slug,
 			Name:                   body.Name,
 			Description:            body.Description,
@@ -754,6 +756,7 @@ func (s *Store) handlePortalCapabilities(w http.ResponseWriter, r *http.Request)
 		LEFT JOIN app_capability_bindings b ON b.capability_id = c.id AND b.app_id = $2
 		WHERE c.workspace_id = $1
 		  AND c.is_enabled = true
+          AND ($3::text='' OR c.kind=$3 OR ($3='non_model' AND c.kind IN ('tool','mcp','agent')))
 		  AND COALESCE(b.is_allowed, true) = true
 		  AND EXISTS (
 			SELECT 1 FROM capability_routes r
@@ -761,7 +764,7 @@ func (s *Store) handlePortalCapabilities(w http.ResponseWriter, r *http.Request)
 			WHERE r.capability_id = c.id AND r.is_enabled = true AND pv.is_enabled = true
 		  )
 		ORDER BY c.kind ASC, c.solo_auto_tier ASC NULLS LAST, c.slug ASC
-	`, p.WorkspaceID, p.AppID)
+	`, p.WorkspaceID, p.AppID, r.URL.Query().Get("kind"))
 	if err != nil {
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
 		return

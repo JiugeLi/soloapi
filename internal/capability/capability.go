@@ -458,6 +458,16 @@ func (s *Store) CreateCapability(ctx context.Context, in CreateCapabilityInput) 
 			in.PricingUnit = "request"
 		}
 	}
+	if value, ok := in.Metadata["http_method"]; ok {
+		if kind != "tool" {
+			return Capability{}, errors.New("http_method is only supported for tools")
+		}
+		method, err := ToolMethod(value)
+		if err != nil {
+			return Capability{}, err
+		}
+		in.Metadata["http_method"] = method
+	}
 	metaBytes := []byte("{}")
 	if len(in.Metadata) > 0 {
 		b, err := json.Marshal(in.Metadata)
@@ -507,7 +517,7 @@ func (s *Store) ListCapabilities(ctx context.Context, workspaceID uuid.UUID, kin
 			input_price_nano_usd, output_price_nano_usd, cache_read_price_nano_usd, cache_write_price_nano_usd,
 			unit_price_nano_usd, procurement_nano_usd, routing_strategy, solo_auto_tier, solo_auto_tiers, is_enabled, metadata, created_at
 		FROM capabilities
-		WHERE workspace_id = $1 AND ($2::text IS NULL OR kind = $2)
+		WHERE workspace_id = $1 AND ($2::text IS NULL OR kind = $2 OR ($2='non_model' AND kind IN ('tool','mcp','agent')))
 		ORDER BY kind ASC, slug ASC
 	`, workspaceID, kindPtr)
 	if err != nil {
@@ -562,6 +572,15 @@ func (s *Store) CreateRouteWithOptions(ctx context.Context, in CreateRouteInput)
 	}
 	if !IsValidUpstreamProtocol(upProto) {
 		return uuid.Nil, errors.New("invalid upstream_protocol")
+	}
+	if upProto != "auto" {
+		var kind string
+		if err := s.pool.QueryRow(ctx, "SELECT kind FROM capabilities WHERE id=$1", in.CapabilityID).Scan(&kind); err != nil {
+			return uuid.Nil, err
+		}
+		if kind != "model" {
+			return uuid.Nil, errors.New("text protocols require a model route")
+		}
 	}
 	id := uuid.New()
 	_, err := s.pool.Exec(ctx, `
@@ -641,7 +660,9 @@ func (s *Store) UpdateRoute(ctx context.Context, workspaceID, routeID uuid.UUID,
 			capability_id = COALESCE($13, r.capability_id)
 		FROM capabilities c
 		WHERE r.id = $1 AND r.capability_id = c.id AND c.workspace_id = $2
-	`, routeID, workspaceID, in.UpstreamModel, in.UpstreamPath, in.UpstreamProtocol,
+          AND ($13::uuid IS NULL OR EXISTS (SELECT 1 FROM capabilities dest WHERE dest.id=$13 AND dest.kind=c.kind AND dest.workspace_id=$2))
+          AND (c.kind='model' OR $5 IS NULL OR $5='auto')
+		`, routeID, workspaceID, in.UpstreamModel, in.UpstreamPath, in.UpstreamProtocol,
 		in.ProcurementInputNanoUSD, in.ProcurementOutputNanoUSD,
 		in.ProcurementCacheReadNanoUSD, in.ProcurementCacheWriteNanoUSD,
 		in.Priority, in.Weight, in.IsEnabled, in.CapabilityID)
@@ -965,7 +986,11 @@ func (s *Store) loadTargetFromDB(ctx context.Context, workspaceID, appID uuid.UU
 		LEFT JOIN app_capability_bindings b ON b.capability_id = c.id AND b.app_id = $3
 		WHERE c.workspace_id = $1
 		  AND c.slug = $2
-		  AND ($4::text IS NULL OR c.kind = $4)
+		  AND ($4::text IS NULL OR c.kind = $4 OR ($4 = 'media' AND (
+            c.kind = 'model' OR (c.kind = 'tool' AND (c.pricing_unit IN ('image','second','minute')
+                OR EXISTS (SELECT 1 FROM capability_routes mr JOIN providers mp ON mp.id=mr.provider_id
+                           WHERE mr.capability_id=c.id AND mr.is_enabled AND mp.protocol IN ('openai','openai_chat','openai_responses'))))
+          )))
 		  AND c.is_enabled = true
 		ORDER BY c.created_at ASC
 		LIMIT 1
@@ -999,8 +1024,9 @@ func (s *Store) loadTargetFromDB(ctx context.Context, workspaceID, appID uuid.UU
 		  AND p.workspace_id = $2
 		  AND r.is_enabled = true
 		  AND p.is_enabled = true
+          AND (NOT $3::boolean OR p.protocol IN ('openai','openai_chat','openai_responses'))
 		ORDER BY r.priority ASC, r.weight DESC
-	`, c.ID, workspaceID)
+	`, c.ID, workspaceID, kind == "media" && c.Kind == "tool" && c.PricingUnit == "request")
 	if err != nil {
 		return ResolvedTarget{}, fmt.Errorf("load capability routes: %w", err)
 	}
@@ -1479,6 +1505,7 @@ func (s *Store) UpdateProvider(ctx context.Context, workspaceID, providerID uuid
 
 // UpdateCapabilityInput defines mutable capability pricing, routing tier, and status fields.
 type UpdateCapabilityInput struct {
+	HTTPMethod             *string
 	Slug                   *string
 	Name                   *string
 	Description            *string
@@ -1498,6 +1525,13 @@ type UpdateCapabilityInput struct {
 
 // UpdateCapability updates capability pricing, routing strategy, solo-auto tiers, and enable status.
 func (s *Store) UpdateCapability(ctx context.Context, workspaceID, capID uuid.UUID, in UpdateCapabilityInput) (Capability, error) {
+	if in.HTTPMethod != nil {
+		method, err := ToolMethod(*in.HTTPMethod)
+		if err != nil {
+			return Capability{}, err
+		}
+		in.HTTPMethod = &method
+	}
 	if in.RoutingStrategy != nil {
 		st := strings.ToLower(strings.TrimSpace(*in.RoutingStrategy))
 		if !IsValidRoutingStrategy(st) {
@@ -1528,6 +1562,7 @@ func (s *Store) UpdateCapability(ctx context.Context, workspaceID, capID uuid.UU
 	err := s.pool.QueryRow(ctx, `
 		UPDATE capabilities
 		SET
+			metadata = CASE WHEN $18::text IS NULL THEN metadata ELSE jsonb_set(metadata, '{http_method}', to_jsonb($18::text)) END,
 			slug = COALESCE(NULLIF(TRIM($17), ''), slug),
 			name = COALESCE(NULLIF(TRIM($3), ''), name),
 			description = COALESCE($4, description),
@@ -1542,14 +1577,14 @@ func (s *Store) UpdateCapability(ctx context.Context, workspaceID, capID uuid.UU
 			solo_auto_tiers = CASE WHEN $14::boolean THEN $15::int[] ELSE solo_auto_tiers END,
 			is_enabled = COALESCE($16, is_enabled),
 			updated_at = NOW()
-		WHERE id = $1 AND workspace_id = $2
+		WHERE id = $1 AND workspace_id = $2 AND ($18::text IS NULL OR kind='tool')
 		RETURNING id, workspace_id, kind, slug, name, description, pricing_unit,
 			input_price_nano_usd, output_price_nano_usd, cache_read_price_nano_usd, cache_write_price_nano_usd,
 			unit_price_nano_usd, procurement_nano_usd, routing_strategy, solo_auto_tier, solo_auto_tiers, is_enabled, metadata, created_at
 	`, capID, workspaceID, in.Name, in.Description,
 		in.InputPriceNanoUSD, in.OutputPriceNanoUSD, in.CacheReadPriceNanoUSD, in.CacheWritePriceNanoUSD,
 		in.UnitPriceNanoUSD, in.ProcurementNanoUSD, in.RoutingStrategy,
-		in.ClearSoloAutoTier, in.SoloAutoTier, setTiers, tiersArr, in.IsEnabled, in.Slug,
+		in.ClearSoloAutoTier, in.SoloAutoTier, setTiers, tiersArr, in.IsEnabled, in.Slug, in.HTTPMethod,
 	).Scan(
 		&c.ID, &c.WorkspaceID, &c.Kind, &c.Slug, &c.Name, &c.Description,
 		&c.PricingUnit, &c.InputPriceNanoUSD, &c.OutputPriceNanoUSD, &c.CacheReadPriceNanoUSD, &c.CacheWritePriceNanoUSD,

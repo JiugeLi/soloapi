@@ -31,17 +31,17 @@ const initialRawKey = ref('')
 async function load() {
   const [kRes, cRes] = await Promise.all([
     api<{ api_keys: any[] }>('/api/v1/api-keys'),
-    api<{ capabilities: any[]; has_solo_auto: boolean }>('/api/v1/portal/capabilities').catch(() => ({ capabilities: [], has_solo_auto: false })),
+    api<{ capabilities: any[]; has_solo_auto: boolean }>('/api/v1/portal/capabilities?kind=model').catch(() => ({ capabilities: [], has_solo_auto: false })),
   ])
   apiKeys.value = kRes.api_keys || []
 
   const list: UseModelOption[] = []
   if (cRes.has_solo_auto) {
-    list.push({ slug: 'solo-auto', name: isZh.value ? '智能路由推荐' : 'Smart Router', kind: 'model' })
+    list.push({ slug: 'solo-auto', name: isZh.value ? '智能路由推荐' : 'Smart Router' })
   }
   for (const c of (cRes.capabilities || [])) {
     if (c.kind === 'model') {
-      list.push({ slug: c.slug, name: c.name, kind: c.kind })
+      list.push({ slug: c.slug, name: c.name })
     }
   }
   portalModels.value = list
@@ -199,7 +199,7 @@ async function revokeKey(id: string) {
         <UInput v-model="form.name" :placeholder="isZh ? '备注名称（如 prod-app）' : 'Key name'" required />
         <UInput v-model.number="form.rpm_limit" type="number" :placeholder="isZh ? 'RPM 限流（可选）' : 'RPM Limit (opt)'" />
         <UInput v-model.number="form.daily_usd" type="number" min="0" step="0.01" :placeholder="isZh ? '日限额 USD（可选）' : 'Daily Limit USD (opt)'" />
-        <UInput v-model="form.allowed_models" :placeholder="isZh ? '允许的模型（逗号分隔）' : 'Allowed models (comma-separated, opt)'" />
+        <UInput v-model="form.allowed_models" :placeholder="isZh ? '模型或能力 ID（逗号分隔）' : 'Model or capability IDs (comma-separated)'" />
         <UInput v-model="form.expires_at" type="datetime-local" :title="isZh ? '过期时间（可选）' : 'Expires at (optional)'" />
         <UButton type="submit" icon="i-lucide-plus">{{ isZh ? '生成密钥' : 'Create Key' }}</UButton>
       </form>
@@ -231,7 +231,7 @@ async function revokeKey(id: string) {
               <td class="px-4 py-3 text-xs text-slate-500 space-y-1">
                 <div>RPM: {{ k.rpm_limit || '∞' }} · Daily: {{ k.daily_limit_nano_usd == null ? '∞' : formatNanoUSD(k.daily_limit_nano_usd) }}</div>
                 <div v-if="k.allowed_models?.length" class="font-mono text-[11px] text-slate-600">
-                  {{ isZh ? '模型白名单' : 'Models' }}: {{ k.allowed_models.join(', ') }}
+                  {{ isZh ? '允许的 ID' : 'Allowed IDs' }}: {{ k.allowed_models.join(', ') }}
                 </div>
               </td>
               <td class="px-4 py-3 text-xs text-slate-400 space-y-0.5">

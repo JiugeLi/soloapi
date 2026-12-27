@@ -237,11 +237,47 @@ async function run() {
     assert(!(await endpoint.inputValue()), 'Reopened form retained provider data')
     await tabA.keyboard.press('Escape')
 
+    // Create and bind a Tool without contacting an external service.
+    const fixtureStatus = await tabA.evaluate(async () => (await fetch('/api/v1/providers', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem('soloapi_session_token')}` },
+      body: JSON.stringify({ protocol: 'http', slug: 'fixture-http', name: 'Fixture HTTP', base_url: 'https://example.invalid' }),
+    })).status)
+    assert(fixtureStatus === 201, 'Fixture provider creation failed')
+    await tabA.goto(`${BASE_URL}/admin/capabilities`, { waitUntil: 'networkidle' })
+    await tabA.getByRole('button', { name: '添加能力' }).click()
+    await dialog.getByRole('button', { name: 'MCP' }).click()
+    assert(await dialog.getByRole('combobox').count() === 0, 'MCP must not offer HTTP methods')
+    await dialog.getByRole('button', { name: 'Tool' }).click()
+    await dialog.getByRole('combobox').click()
+    await tabA.getByRole('option', { name: 'GET', exact: true }).click()
+    await dialog.getByPlaceholder('web.search').fill('fixture.lookup')
+    await dialog.getByRole('button', { name: '保存' }).click()
+    await dialog.getByPlaceholder('/search').fill('/lookup')
+    await dialog.getByRole('button', { name: '添加路由' }).click()
+    await dialog.getByText('Fixture HTTP /lookup').waitFor()
+    await tabA.keyboard.press('Escape')
+    await tabA.getByText('Tool · GET').waitFor()
+    await dialog.waitFor({ state: 'hidden' })
+    await tabA.getByRole('button', { name: '编辑', exact: true }).click()
+    await dialog.getByRole('combobox').filter({ hasText: 'GET' }).waitFor()
+    await dialog.getByRole('button', { name: '保存' }).click()
+    await dialog.waitFor({ state: 'hidden' })
+    await tabA.goto(`${BASE_URL}/portal/capabilities`, { waitUntil: 'networkidle' })
+    await tabA.getByRole('button', { name: '调用', exact: true }).first().click()
+    await dialog.getByText('/v1/tools/fixture.lookup/invoke', { exact: false }).waitFor()
+    await tabA.keyboard.press('Escape')
+    for (const page of ['admin', 'portal']) {
+      await tabA.goto(`${BASE_URL}/${page}/models`, { waitUntil: 'networkidle' })
+      assert(await tabA.getByText('fixture.lookup').count() === 0, 'Tool leaked into models')
+    }
+
     // 2. Visit every admin screen at 1440px, checking layout overflow & headings
     const adminRoutes = [
       '/admin',
       '/admin/providers',
       '/admin/models',
+      '/admin/capabilities',
       '/admin/router',
       '/admin/logs',
       '/admin/workspaces',
@@ -286,6 +322,7 @@ async function run() {
       '/',
       '/portal/keys',
       '/portal/models',
+      '/portal/capabilities',
       '/portal/credits',
       '/portal/logs',
       '/portal/redeem',
@@ -307,8 +344,11 @@ async function run() {
     await tabA.click('[data-testid="mobile-menu-btn"]')
     await tabA.waitForTimeout(200)
     await tabA.keyboard.press('Escape')
-    await tabA.goto(`${BASE_URL}/portal/keys`, { waitUntil: 'networkidle' })
-    await tabA.waitForSelector('h1')
+    for (const route of ['/admin/capabilities', '/portal/capabilities', '/portal/keys']) {
+      await tabA.goto(`${BASE_URL}${route}`, { waitUntil: 'networkidle' })
+      await tabA.waitForSelector('h1')
+      assert(await tabA.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 2), `Mobile overflow on ${route}`)
+    }
     await tabA.setViewportSize({ width: 1440, height: 900 })
 
     // 6. TEN-01e: Two-tab workspace isolation (Tab A switches to ws-two; Tab B stays on default across reload)

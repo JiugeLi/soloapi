@@ -26,6 +26,7 @@ const navGroups = computed(() => {
       { label: t('navOverview'), to: '/admin', icon: 'i-lucide-layout-dashboard', show: hasPermission(user.value, 'analytics:read') },
       { label: t('navProviders'), to: '/admin/providers', icon: 'i-lucide-boxes', show: hasPermission(user.value, 'providers:manage') },
       { label: t('navModels'), to: '/admin/models', icon: 'i-lucide-layers', show: hasPermission(user.value, 'providers:manage') },
+      { label: t('navCapabilities'), to: '/admin/capabilities', icon: 'i-lucide-blocks', show: hasPermission(user.value, 'providers:manage') },
       { label: t('navRouter'), to: '/admin/router', icon: 'i-lucide-route', show: hasPermission(user.value, 'providers:manage') },
       { label: t('navLogs'), to: '/admin/logs', icon: 'i-lucide-clock', show: hasPermission(user.value, 'analytics:read') },
     ],

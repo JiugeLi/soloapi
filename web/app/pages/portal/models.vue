@@ -15,11 +15,10 @@ const copiedSlug = ref('')
 // UseModelDialog state
 const useOpen = ref(false)
 const activeSlug = ref('solo-auto')
-const activeKind = ref('model')
 
 onMounted(async () => {
   const [cRes, kRes] = await Promise.all([
-    api<{ capabilities: any[]; has_solo_auto: boolean }>('/api/v1/portal/capabilities'),
+    api<{ capabilities: any[]; has_solo_auto: boolean }>('/api/v1/portal/capabilities?kind=model'),
     api<{ api_keys: any[] }>('/api/v1/api-keys').catch(() => ({ api_keys: [] })),
   ])
   caps.value = cRes.capabilities || []
@@ -38,12 +37,12 @@ const keyOptions = computed<UseKeyOption[]>(() =>
 )
 
 const modelOptions = computed(() => {
-  const list: Array<{ slug: string; name?: string; kind?: string }> = []
+  const list: Array<{ slug: string; name?: string }> = []
   if (hasSoloAuto.value) {
-    list.push({ slug: 'solo-auto', name: isZh.value ? '智能路由推荐' : 'Smart Router', kind: 'model' })
+    list.push({ slug: 'solo-auto', name: isZh.value ? '智能路由推荐' : 'Smart Router' })
   }
   for (const c of caps.value) {
-    list.push({ slug: c.slug, name: c.name, kind: c.kind })
+    list.push({ slug: c.slug, name: c.name })
   }
   return list
 })
@@ -54,9 +53,8 @@ const filtered = computed(() => {
   return caps.value.filter(c => c.slug.toLowerCase().includes(q) || c.name.toLowerCase().includes(q))
 })
 
-function openUse(slug: string, kind = 'model') {
+function openUse(slug: string) {
   activeSlug.value = slug
-  activeKind.value = kind
   useOpen.value = true
 }
 
@@ -78,7 +76,7 @@ async function copySlug(slug: string) {
     <!-- Header -->
     <div class="flex flex-wrap items-center justify-between gap-4">
       <div>
-        <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '模型与能力' : 'Models & Capabilities' }}</h1>
+        <h1 class="text-xl font-semibold text-slate-900">{{ isZh ? '模型' : 'Models' }}</h1>
       </div>
       <UInput v-model="searchQuery" icon="i-lucide-search" :placeholder="isZh ? '搜索模型名称...' : 'Search models...'" class="w-64" />
     </div>
@@ -101,7 +99,7 @@ async function copySlug(slug: string) {
             </div>
           </div>
         </div>
-        <UButton size="sm" icon="i-lucide-code-2" @click="openUse('solo-auto', 'model')">
+        <UButton size="sm" icon="i-lucide-code-2" @click="openUse('solo-auto')">
           {{ isZh ? '使用 / 接入' : 'Use Model' }}
         </UButton>
       </div>
@@ -131,12 +129,10 @@ async function copySlug(slug: string) {
               </div>
               <div v-if="c.name && c.name !== c.slug" class="text-xs text-slate-500 mt-0.5 truncate">{{ c.name }}</div>
             </div>
-            <UBadge size="xs" color="neutral" variant="subtle" class="shrink-0 uppercase">{{ c.kind }}</UBadge>
           </div>
 
           <!-- Pricing Box -->
           <div class="mt-4 rounded-xl bg-slate-50/90 border border-slate-100 px-3 py-2.5 text-xs">
-            <template v-if="c.kind === 'model'">
               <div class="grid grid-cols-2 gap-x-3 gap-y-1.5">
                 <div class="flex items-center justify-between">
                   <span class="text-slate-500">{{ isZh ? '输入' : 'Input' }}</span>
@@ -157,28 +153,22 @@ async function copySlug(slug: string) {
                   </div>
                 </template>
               </div>
-            </template>
-            <div v-else class="flex items-center justify-between">
-              <span class="text-slate-500">{{ isZh ? '按次计费' : 'Unit Price' }}</span>
-              <span class="font-mono font-medium text-slate-800">{{ formatNanoUSD(c.unit_price_nano_usd) }} / {{ c.pricing_unit }}</span>
-            </div>
           </div>
         </div>
 
-        <UButton size="sm" variant="soft" color="primary" block class="mt-4" icon="i-lucide-code-2" @click="openUse(c.slug, c.kind)">
+        <UButton size="sm" variant="soft" color="primary" block class="mt-4" icon="i-lucide-code-2" @click="openUse(c.slug)">
           {{ isZh ? '使用' : 'Use' }}
         </UButton>
       </div>
     </div>
 
     <div v-if="!filtered.length" class="rounded-2xl border border-dashed border-slate-200 py-12 text-center text-sm text-slate-400">
-      {{ isZh ? '暂无匹配的可用模型或能力' : 'No matching capabilities found.' }}
+      {{ isZh ? '暂无匹配的模型' : 'No matching models.' }}
     </div>
 
     <UseModelDialog
       v-model:open="useOpen"
       :model-id="activeSlug"
-      :kind="activeKind"
       :models="modelOptions"
       :keys="keyOptions"
     />

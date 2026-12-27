@@ -17,6 +17,7 @@ const presets = [
 ]
 
 const providers = ref<any[]>([])
+const modelProviders = computed(() => providers.value.filter(p => p.protocol.startsWith('openai')))
 const capabilities = ref<any[]>([])
 const routes = ref<any[]>([])
 const errorMsg = ref('')
@@ -69,7 +70,7 @@ const importForm = reactive({
   weight: 100,
 })
 
-// Bind Route Modal
+// Bind model Modal
 const routeModalOpen = ref(false)
 const routeForm = reactive({
   capability_id: '',
@@ -103,13 +104,13 @@ const editRouteForm = reactive({
 async function load() {
   const [pRes, cRes, rRes] = await Promise.all([
     api<{ providers: any[] }>('/api/v1/providers'),
-    api<{ capabilities: any[] }>('/api/v1/capabilities'),
+    api<{ capabilities: any[] }>('/api/v1/capabilities?kind=model'),
     api<{ routes: any[] }>('/api/v1/routes'),
   ])
   providers.value = pRes.providers || []
   capabilities.value = cRes.capabilities || []
-  routes.value = rRes.routes || []
-  if (!routeForm.provider_id && providers.value.length) routeForm.provider_id = providers.value[0].id
+  routes.value = (rRes.routes || []).filter(r => r.capability_kind === 'model')
+  if (!routeForm.provider_id && modelProviders.value.length) routeForm.provider_id = modelProviders.value[0].id
   if (!routeForm.capability_id && capabilities.value.length) routeForm.capability_id = capabilities.value[0].id
 }
 
@@ -475,7 +476,7 @@ async function deleteRouteMapping(id: string) {
           {{ isZh ? '模型' : 'Models' }}
         </UButton>
         <UButton variant="soft" icon="i-lucide-git-branch" @click="routeModalOpen = true">
-          {{ isZh ? '绑定路由' : 'Bind Route' }}
+          {{ isZh ? '绑定模型' : 'Bind model' }}
         </UButton>
         <UButton icon="i-lucide-plus" @click="openBlankProvider">
           {{ isZh ? '添加供应商' : 'Add Provider' }}
@@ -592,7 +593,7 @@ async function deleteRouteMapping(id: string) {
                   {{ isZh ? '解除冷却' : 'Reset Cooldown' }}
                 </UButton>
                 <UButton size="xs" variant="soft" :loading="testingId === p.id" icon="i-lucide-activity" @click="testProvider(p)">
-                  {{ isZh ? '测活 & 拉取模型' : 'Test & Probe' }}
+                  {{ isZh ? '测试' : 'Test' }}
                 </UButton>
                 <UButton size="xs" variant="ghost" color="neutral" icon="i-lucide-pencil" :aria-label="isZh ? '编辑供应商' : 'Edit provider'" @click="openEditProvider(p)" />
                 <UButton size="xs" variant="ghost" :color="p.is_enabled ? 'warning' : 'success'" :icon="p.is_enabled ? 'i-lucide-power-off' : 'i-lucide-power'" @click="toggleProviderEnabled(p)" />
@@ -612,7 +613,7 @@ async function deleteRouteMapping(id: string) {
     <!-- Active Routes Table -->
     <UCard>
       <template #header>
-        <h2 class="font-semibold text-slate-900">{{ isZh ? '路由绑定' : 'Routes' }} ({{ routes.length }})</h2>
+        <h2 class="font-semibold text-slate-900">{{ isZh ? '模型路由' : 'Model routes' }} ({{ routes.length }})</h2>
       </template>
       <div class="overflow-x-auto">
         <table class="text-sm text-left">
@@ -628,7 +629,7 @@ async function deleteRouteMapping(id: string) {
           </thead>
           <tbody class="divide-y divide-slate-100">
             <tr v-for="r in routes" :key="r.id" class="hover:bg-slate-50/60">
-              <td class="px-4 py-3 font-mono text-xs font-medium text-slate-900">{{ r.capability_kind }}:{{ r.capability_slug }}</td>
+              <td class="px-4 py-3 font-mono text-xs font-medium text-slate-900">{{ r.capability_slug }}</td>
               <td class="px-4 py-3">{{ r.provider_name }}</td>
               <td class="px-4 py-3 font-mono text-xs">{{ r.upstream_model || '-' }}</td>
               <td class="px-4 py-3 font-mono text-xs text-slate-500">{{ r.upstream_path || '-' }}</td>
@@ -726,18 +727,18 @@ async function deleteRouteMapping(id: string) {
       </template>
     </UModal>
 
-    <!-- Modal: Bind Route -->
-    <UModal v-model:open="routeModalOpen" :title="isZh ? '绑定能力路由' : 'Bind Route'">
+    <!-- Modal: Bind model -->
+    <UModal v-model:open="routeModalOpen" :title="isZh ? '绑定模型' : 'Bind model'">
       <template #body>
         <form class="space-y-3.5" @submit.prevent="saveRoute">
-          <UFormField :label="isZh ? '选择能力' : 'Capability'">
+          <UFormField :label="isZh ? '模型' : 'Model'">
             <select v-model="routeForm.capability_id" class="console-select w-full">
-              <option v-for="c in capabilities" :key="c.id" :value="c.id">{{ c.kind }}:{{ c.slug }}</option>
+              <option v-for="c in capabilities" :key="c.id" :value="c.id">{{ c.slug }}</option>
             </select>
           </UFormField>
           <UFormField :label="isZh ? '目标供应商' : 'Provider'">
             <select v-model="routeForm.provider_id" class="console-select w-full">
-              <option v-for="p in providers" :key="p.id" :value="p.id">{{ p.name }} ({{ p.protocol }})</option>
+              <option v-for="p in modelProviders" :key="p.id" :value="p.id">{{ p.name }} ({{ p.protocol }})</option>
             </select>
           </UFormField>
           <UFormField :label="isZh ? '上游模型名' : 'Upstream Model'">

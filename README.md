@@ -164,6 +164,18 @@ SoloAPI runs natively in single-instance mode without Redis (`REDIS_URL` unset).
 | API Keys, Sessions, Revocation (`internal/auth`) | Always queried directly against PostgreSQL (never cached in Redis) | Unaffected; revoked or disabled keys stop working immediately | PostgreSQL `api_keys`, `sessions`, `users` |
 | Wallet Balances, Holds & Daily Limits (`internal/billing`) | Always executed inside PostgreSQL ACID transactions (never cached in Redis) | Unaffected; hard `daily_limit_nano_usd` and available balance caps remain strictly enforced | PostgreSQL `wallets`, `wallet_holds`, `ledger_entries` |
 
+## Models and capabilities
+
+In both consoles, **Models** handles inference and **Capabilities** groups Tools, MCP servers and Agents. In the admin console, add a capability, set its price and bind a provider. The provider URL and optional path form the upstream endpoint. Both catalog APIs (`/api/v1/capabilities` and `/api/v1/portal/capabilities`) accept `?kind=model` or `?kind=non_model`. Omitting the filter preserves the combined catalog.
+
+| Public endpoint | Upstream request |
+| --- | --- |
+| `POST /v1/tools/{slug}/invoke` | HTTP POST by default. An admin can select GET, PUT, PATCH or DELETE. GET maps a flat JSON object of strings, numbers or booleans to query parameters. |
+| `POST /v1/mcp/{slug}` | A single JSON-RPC 2.0 method over POST. Session and protocol version headers pass through. JSON and SSE responses are supported. |
+| `POST /v1/agents/{slug}/invoke` | Signed POST with the App's payload. Request an event stream with `Accept: text/event-stream`. |
+
+Set `metadata.http_method` when creating a Tool or patch `http_method` on the existing entry. GET signatures cover the encoded query string without the leading `?` in place of the body. The legacy `/v1/capabilities/{slug}/invoke` endpoint remains available. For MCP and Agent event streams, charge headers are sent as HTTP trailers.
+
 ## Request settlement
 
 Text generation supports only `POST /v1/responses` and `POST /v1/chat/completions`. Migration 0018 disables legacy Messages providers and routes without deleting history. Configure a supported upstream before switching clients.

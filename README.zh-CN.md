@@ -165,6 +165,18 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.redis.yml -
 | API 密钥、会话与撤销（`internal/auth`） | 直接查询 PostgreSQL，不缓存到 Redis | 不受影响，撤销或禁用的密钥立即失效 |
 | 钱包、预留与每日限额（`internal/billing`） | 在 PostgreSQL 事务中操作 `wallets`、`wallet_holds` 与 `ledger_entries` | 仍执行 `daily_limit_nano_usd` 和可用余额限制 |
 
+## 模型与能力
+
+后台和用户门户都将「模型」与「能力」分开。模型用于推理，能力包括 Tool、MCP 和 Agent。在后台添加能力、设置价格，再绑定供应商。供应商地址与可选路径组成上游地址。管理端 `/api/v1/capabilities` 和用户端 `/api/v1/portal/capabilities` 支持 `?kind=model` 和 `?kind=non_model`，省略参数时仍返回完整列表。
+
+| 调用入口 | 上游请求 |
+| --- | --- |
+| `POST /v1/tools/{slug}/invoke` | 默认 POST，管理员可选 GET、PUT、PATCH 或 DELETE。GET 将扁平 JSON 对象转为查询参数，值支持字符串、数字和布尔值。 |
+| `POST /v1/mcp/{slug}` | 通过 POST 发送单个 JSON-RPC 2.0 方法，转发会话和协议版本请求头，支持 JSON 和 SSE 响应。 |
+| `POST /v1/agents/{slug}/invoke` | 使用应用自定义的请求体发送签名 POST。可用 `Accept: text/event-stream` 请求事件流。 |
+
+创建 Tool 时设置 `metadata.http_method`，修改时通过 PATCH 设置 `http_method`。GET 签名使用编码后的查询字符串代替请求体，不包含开头的 `?`。原有 `/v1/capabilities/{slug}/invoke` 入口继续可用。MCP 和 Agent 事件流在 HTTP 尾部字段中返回计费信息。
+
 ## 请求结算
 
 文本生成仅支持 `POST /v1/responses` 和 `POST /v1/chat/completions`。迁移 0018 会停用旧版 Messages 供应商和路由，保留历史记录。切换客户端前请先配置支持上述协议的上游。
