@@ -21,12 +21,13 @@ interface Item {
 interface Binding {
   id: string
   capability_id: string
+  provider_id: string
   provider_name: string
   upstream_path: string
   upstream_model: string
   is_enabled: boolean
 }
-interface Provider { id: string; name: string; protocol: string }
+interface Provider { id: string; name: string; protocol: string; base_url: string; is_enabled: boolean }
 const items = ref<Item[]>([])
 const routes = ref<Binding[]>([])
 const providers = ref<Provider[]>([])
@@ -40,6 +41,30 @@ const current = ref<Item>()
 const form = reactive({ slug: '', kind: 'tool' as Kind, method: 'POST', price: '0', enabled: true })
 const route = reactive({ provider_id: '', upstream_path: '', upstream_model: '' })
 
+const direct = ref(true)
+const endpoint = ref('')
+const apiKey = ref('')
+const endpointLabel = computed(() => ({
+  tool: isZh.value ? '接口 URL' : 'Endpoint URL',
+  mcp: isZh.value ? 'MCP 服务器 URL' : 'MCP server URL',
+  agent: isZh.value ? 'Agent 调用 URL' : 'Agent URL',
+})[form.kind])
+const pathHint = computed(() => ({ tool: '/search', mcp: '/mcp', agent: '/run' })[form.kind])
+function routeURL(r: Binding) {
+  const base = providers.value.find(p => p.id === r.provider_id)?.base_url || r.provider_name
+  return base + (r.upstream_path && !r.upstream_path.startsWith('/') ? '/' : '') + r.upstream_path
+}
+function resetConnection(useURL = true) {
+  direct.value = useURL
+  endpoint.value = ''
+  apiKey.value = ''
+  route.provider_id = available.value[0]?.id || ''
+  route.upstream_path = ''
+  route.upstream_model = ''
+  error.value = ''
+}
+watch(modal, () => { apiKey.value = '' })
+
 function unit(c: Item) {
   const units: Record<string, string> = { request: '次', image: '张', minute: '分钟', second: '秒', page: '页' }
   return isZh.value ? units[c.pricing_unit] || c.pricing_unit : c.pricing_unit === 'request' ? 'call' : c.pricing_unit
@@ -50,10 +75,10 @@ function price(c: Item) {
 const filtered = computed(() => items.value.filter(c =>
   (filter.value === 'all' || c.kind === filter.value)
   && (c.slug + ' ' + c.name).toLowerCase().includes(query.value.trim().toLowerCase())))
-const available = computed(() => providers.value.filter(p =>
+const available = computed(() => providers.value.filter(p => p.is_enabled && (
   current.value?.kind === 'tool' && ['image', 'second', 'minute'].includes(current.value.pricing_unit)
     ? p.protocol.startsWith('openai')
-    : current.value?.kind === 'mcp' ? ['mcp', 'http'].includes(p.protocol) : p.protocol === 'http'))
+    : form.kind === 'mcp' ? ['mcp', 'http'].includes(p.protocol) : p.protocol === 'http')))
 function bindings(id: string) {
   return routes.value.filter(r => r.capability_id === id)
 }
@@ -82,9 +107,7 @@ function open(panel: 'edit' | 'routes' | 'use', c?: Item) {
   form.method = c?.metadata?.http_method || 'POST'
   form.price = String((c?.unit_price_nano_usd || 0) / 1e9)
   form.enabled = c?.is_enabled ?? true
-  route.provider_id = available.value[0]?.id || ''
-  route.upstream_path = ''
-  route.upstream_model = ''
+  resetConnection()
   modal.value = panel
 }
 async function change(action: () => Promise<void>) {
@@ -106,12 +129,22 @@ function save() {
       })
       modal.value = null
     } else {
-      const created = await api<Item>('/api/v1/capabilities', {
-        method: 'POST', body: JSON.stringify({ ...common, kind: form.kind, metadata: { http_method: method } }),
+      const upstream = direct.value
+        ? { url: endpoint.value.trim(), api_key: apiKey.value.trim() || undefined }
+        : { provider_id: route.provider_id, path: route.upstream_path.trim() }
+      if (direct.value) {
+        let url: URL
+        try { url = new URL(upstream.url!) } catch { throw new Error(isZh.value ? '请输入完整的 URL' : 'Enter a complete URL') }
+        if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+          throw new Error(isZh.value ? '请填写不含凭据、查询参数和片段的 HTTP(S) 地址' : 'Use HTTP(S) without credentials, query or fragment')
+        }
+      }
+      await api<Item>('/api/v1/capabilities', {
+        method: 'POST', body: JSON.stringify({ ...common, kind: form.kind, upstream, metadata: { http_method: method } }),
       })
       query.value = ''
       filter.value = 'all'
-      open('routes', created)
+      modal.value = null
     }
   })
 }
@@ -173,17 +206,43 @@ function remove(path: string, label: string) {
         <form class="space-y-4" @submit.prevent="save">
           <div class="flex gap-2">
             <UButton v-for="(type,k) in types" :key="k" :icon="type.icon" :disabled="!!current && form.kind !== k"
-              :variant="form.kind === k ? 'solid' : 'outline'" @click="form.kind = k">{{ type.name }}</UButton>
+              :variant="form.kind === k ? 'solid' : 'outline'" @click="form.kind = k; resetConnection()">{{ type.name }}</UButton>
           </div>
-          <UFormField :label="isZh ? '调用 ID' : 'Public ID'">
-            <UInput v-model="form.slug" required pattern="[a-zA-Z0-9_.\-]+" :placeholder="{ tool: 'web.search', mcp: 'git-mcp', agent: 'research' }[form.kind]" class="w-full" />
-          </UFormField>
-          <UFormField v-if="form.kind === 'tool'" :label="isZh ? '上游请求方法' : 'Upstream method'">
-            <USelect v-model="form.method" :items="['POST','GET','PUT','PATCH','DELETE']" class="w-full" />
-          </UFormField>
-          <UFormField :label="current ? `USD / ${unit(current)}` : (isZh ? '单次价格（美元）' : 'USD per call')">
-            <UInput v-model="form.price" required type="number" step="0.000000001" min="0" class="w-full" />
-          </UFormField>
+          <div class="grid grid-cols-[minmax(0,1fr)_minmax(0,0.7fr)] gap-3">
+            <UFormField :label="isZh ? '调用 ID' : 'Public ID'">
+              <UInput v-model="form.slug" required pattern="[a-zA-Z0-9_.\-]+" :placeholder="{ tool: 'web.search', mcp: 'git-mcp', agent: 'research' }[form.kind]" class="w-full" />
+            </UFormField>
+            <UFormField :label="current ? `USD / ${unit(current)}` : (isZh ? '美元 / 次' : 'USD / call')">
+              <UInput v-model="form.price" required type="number" step="0.000000001" min="0" class="w-full" />
+            </UFormField>
+          </div>
+          <template v-if="!current">
+            <div class="space-y-1.5">
+              <div class="flex justify-between gap-2 items-center">
+                <label for="upstream" class="text-sm font-medium">{{ direct ? endpointLabel : (isZh ? '供应商' : 'Provider') }}</label>
+                <button v-if="available.length" type="button" class="text-xs cursor-pointer text-orange-700 hover:underline" @click="resetConnection(!direct)">
+                  {{ direct ? (isZh ? '使用已有供应商' : 'Use existing provider') : (isZh ? '填写 URL' : 'Enter URL') }}
+                </button>
+              </div>
+              <div class="flex gap-2">
+                <USelect v-if="form.kind === 'tool'" v-model="form.method" :items="['POST','GET','PUT','PATCH','DELETE']" aria-label="HTTP method" class="w-26 shrink-0" />
+                <UInput v-if="direct" id="upstream" v-model="endpoint" type="url" required :placeholder="'https://api.example.com' + pathHint" class="min-w-0 flex-1" />
+                <USelect v-else id="upstream" v-model="route.provider_id" :items="available" label-key="name" value-key="id" class="min-w-0 flex-1" />
+              </div>
+            </div>
+            <UFormField v-if="direct" :label="isZh ? 'Bearer 密钥（可选）' : 'Bearer key (optional)'">
+              <UInput v-model="apiKey" type="password" autocomplete="new-password" placeholder="API Key" class="w-full" />
+            </UFormField>
+            <UFormField v-else :label="isZh ? '上游路径（可选）' : 'Upstream path (optional)'">
+              <UInput v-model="route.upstream_path" pattern="/.*" :placeholder="pathHint" class="w-full" />
+            </UFormField>
+          </template>
+          <template v-else>
+            <UFormField v-if="form.kind === 'tool'" :label="isZh ? '上游请求方法' : 'Upstream method'">
+              <USelect v-model="form.method" :items="['POST','GET','PUT','PATCH','DELETE']" class="w-full" />
+            </UFormField>
+            <div v-for="r in bindings(current.id)" :key="r.id" class="text-sm break-all text-stone-600">{{ routeURL(r) }}</div>
+          </template>
           <USwitch v-if="current" v-model="form.enabled" :label="isZh ? '启用' : 'Enabled'" />
           <UAlert v-if="error" :title="error" color="error" />
           <div class="flex items-center">
@@ -198,7 +257,7 @@ function remove(path: string, label: string) {
       <template #body>
         <div v-if="current" class="space-y-4">
           <div v-for="r in bindings(current.id)" :key="r.id" class="flex items-center gap-2 text-sm">
-            <span class="flex-1 break-all">{{ r.provider_name }} {{ r.upstream_path || r.upstream_model }}</span>
+            <span class="flex-1 break-all">{{ routeURL(r) }} {{ r.upstream_model }}</span>
             <span v-if="!r.is_enabled">{{ isZh ? '已停用' : 'Disabled' }}</span>
             <UButton color="error" variant="ghost" icon="i-lucide-trash-2" :aria-label="isZh ? '删除路由' : 'Delete route'" @click="remove('/api/v1/routes/' + r.id, r.provider_name)" />
           </div>

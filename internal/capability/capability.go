@@ -284,13 +284,29 @@ type CreateProviderInput struct {
 
 // CreateProvider creates a provider and encrypts its API credential with AES-256-GCM.
 func (s *Store) CreateProvider(ctx context.Context, in CreateProviderInput) (Provider, error) {
+	var p Provider
+	err := db.WithTx(ctx, s.pool, func(tx pgx.Tx) error {
+		var err error
+		p, err = s.insertProvider(ctx, tx, in)
+		return err
+	})
+	if err == nil {
+		s.invalidateCache()
+	}
+	return p, err
+}
+
+func (s *Store) insertProvider(ctx context.Context, tx pgx.Tx, in CreateProviderInput) (Provider, error) {
 	slug := strings.ToLower(strings.TrimSpace(in.Slug))
 	name := strings.TrimSpace(in.Name)
 	proto := strings.ToLower(strings.TrimSpace(in.Protocol))
 	if !supportedProviderProtocol(proto) {
 		return Provider{}, errors.New("unsupported provider protocol")
 	}
-	baseURL := strings.TrimRight(strings.TrimSpace(in.BaseURL), "/")
+	baseURL := strings.TrimSpace(in.BaseURL)
+	if proto != "mcp" {
+		baseURL = strings.TrimRight(baseURL, "/")
+	}
 	if slug == "" || name == "" || proto == "" || baseURL == "" {
 		return Provider{}, errors.New("slug, name, protocol, and base_url are required")
 	}
@@ -305,32 +321,27 @@ func (s *Store) CreateProvider(ctx context.Context, in CreateProviderInput) (Pro
 	}
 
 	var p Provider
-	err := db.WithTx(ctx, s.pool, func(tx pgx.Tx) error {
-		providerID := uuid.New()
-		err := tx.QueryRow(ctx, `
-			INSERT INTO providers (id, workspace_id, slug, name, protocol, base_url, config)
-			VALUES ($1,$2,$3,$4,$5,$6,$7)
-			RETURNING id, workspace_id, slug, name, protocol, base_url, is_enabled, health_status, cooldown_until, config, created_at
-		`, providerID, in.WorkspaceID, slug, name, proto, baseURL, cfgBytes).Scan(
-			&p.ID, &p.WorkspaceID, &p.Slug, &p.Name, &p.Protocol, &p.BaseURL,
-			&p.IsEnabled, &p.HealthStatus, &p.CooldownUntil, &p.Config, &p.CreatedAt,
-		)
-		if err != nil {
-			return fmt.Errorf("insert provider: %w", err)
-		}
-
-		keys := in.Credentials
-		if in.APIKey != "" {
-			keys = append([]ProviderCredentialInput{{APIKey: in.APIKey}}, keys...)
-		}
-		if err := s.addProviderCredentials(ctx, tx, in.WorkspaceID, providerID, keys); err != nil {
-			return err
-		}
-		return loadProviderCredentialsMetadata(ctx, tx, &p)
-	})
-	if err == nil {
-		s.invalidateCache()
+	providerID := uuid.New()
+	err := tx.QueryRow(ctx, `
+		INSERT INTO providers (id, workspace_id, slug, name, protocol, base_url, config)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)
+		RETURNING id, workspace_id, slug, name, protocol, base_url, is_enabled, health_status, cooldown_until, config, created_at
+	`, providerID, in.WorkspaceID, slug, name, proto, baseURL, cfgBytes).Scan(
+		&p.ID, &p.WorkspaceID, &p.Slug, &p.Name, &p.Protocol, &p.BaseURL,
+		&p.IsEnabled, &p.HealthStatus, &p.CooldownUntil, &p.Config, &p.CreatedAt,
+	)
+	if err != nil {
+		return Provider{}, fmt.Errorf("insert provider: %w", err)
 	}
+
+	keys := in.Credentials
+	if in.APIKey != "" {
+		keys = append([]ProviderCredentialInput{{APIKey: in.APIKey}}, keys...)
+	}
+	if err := s.addProviderCredentials(ctx, tx, in.WorkspaceID, providerID, keys); err != nil {
+		return Provider{}, err
+	}
+	err = loadProviderCredentialsMetadata(ctx, tx, &p)
 	return p, err
 }
 
@@ -366,6 +377,7 @@ func (s *Store) ListProviders(ctx context.Context, workspaceID uuid.UUID) ([]Pro
 
 // CreateCapabilityInput creates a unified capability record.
 type CreateCapabilityInput struct {
+	Upstream               *InitialUpstream
 	WorkspaceID            uuid.UUID
 	Kind                   string
 	Slug                   string
@@ -479,30 +491,37 @@ func (s *Store) CreateCapability(ctx context.Context, in CreateCapabilityInput) 
 
 	var capItem Capability
 	var tiersDB []int32
-	err = s.pool.QueryRow(ctx, `
-		INSERT INTO capabilities (
-			id, workspace_id, kind, slug, name, description, pricing_unit,
-			input_price_nano_usd, output_price_nano_usd, cache_read_price_nano_usd, cache_write_price_nano_usd,
-			unit_price_nano_usd, procurement_nano_usd, routing_strategy, solo_auto_tier, solo_auto_tiers, metadata
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
-		RETURNING id, workspace_id, kind, slug, name, description, pricing_unit,
-			input_price_nano_usd, output_price_nano_usd, cache_read_price_nano_usd, cache_write_price_nano_usd,
-			unit_price_nano_usd, procurement_nano_usd, routing_strategy, solo_auto_tier, solo_auto_tiers, is_enabled, metadata, created_at
-	`, uuid.New(), in.WorkspaceID, kind, slug, name, in.Description, in.PricingUnit,
-		in.InputPriceNanoUSD, in.OutputPriceNanoUSD, in.CacheReadPriceNanoUSD, in.CacheWritePriceNanoUSD,
-		in.UnitPriceNanoUSD, in.ProcurementNanoUSD, strategy, primaryTier, tiersArr, metaBytes,
-	).Scan(
-		&capItem.ID, &capItem.WorkspaceID, &capItem.Kind, &capItem.Slug, &capItem.Name,
-		&capItem.Description, &capItem.PricingUnit,
-		&capItem.InputPriceNanoUSD, &capItem.OutputPriceNanoUSD, &capItem.CacheReadPriceNanoUSD, &capItem.CacheWritePriceNanoUSD,
-		&capItem.UnitPriceNanoUSD, &capItem.ProcurementNanoUSD,
-		&capItem.RoutingStrategy, &capItem.SoloAutoTier, &tiersDB, &capItem.IsEnabled, &capItem.Metadata, &capItem.CreatedAt,
-	)
-	if err == nil {
-		capItem.SoloAutoTiers = int32SliceToInts(tiersDB, capItem.SoloAutoTier)
-		s.invalidateCache()
+	err = db.WithTx(ctx, s.pool, func(tx pgx.Tx) error {
+		err := tx.QueryRow(ctx, `
+			INSERT INTO capabilities (
+				id, workspace_id, kind, slug, name, description, pricing_unit,
+				input_price_nano_usd, output_price_nano_usd, cache_read_price_nano_usd, cache_write_price_nano_usd,
+				unit_price_nano_usd, procurement_nano_usd, routing_strategy, solo_auto_tier, solo_auto_tiers, metadata
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+			RETURNING id, workspace_id, kind, slug, name, description, pricing_unit,
+				input_price_nano_usd, output_price_nano_usd, cache_read_price_nano_usd, cache_write_price_nano_usd,
+				unit_price_nano_usd, procurement_nano_usd, routing_strategy, solo_auto_tier, solo_auto_tiers, is_enabled, metadata, created_at
+		`, uuid.New(), in.WorkspaceID, kind, slug, name, in.Description, in.PricingUnit,
+			in.InputPriceNanoUSD, in.OutputPriceNanoUSD, in.CacheReadPriceNanoUSD, in.CacheWritePriceNanoUSD,
+			in.UnitPriceNanoUSD, in.ProcurementNanoUSD, strategy, primaryTier, tiersArr, metaBytes,
+		).Scan(
+			&capItem.ID, &capItem.WorkspaceID, &capItem.Kind, &capItem.Slug, &capItem.Name,
+			&capItem.Description, &capItem.PricingUnit,
+			&capItem.InputPriceNanoUSD, &capItem.OutputPriceNanoUSD, &capItem.CacheReadPriceNanoUSD, &capItem.CacheWritePriceNanoUSD,
+			&capItem.UnitPriceNanoUSD, &capItem.ProcurementNanoUSD,
+			&capItem.RoutingStrategy, &capItem.SoloAutoTier, &tiersDB, &capItem.IsEnabled, &capItem.Metadata, &capItem.CreatedAt,
+		)
+		if err != nil || in.Upstream == nil {
+			return err
+		}
+		return s.bindInitialUpstream(ctx, tx, capItem, *in.Upstream)
+	})
+	if err != nil {
+		return Capability{}, err
 	}
-	return capItem, err
+	capItem.SoloAutoTiers = int32SliceToInts(tiersDB, capItem.SoloAutoTier)
+	s.invalidateCache()
+	return capItem, nil
 }
 
 // ListCapabilities returns capabilities in a workspace, optionally filtered by kind.
@@ -1227,7 +1246,10 @@ func (s *Store) TestProvider(ctx context.Context, workspaceID, providerID uuid.U
 		return ProviderTestResult{}, err
 	}
 
-	probeURL := strings.TrimRight(baseURL, "/")
+	probeURL := baseURL
+	if protocol != "mcp" {
+		probeURL = strings.TrimRight(baseURL, "/")
+	}
 	if protocol == "openai" || protocol == "openai_chat" || protocol == "openai_responses" {
 		if strings.HasSuffix(probeURL, "/v1") {
 			probeURL += "/models"
@@ -1450,14 +1472,14 @@ func (s *Store) UpdateProvider(ctx context.Context, workspaceID, providerID uuid
 	err := db.WithTx(ctx, s.pool, func(tx pgx.Tx) error {
 		var baseURL *string
 		if in.BaseURL != nil {
-			trimmed := strings.TrimRight(strings.TrimSpace(*in.BaseURL), "/")
+			trimmed := strings.TrimSpace(*in.BaseURL)
 			baseURL = &trimmed
 		}
 		err := tx.QueryRow(ctx, `
 			UPDATE providers
 			SET
 				name = COALESCE(NULLIF(TRIM($3), ''), name),
-				base_url = COALESCE(NULLIF($4, ''), base_url),
+				base_url = COALESCE(NULLIF(CASE WHEN protocol='mcp' THEN $4::text ELSE rtrim($4, '/') END, ''), base_url),
 				is_enabled = COALESCE($5, is_enabled),
 				slug = COALESCE($6, slug),
 				updated_at = NOW()

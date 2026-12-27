@@ -163,22 +163,23 @@ func (s *Store) handleCreateCapability(authSvc *auth.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		p, _ := auth.PrincipalFromContext(r.Context())
 		var body struct {
-			WorkspaceID            string         `json:"workspace_id"`
-			Kind                   string         `json:"kind"`
-			Slug                   string         `json:"slug"`
-			Name                   string         `json:"name"`
-			Description            string         `json:"description"`
-			PricingUnit            string         `json:"pricing_unit"`
-			InputPriceNanoUSD      int64          `json:"input_price_nano_usd"`
-			OutputPriceNanoUSD     int64          `json:"output_price_nano_usd"`
-			CacheReadPriceNanoUSD  int64          `json:"cache_read_price_nano_usd"`
-			CacheWritePriceNanoUSD int64          `json:"cache_write_price_nano_usd"`
-			UnitPriceNanoUSD       int64          `json:"unit_price_nano_usd"`
-			ProcurementNanoUSD     int64          `json:"procurement_nano_usd"`
-			RoutingStrategy        string         `json:"routing_strategy"`
-			SoloAutoTier           *int           `json:"solo_auto_tier"`
-			SoloAutoTiers          []int          `json:"solo_auto_tiers"`
-			Metadata               map[string]any `json:"metadata"`
+			Upstream               *InitialUpstream `json:"upstream"`
+			WorkspaceID            string           `json:"workspace_id"`
+			Kind                   string           `json:"kind"`
+			Slug                   string           `json:"slug"`
+			Name                   string           `json:"name"`
+			Description            string           `json:"description"`
+			PricingUnit            string           `json:"pricing_unit"`
+			InputPriceNanoUSD      int64            `json:"input_price_nano_usd"`
+			OutputPriceNanoUSD     int64            `json:"output_price_nano_usd"`
+			CacheReadPriceNanoUSD  int64            `json:"cache_read_price_nano_usd"`
+			CacheWritePriceNanoUSD int64            `json:"cache_write_price_nano_usd"`
+			UnitPriceNanoUSD       int64            `json:"unit_price_nano_usd"`
+			ProcurementNanoUSD     int64            `json:"procurement_nano_usd"`
+			RoutingStrategy        string           `json:"routing_strategy"`
+			SoloAutoTier           *int             `json:"solo_auto_tier"`
+			SoloAutoTiers          []int            `json:"solo_auto_tiers"`
+			Metadata               map[string]any   `json:"metadata"`
 		}
 		if err := httpx.DecodeJSON(w, r, &body); err != nil {
 			httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
@@ -193,6 +194,7 @@ func (s *Store) handleCreateCapability(authSvc *auth.Service) http.HandlerFunc {
 			return
 		}
 		item, err := s.CreateCapability(r.Context(), CreateCapabilityInput{
+			Upstream:               body.Upstream,
 			WorkspaceID:            wsID,
 			Kind:                   body.Kind,
 			Slug:                   body.Slug,

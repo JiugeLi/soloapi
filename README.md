@@ -166,7 +166,11 @@ SoloAPI runs natively in single-instance mode without Redis (`REDIS_URL` unset).
 
 ## Models and capabilities
 
-In both consoles, **Models** handles inference and **Capabilities** groups Tools, MCP servers and Agents. In the admin console, add a capability, set its price and bind a provider. The provider URL and optional path form the upstream endpoint. Both catalog APIs (`/api/v1/capabilities` and `/api/v1/portal/capabilities`) accept `?kind=model` or `?kind=non_model`. Omitting the filter preserves the combined catalog.
+In both consoles, **Models** handles inference and **Capabilities** groups Tools, MCP servers and Agents. In **Capabilities → Add capability**, enter the full Tool, MCP server or Agent URL and an optional Bearer key, or choose an existing provider and a path. Saving creates the first route in the same transaction.
+
+For `POST /api/v1/capabilities`, include `"upstream":{"url":"https://example.org/custom/mcp"}` or `"upstream":{"provider_id":"<uuid>","path":"/custom/mcp"}`. Direct URLs use HTTP(S) without embedded credentials, query or fragment. Direct entry creates a reusable provider. MCP providers keep the full server URL. HTTP providers share an origin, with each Tool or Agent path on its route. Use `upstream.api_key` for the optional encrypted credential. Omit `upstream` to bind routes later.
+
+Both catalog APIs (`/api/v1/capabilities` and `/api/v1/portal/capabilities`) accept `?kind=model` or `?kind=non_model`. Omitting the filter preserves the combined catalog.
 
 | Public endpoint | Upstream request |
 | --- | --- |

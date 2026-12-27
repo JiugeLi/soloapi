@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 
 	"github.com/JiugeLi/soloapi/internal/account"
 	"github.com/JiugeLi/soloapi/internal/analytics"
@@ -894,6 +895,78 @@ func TestSplitCatalogAndInvocation(t *testing.T) {
 		}
 		if tc.path == "/v1/mcp/stream" && tc.status == 200 && (!rec.Flushed || rec.Body.String() != "data: {}\n\n") {
 			t.Error("MCP event not flushed")
+		}
+	}
+}
+
+func TestCreateWithInitialUpstream(t *testing.T) {
+	env, _ := setupMediaGatewayEnv(t)
+	key := uuid.NewString()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.EscapedPath() {
+		case "/custom%2Fpath/mcp/":
+			if r.Header.Get("Authorization") != "Bearer "+key || r.Method != "POST" || !strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+				t.Error("missing MCP auth or negotiation")
+			}
+		case "/lookup":
+			if r.Method != "GET" || r.URL.Query().Get("term") != "example" {
+				t.Error("wrong tool request")
+			}
+		case "/run":
+			if r.Method != "POST" || r.Header.Get("X-SoloAPI-Signature") == "" {
+				t.Error("missing agent signature")
+			}
+		default:
+			t.Error("unexpected upstream path")
+		}
+		io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+	prov := createProvider(t, env, "shared", "http", upstream.URL, "")
+	for _, tc := range []struct {
+		kind, slug, endpoint string
+		upstream, payload    map[string]any
+	}{
+		{"mcp", "direct-server", "/v1/mcp/direct-server", map[string]any{"url": upstream.URL + "/custom%2Fpath/mcp/", "api_key": key}, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}},
+		{"tool", "direct-tool", "/v1/tools/direct-tool/invoke", map[string]any{"url": upstream.URL + "/lookup"}, map[string]any{"term": "example"}},
+		{"agent", "shared-agent", "/v1/agents/shared-agent/invoke", map[string]any{"provider_id": prov, "path": "/run"}, map[string]any{"task": "example"}},
+	} {
+		body := map[string]any{"slug": tc.slug, "kind": tc.kind, "name": tc.slug, "upstream": tc.upstream}
+		if tc.kind == "tool" {
+			body["metadata"] = map[string]string{"http_method": "GET"}
+		}
+		rec := reqJSON(t, env.handler, "POST", "/api/v1/capabilities", env.sessToken, nil, body)
+		if rec.Code != 201 || strings.Contains(rec.Body.String(), key) {
+			t.Fatalf("unexpected %s creation response (%d)", tc.kind, rec.Code)
+		}
+		rec = reqJSON(t, env.handler, "POST", tc.endpoint, env.apiKey, nil, tc.payload)
+		if rec.Code != 200 {
+			t.Fatalf("%s invocation: %d", tc.kind, rec.Code)
+		}
+	}
+	var serverID string
+	if err := env.pool.QueryRow(context.Background(), `SELECT id FROM providers WHERE workspace_id=$1 AND protocol='mcp' AND base_url=$2`, env.wsID, upstream.URL+"/custom%2Fpath/mcp/").Scan(&serverID); err != nil {
+		t.Fatal(err)
+	}
+	createCapability(t, env, map[string]any{"slug": "reuse-server", "name": "Reuse", "kind": "mcp", "upstream": map[string]any{"provider_id": serverID}})
+	reused := reqJSON(t, env.handler, "POST", "/v1/mcp/reuse-server", env.apiKey, nil, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+	if reused.Code != 200 {
+		t.Fatal("reusing MCP server failed")
+	}
+	for _, path := range []string{"/api/v1/portal/capabilities", "/api/v1/providers", "/api/v1/capabilities"} {
+		rec := reqJSON(t, env.handler, "GET", path, env.sessToken, nil, nil)
+		if rec.Code != 200 || strings.Contains(rec.Body.String(), key) {
+			t.Fatal("credential disclosure or catalog unavailable")
+		}
+	}
+	for _, bad := range []map[string]any{{"url": "invalid"}, {"url": "file:///invalid"}, {"url": "https://user@example.org/mcp"}, {"provider_id": uuid.NewString()}, {"provider_id": prov, "url": upstream.URL}, {"url": upstream.URL + "/v1/messages"}, {"url": upstream.URL + "/mcp", "api_key": "invalid\nheader"}} {
+		rec := reqJSON(t, env.handler, "POST", "/api/v1/capabilities", env.sessToken, nil, map[string]any{"kind": "mcp", "slug": "rollback", "name": "rollback", "upstream": bad})
+		if rec.Code != 400 {
+			t.Fatalf("invalid binding: %d", rec.Code)
+		}
+		var clean bool
+		if err := env.pool.QueryRow(context.Background(), `SELECT NOT EXISTS (SELECT 1 FROM capabilities WHERE slug='rollback') AND NOT EXISTS (SELECT 1 FROM providers WHERE name LIKE 'rollback%')`).Scan(&clean); err != nil || !clean {
+			t.Fatal("partial creation after invalid binding")
 		}
 	}
 }
