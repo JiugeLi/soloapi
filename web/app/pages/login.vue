@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { PortalContext } from '~/composables/useSoloApi'
 
-const { api, setToken } = useSoloApi()
+const { api } = useSoloApi()
 const { isZh, toggleLocale, t } = useI18nText()
 const router = useRouter()
 
@@ -32,11 +32,10 @@ async function submit() {
     const payload = mode.value === 'login'
       ? { email: form.email, password: form.password }
       : { email: form.email, password: form.password, display_name: form.display_name }
-    const res = await api<{ token: string; user: { system_role: string } }>(path, {
+    const res = await api<{ user: { system_role: string } }>(path, {
       method: 'POST',
       body: JSON.stringify(payload),
     })
-    setToken(res.token)
     if (res.user.system_role === 'owner' || res.user.system_role === 'admin') {
       await router.push('/admin/providers')
     } else {

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { Principal, PortalContext } from '~/composables/useSoloApi'
 
-const { api, hasPermission, canAccessAdmin, refreshAuth, workspaceSlug, setWorkspaceSlug, memberships, activeWorkspaceRole, logout, token } = useSoloApi()
+const { api, hasPermission, canAccessAdmin, refreshAuth, workspaceSlug, setWorkspaceSlug, memberships, activeWorkspaceRole, logout } = useSoloApi()
 const { t, isZh, toggleLocale } = useI18nText()
 const route = useRoute()
 const router = useRouter()
@@ -113,10 +113,6 @@ onBeforeUnmount(() => {
 
 onMounted(async () => {
   if (import.meta.client) window.addEventListener('soloapi:workspaces-changed', handleWorkspacesChanged)
-  if (!token.value) {
-    await router.replace('/login')
-    return
-  }
   try {
     const me = await refreshAuth()
     user.value = me.user

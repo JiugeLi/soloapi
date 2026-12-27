@@ -36,16 +36,16 @@ export interface AuthMeResponse {
   active_workspace_permissions?: string[]
 }
 
-const TOKEN_KEY = 'soloapi_session_token'
 const WORKSPACE_SLUG_KEY = 'soloapi_tab_workspace_slug'
 
+// The portal session lives in an HttpOnly cookie that page scripts cannot read.
+// signedIn only records whether this tab has confirmed a server session; it is
+// never used as a credential. Every state-changing request carries this header
+// so Core can tell same-origin console calls apart from cross-site form posts.
+export const SESSION_CSRF_HEADER = { 'X-SoloAPI-CSRF': '1' }
+
 export function useSoloApi() {
-  const token = useState<string>('soloapi_token', () => {
-    if (import.meta.client) {
-      return localStorage.getItem(TOKEN_KEY) || ''
-    }
-    return ''
-  })
+  const signedIn = useState<boolean>('soloapi_signed_in', () => false)
 
   // Stored per-tab in sessionStorage so two tabs never clobber each other's active workspace.
   const workspaceSlug = useState<string>('soloapi_ws_slug', () => {
@@ -66,13 +66,9 @@ export function useSoloApi() {
   const activeWorkspaceRole = useState<string>('soloapi_active_ws_role', () => '')
   const activeWorkspacePermissions = useState<string[]>('soloapi_active_ws_perms', () => [])
 
-  function setToken(value: string) {
-    if (token.value !== value) setWorkspaceSlug('')
-    token.value = value
-    if (import.meta.client) {
-      if (value) localStorage.setItem(TOKEN_KEY, value)
-      else localStorage.removeItem(TOKEN_KEY)
-    }
+  function markSignedIn(value: boolean) {
+    if (signedIn.value !== value) setWorkspaceSlug('')
+    signedIn.value = value
   }
 
   function setWorkspaceSlug(slug: string) {
@@ -88,15 +84,13 @@ export function useSoloApi() {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       ...(opts.headers as Record<string, string> || {}),
+      ...SESSION_CSRF_HEADER,
     }
-    if (token.value) {
-      headers['Authorization'] = `Bearer ${token.value}`
-    }
-    if (token.value && workspaceSlug.value && path !== '/api/v1/auth/logout') {
+    if (workspaceSlug.value && path !== '/api/v1/auth/logout') {
       headers['X-SoloAPI-Admin-Workspace'] = workspaceSlug.value
     }
 
-    const res = await fetch(path, { ...opts, headers })
+    const res = await fetch(path, { ...opts, credentials: 'same-origin', headers })
     const text = await res.text()
     let data: any = {}
     try {
@@ -140,6 +134,7 @@ export function useSoloApi() {
     memberships.value = Array.isArray(me.memberships) ? me.memberships : []
     activeWorkspaceRole.value = me.active_workspace_role || ''
     activeWorkspacePermissions.value = Array.isArray(me.active_workspace_permissions) ? me.active_workspace_permissions : []
+    signedIn.value = true
     return me
   }
 
@@ -166,11 +161,11 @@ export function useSoloApi() {
 
   async function logout() {
     try {
-      if (token.value) await api('/api/v1/auth/logout', { method: 'POST' })
+      await api('/api/v1/auth/logout', { method: 'POST' })
     } catch {
       // ignore logout error
     }
-    setToken('')
+    markSignedIn(false)
     currentUser.value = null
     currentWorkspace.value = null
     memberships.value = []
@@ -179,14 +174,14 @@ export function useSoloApi() {
   }
 
   return {
-    token,
+    signedIn,
     workspaceSlug,
     currentUser,
     currentWorkspace,
     memberships,
     activeWorkspaceRole,
     activeWorkspacePermissions,
-    setToken,
+    markSignedIn,
     setWorkspaceSlug,
     api,
     hasPermission,
