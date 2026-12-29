@@ -73,6 +73,36 @@ func (s *Service) requireBillingAccess(w http.ResponseWriter, r *http.Request, a
 	return p, true
 }
 
+// resolveCatalogAppFilter pins non-billing callers to their own App and rejects
+// explicit app_id filters that point at another App or Workspace. Billing
+// operators keep the cross-App catalog filter, but the App must belong to the
+// resolved Workspace.
+func (s *Service) resolveCatalogAppFilter(w http.ResponseWriter, r *http.Request, p auth.Principal, wsID uuid.UUID, canBilling, includeArchived bool) (uuid.UUID, bool) {
+	appID := p.AppID
+	if q := strings.TrimSpace(r.URL.Query().Get("app_id")); q != "" {
+		parsed, err := uuid.Parse(q)
+		if err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid app_id")
+			return uuid.Nil, false
+		}
+		if parsed != p.AppID && !canBilling {
+			httpx.WriteError(w, http.StatusForbidden, "forbidden", "missing required workspace permission: billing:manage")
+			return uuid.Nil, false
+		}
+		if canBilling {
+			var belongs bool
+			if err := s.pool.QueryRow(r.Context(), "SELECT EXISTS(SELECT 1 FROM apps WHERE id = $1 AND workspace_id = $2)", parsed, wsID).Scan(&belongs); err != nil || !belongs {
+				httpx.WriteError(w, http.StatusForbidden, "forbidden", "app belongs to another workspace")
+				return uuid.Nil, false
+			}
+		}
+		appID = parsed
+	} else if includeArchived || wsID != p.WorkspaceID {
+		appID = uuid.Nil
+	}
+	return appID, true
+}
+
 func (s *Service) workspaceForTableID(w http.ResponseWriter, r *http.Request, query string, id uuid.UUID, notFoundMsg string) (uuid.UUID, bool) {
 	var wsID uuid.UUID
 	err := s.pool.QueryRow(r.Context(), query, id).Scan(&wsID)
@@ -118,22 +148,18 @@ func (s *Service) handleListPackages(authSvc *auth.Service) http.HandlerFunc {
 			return
 		}
 		includeArchived := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_archived")), "true") || strings.TrimSpace(r.URL.Query().Get("include_archived")) == "1"
-		if includeArchived || wsID != p.WorkspaceID {
-			if _, ok := s.requireBillingAccess(w, r, authSvc, wsID); !ok {
-				return
-			}
+		canBilling, err := authSvc.CanAccessWorkspace(r.Context(), p, wsID, "billing:manage")
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
 		}
-
-		appID := p.AppID
-		if q := strings.TrimSpace(r.URL.Query().Get("app_id")); q != "" {
-			parsed, err := uuid.Parse(q)
-			if err != nil {
-				httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid app_id")
-				return
-			}
-			appID = parsed
-		} else if includeArchived || wsID != p.WorkspaceID {
-			appID = uuid.Nil
+		if (includeArchived || wsID != p.WorkspaceID) && !canBilling {
+			httpx.WriteError(w, http.StatusForbidden, "forbidden", "missing required workspace permission: billing:manage")
+			return
+		}
+		appID, ok := s.resolveCatalogAppFilter(w, r, p, wsID, canBilling, includeArchived)
+		if !ok {
+			return
 		}
 
 		pkgs, err := s.ListPackagesWithFilter(r.Context(), wsID, appID, includeArchived)
@@ -267,21 +293,18 @@ func (s *Service) handleListPlans(authSvc *auth.Service) http.HandlerFunc {
 			return
 		}
 		includeArchived := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_archived")), "true") || strings.TrimSpace(r.URL.Query().Get("include_archived")) == "1"
-		if includeArchived || wsID != p.WorkspaceID {
-			if _, ok := s.requireBillingAccess(w, r, authSvc, wsID); !ok {
-				return
-			}
+		canBilling, err := authSvc.CanAccessWorkspace(r.Context(), p, wsID, "billing:manage")
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
 		}
-		appID := p.AppID
-		if q := strings.TrimSpace(r.URL.Query().Get("app_id")); q != "" {
-			parsed, err := uuid.Parse(q)
-			if err != nil {
-				httpx.WriteError(w, http.StatusBadRequest, "bad_request", "invalid app_id")
-				return
-			}
-			appID = parsed
-		} else if includeArchived || wsID != p.WorkspaceID {
-			appID = uuid.Nil
+		if (includeArchived || wsID != p.WorkspaceID) && !canBilling {
+			httpx.WriteError(w, http.StatusForbidden, "forbidden", "missing required workspace permission: billing:manage")
+			return
+		}
+		appID, ok := s.resolveCatalogAppFilter(w, r, p, wsID, canBilling, includeArchived)
+		if !ok {
+			return
 		}
 		plans, err := s.ListPlans(r.Context(), wsID, appID, includeArchived)
 		if err != nil {

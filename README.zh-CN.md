@@ -193,6 +193,8 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.redis.yml -
 
 停用非默认 App（`PATCH /api/v1/workspaces/{workspaceId}/apps/{appId}`，请求体 `{"status":"disabled"}`）会立即拒绝该 App 的网关 API 密钥与 Runtime Token（`401`），以及已有门户会话、注册、登录与密码找回（`403 app_disabled`）。已有用户、钱包、会话、请求日志与账本记录全部保留，重新启用后即可恢复访问；内置 SoloMux App 不可停用。
 
+充值套餐与会员计划按 App 隔离。没有 `billing:manage` 权限的调用方只能读取自己 App 的目录：向 `GET /api/v1/payment/packages` 或 `GET /api/v1/payment/plans` 传入其他 `app_id` 会返回 `403`。持有 `billing:manage` 的运营人员保留跨 App 筛选，但显式传入不属于当前空间的 `app_id` 对任何人都会返回 `403`。
+
 工作区所有者角色同时受成员修改与邀请接受保护：接受邀请不能移除最后一个所有者；授予所有者权限或修改现有所有者角色需要由当前仍具备所有者转移权限的人创建邀请。
 
 ## 退款
