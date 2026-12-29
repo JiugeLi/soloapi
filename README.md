@@ -194,6 +194,8 @@ After session authentication, the console sends `X-SoloAPI-Admin-Workspace` with
 
 Public and App Runtime password login share five attempts per Workspace, App and normalized email in a fixed 15-minute window. Success clears the counter. Further attempts return HTTP 429 until expiry.
 
+Credit packages and membership plans belong to one App. A caller without `billing:manage` can list only their own App's catalog: passing another `app_id` to `GET /api/v1/payment/packages` or `GET /api/v1/payment/plans` returns `403`. Billing operators keep the cross-App filter, and an explicit `app_id` that does not belong to the resolved Workspace is rejected with `403` for everyone.
+
 Workspace owner roles are protected across both member updates and invitation acceptance: accepting an invitation cannot demote the last remaining owner, and granting ownership or changing an owner's role requires an invitation created by someone who still holds owner-transfer authority.
 
 ## Refunds
