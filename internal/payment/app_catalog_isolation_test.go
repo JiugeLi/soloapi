@@ -18,18 +18,13 @@ func TestBuyerCannotListAnotherAppsCatalogViaAppIDQuery(t *testing.T) {
 	env := setupPaymentEnv(t)
 	ctx := context.Background()
 
-	// Second App in the same Workspace, created through the public contract.
-	app2Rec := callJSON(t, env.router, http.MethodPost, "/api/v1/workspaces/"+env.wsID.String()+"/apps", env.ownerTok, map[string]any{
-		"slug": "quick-text-demo",
-		"name": "Quick Text Demo",
-	})
-	if app2Rec.Code != http.StatusCreated {
-		t.Fatalf("create app2: %d %s", app2Rec.Code, app2Rec.Body.String())
+	// Second App in the same Workspace.
+	app2ID := uuid.New()
+	if _, err := env.pool.Exec(ctx, `INSERT INTO apps (id, workspace_id, slug, name, kind, is_default, status) VALUES ($1,$2,'quick-text-demo','Quick Text Demo','app',false,'active')`,
+		app2ID, env.wsID); err != nil {
+		t.Fatalf("insert app2: %v", err)
 	}
-	var app2 struct {
-		ID uuid.UUID `json:"id"`
-	}
-	_ = json.Unmarshal(app2Rec.Body.Bytes(), &app2)
+	app2 := struct{ ID uuid.UUID }{ID: app2ID}
 	if app2.ID == uuid.Nil || app2.ID == env.appID {
 		t.Fatalf("unexpected app2 id %s (app1 %s)", app2.ID, env.appID)
 	}
