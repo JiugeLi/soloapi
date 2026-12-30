@@ -937,11 +937,15 @@ func TestProviderRefundFailureTimeoutConcurrencyAndCrashRecovery(t *testing.T) {
 	ctx := context.Background()
 
 	var (
-		mu          sync.Mutex
-		mode        = "fail_400"
-		refundCalls atomic.Int32
-		refundReads atomic.Int32
+		mu            sync.Mutex
+		mode          = "fail_400"
+		refundCalls   atomic.Int32
+		refundReads   atomic.Int32
+		refundEntered = make(chan struct{}, 1)
+		refundGate    = make(chan struct{})
 	)
+	var releaseRefundOnce sync.Once
+	releaseRefund := func() { releaseRefundOnce.Do(func() { close(refundGate) }) }
 	mockStripe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodGet && r.URL.Path == "/v1/account" {
@@ -962,8 +966,16 @@ func TestProviderRefundFailureTimeoutConcurrencyAndCrashRecovery(t *testing.T) {
 				_, _ = io.WriteString(w, `{"error":{"message":"upstream timeout"}}`)
 			case "wrong_amount":
 				_, _ = io.WriteString(w, `{"id":"re_pi_rf_4","status":"succeeded","amount":200,"currency":"usd","payment_intent":"pi_rf_4"}`)
-			case "succeed":
-				time.Sleep(30 * time.Millisecond)
+			case "succeed", "succeed_blocked":
+				if m == "succeed_blocked" {
+					select {
+					case refundEntered <- struct{}{}:
+					default:
+					}
+					<-refundGate
+				} else {
+					time.Sleep(30 * time.Millisecond)
+				}
 				_ = r.ParseForm()
 				pi := r.FormValue("payment_intent")
 				if pi == "" {
@@ -997,6 +1009,7 @@ func TestProviderRefundFailureTimeoutConcurrencyAndCrashRecovery(t *testing.T) {
 		w.WriteHeader(http.StatusNotFound)
 	}))
 	defer mockStripe.Close()
+	defer releaseRefund()
 
 	acctRec := callJSON(t, env.router, http.MethodPost, "/api/v1/payment/accounts", env.ownerTok, map[string]any{
 		"provider": "stripe",
@@ -1082,35 +1095,64 @@ func TestProviderRefundFailureTimeoutConcurrencyAndCrashRecovery(t *testing.T) {
 		t.Fatalf("expected 0 balance after retry confirmed, got %d", w.BalanceNanoUSD)
 	}
 
-	// 3. Simultaneous concurrent refund requests -> single provider refund call & single wallet debit
+	// 3. Simultaneous concurrent refund requests -> single provider refund call & single wallet debit.
+	// Keep the winning provider call open until the other contenders have been rejected, so the
+	// test does not depend on scheduling latency relative to a fast provider response.
+	mu.Lock()
+	mode = "succeed_blocked"
+	mu.Unlock()
 	order2 := seedPaidOrder("pi_rf_2")
 	refundCalls.Store(0)
-	var (
-		wg        sync.WaitGroup
-		okCount   atomic.Int32
-		confCount atomic.Int32
-	)
+	type refundResult struct {
+		code int
+		body string
+	}
+	results := make(chan refundResult, 5)
 	for i := range 5 {
-		wg.Add(1)
 		go func(idx int) {
-			defer wg.Done()
 			r := callJSONWithHeaders(t, env.router, http.MethodPost, "/api/v1/payment/orders/"+order2+"/refund", env.ownerTok, map[string]string{
 				"Idempotency-Key": fmt.Sprintf("rf-conc-%d", idx),
 			}, map[string]any{})
-			switch r.Code {
-			case http.StatusOK:
-				okCount.Add(1)
-			case http.StatusConflict:
-				confCount.Add(1)
-			default:
-				t.Errorf("unexpected concurrent refund status %d %s", r.Code, r.Body.String())
-			}
+			results <- refundResult{code: r.Code, body: r.Body.String()}
 		}(i)
 	}
-	wg.Wait()
-	if okCount.Load() != 1 || confCount.Load() != 4 || refundCalls.Load() != 1 {
-		t.Fatalf("expected 1 success, 4 conflicts, 1 provider call; got ok=%d conflict=%d calls=%d", okCount.Load(), confCount.Load(), refundCalls.Load())
+	select {
+	case <-refundEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the winning refund to reach the provider")
 	}
+	okCount, confCount := 0, 0
+	for range 4 {
+		select {
+		case res := <-results:
+			if res.code != http.StatusConflict {
+				t.Errorf("unexpected concurrent refund status %d %s", res.code, res.body)
+				continue
+			}
+			confCount++
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for concurrent refund contenders to be rejected")
+		}
+	}
+	if confCount != 4 {
+		t.Fatalf("expected 4 conflicts while the first refund was pending, got %d", confCount)
+	}
+	releaseRefund()
+	select {
+	case res := <-results:
+		if res.code != http.StatusOK {
+			t.Fatalf("expected 200 for the winning refund, got %d %s", res.code, res.body)
+		}
+		okCount++
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the winning refund to complete")
+	}
+	if okCount != 1 || refundCalls.Load() != 1 {
+		t.Fatalf("expected 1 success, 1 provider call; got ok=%d calls=%d", okCount, refundCalls.Load())
+	}
+	mu.Lock()
+	mode = "succeed"
+	mu.Unlock()
 
 	// 4. Crash after provider succeeds before local confirmation -> ReconcileRefund recovers cleanly
 	order3 := seedPaidOrder("pi_rf_3")
