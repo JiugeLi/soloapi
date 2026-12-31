@@ -19,6 +19,7 @@ var (
 	ErrQuotaGrantNotFound = errors.New("quota grant not found")
 	ErrQuotaHoldNotFound  = errors.New("quota hold not found")
 	ErrQuotaHoldNotActive = errors.New("quota hold is not active")
+	ErrQuotaKeyReused     = errors.New("idempotency key was already used by an existing quota hold")
 )
 
 // QuotaGrant represents a per-user request-count quota allowance.
@@ -174,6 +175,9 @@ func nullableUUID(id uuid.UUID) *uuid.UUID {
 
 // ReserveQuota atomically reserves 1 request from the earliest-expiring matching QuotaGrant,
 // returning (nil, nil) if no active grant applies so callers can fall back to wallet balance.
+// Each idempotency key maps to at most one quota hold: an existing active, settled or released
+// hold for the key returns ErrQuotaKeyReused so a replayed request cannot reserve another
+// grant unit or fall through to a new wallet hold.
 func (l *Ledger) ReserveQuota(ctx context.Context, workspaceID, appID, userID uuid.UUID, modelSlug, idempotencyKey string) (*QuotaHold, error) {
 	idempotencyKey = strings.TrimSpace(idempotencyKey)
 	if idempotencyKey == "" {
@@ -194,12 +198,9 @@ func (l *Ledger) ReserveQuota(ctx context.Context, workspaceID, appID, userID uu
 			&existing.UserID, &existing.IdempotencyKey, &existing.Status, &existing.ExpiresAt, &existing.SettledAt, &existing.CreatedAt,
 		)
 		if err == nil {
-			if existing.Status == "active" {
-				out = &existing
-				return nil
-			}
-			// Do not reuse settled/released idempotency keys as an active quota hold
-			return nil
+			// Do not hand back an active hold or treat a settled/released key as unused:
+			// either path lets a replayed request reach the upstream a second time.
+			return ErrQuotaKeyReused
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return err

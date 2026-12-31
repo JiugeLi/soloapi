@@ -731,7 +731,9 @@ func (h *Handler) dispatchModel(
 	if !hasTask {
 		qHold, qErr := h.ledger.ReserveQuota(r.Context(), p.WorkspaceID, p.AppID, p.UserID, slug, "quota:"+requestReserveIdempotencyKey(r, p))
 		if qErr != nil {
-			httpx.WriteError(w, http.StatusInternalServerError, "reserve_failed", qErr.Error())
+			if !writeReserveBudgetError(w, qErr) {
+				httpx.WriteError(w, http.StatusInternalServerError, "reserve_failed", qErr.Error())
+			}
 			return
 		}
 		if qHold != nil {
@@ -1436,7 +1438,7 @@ func writeReserveBudgetError(w http.ResponseWriter, err error) bool {
 		httpx.WriteError(w, http.StatusPaymentRequired, "daily_limit_exceeded", err.Error())
 	case errors.Is(err, billing.ErrInsufficientBalance):
 		httpx.WriteError(w, http.StatusPaymentRequired, "insufficient_balance", err.Error())
-	case errors.Is(err, billing.ErrHoldKeyReused):
+	case errors.Is(err, billing.ErrHoldKeyReused), errors.Is(err, billing.ErrQuotaKeyReused):
 		httpx.WriteError(w, http.StatusConflict, "idempotency_key_reused", err.Error())
 	case errors.Is(err, billing.ErrHoldKeyConflict):
 		httpx.WriteError(w, http.StatusConflict, "idempotency_key_conflict", err.Error())
