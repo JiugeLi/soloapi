@@ -147,6 +147,7 @@ func (h *Handler) handleCreateVideo(w http.ResponseWriter, r *http.Request) {
 		IdempotencyKey: requestReserveIdempotencyKey(r, p),
 		TTL:            videoHoldTTL,
 		PinnedPricing:  &pinned,
+		RejectExisting: true,
 	})
 	if err != nil {
 		if !writeReserveBudgetError(w, err) {

@@ -25,6 +25,7 @@ var (
 	ErrHoldNotFound        = errors.New("wallet hold not found")
 	ErrHoldNotActive       = errors.New("wallet hold is not active")
 	ErrHoldKeyConflict     = errors.New("idempotency key belongs to another hold")
+	ErrHoldKeyReused       = errors.New("idempotency key was already used by an existing hold")
 	ErrBudgetExceeded      = errors.New("task hold budget exceeded")
 	ErrDailyLimitExceeded  = errors.New("API key daily spend limit exceeded")
 	ErrInvalidAmount       = errors.New("amount must be positive")
@@ -276,6 +277,11 @@ type ReserveInput struct {
 	IdempotencyKey string
 	TTL            time.Duration
 	PinnedPricing  *PricingSnapshot
+	// RejectExisting refuses to hand back an existing hold for the same idempotency
+	// key. Metered requests set it so a replayed key cannot run a second upstream
+	// call against a hold that is already settled or released. Task creation leaves
+	// it false to keep its idempotent retry.
+	RejectExisting bool
 }
 
 // Reserve atomically locks the wallet row, checks available balance, and creates a hold.
@@ -321,6 +327,9 @@ func (l *Ledger) Reserve(ctx context.Context, in ReserveInput) (WalletHold, erro
 		if err == nil {
 			if existing.WalletID != walletID || existing.HoldType != in.HoldType || existing.ReservedNanoUSD != in.AmountNanoUSD || !sameAPIKey(existing.APIKeyID, keyID) {
 				return ErrHoldKeyConflict
+			}
+			if in.RejectExisting {
+				return ErrHoldKeyReused
 			}
 			hold = existing
 			return nil
