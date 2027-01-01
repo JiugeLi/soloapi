@@ -567,8 +567,26 @@ func (h *Handler) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	if body.IdempotencyKey == "" {
-		body.IdempotencyKey = "task:" + uuid.NewString()
+	rawKey := strings.TrimSpace(body.IdempotencyKey)
+	taskKey := "task:" + uuid.NewString()
+	if rawKey != "" {
+		// Task keys are scoped to the calling Workspace, App and user so another
+		// caller reusing the same key gets its own task. Rows created before this
+		// scoping stored the raw key; honour one only for the same caller.
+		legacy, err := h.findLegacyTaskHold(r.Context(), p, rawKey)
+		if err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "task_reserve_failed", err.Error())
+			return
+		}
+		if legacy != nil {
+			if legacy.ReservedNanoUSD != body.BudgetNanoUSD {
+				httpx.WriteError(w, http.StatusConflict, "idempotency_key_conflict", billing.ErrHoldKeyConflict.Error())
+				return
+			}
+			writeCreatedTask(w, *legacy)
+			return
+		}
+		taskKey = fmt.Sprintf("task:%s:%s:%s:%s", p.WorkspaceID, p.AppID, p.UserID, rawKey)
 	}
 	ttl := 30 * time.Minute
 	if body.TTLSeconds > 0 {
@@ -582,7 +600,7 @@ func (h *Handler) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		UserID:         p.UserID,
 		HoldType:       billing.HoldTask,
 		AmountNanoUSD:  body.BudgetNanoUSD,
-		IdempotencyKey: body.IdempotencyKey,
+		IdempotencyKey: taskKey,
 		TTL:            ttl,
 	})
 	if err != nil {
@@ -591,12 +609,37 @@ func (h *Handler) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	writeCreatedTask(w, hold)
+}
+
+func writeCreatedTask(w http.ResponseWriter, hold billing.WalletHold) {
 	httpx.WriteJSON(w, http.StatusCreated, map[string]any{
 		"task_id":           hold.ID,
 		"budget_nano_usd":   hold.ReservedNanoUSD,
 		"consumed_nano_usd": hold.ConsumedNanoUSD,
 		"expires_at":        hold.ExpiresAt,
 	})
+}
+
+// findLegacyTaskHold returns a task hold stored under the raw caller key before
+// task idempotency keys were scoped to the calling Workspace, App and user.
+func (h *Handler) findLegacyTaskHold(ctx context.Context, p auth.Principal, rawKey string) (*billing.WalletHold, error) {
+	var hold billing.WalletHold
+	err := h.pool.QueryRow(ctx, `
+		SELECT id, reserved_nano_usd, consumed_nano_usd, expires_at
+		FROM wallet_holds
+		WHERE idempotency_key = $1 AND workspace_id = $2 AND app_id = $3 AND user_id = $4
+		  AND hold_type = 'task'
+	`, rawKey, p.WorkspaceID, p.AppID, p.UserID).Scan(
+		&hold.ID, &hold.ReservedNanoUSD, &hold.ConsumedNanoUSD, &hold.ExpiresAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &hold, nil
 }
 
 func (h *Handler) handleCompleteTask(w http.ResponseWriter, r *http.Request) {
